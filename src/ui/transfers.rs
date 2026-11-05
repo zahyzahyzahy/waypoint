@@ -36,7 +36,35 @@ struct Row {
     message: String,
     can_retry: bool,
     took: Option<Duration>,
-    running_for: Option<Duration>,
+    failures: Vec<String>,
+}
+
+/// Bytes a second, smoothed over the last few seconds so the figure doesn't jump about. Nothing
+/// while paused, or before there's been time to tell.
+fn speed(ctx: &egui::Context, id: u64, done: u64, paused: bool) -> Option<f64> {
+    let key = gid(("transfer-speed", id));
+    let now = ctx.input(|i| i.time);
+    let sample = ctx.data(|d| d.get_temp::<(f64, u64, f64)>(key));
+    let Some((at, then, rate)) = sample.filter(|_| !paused) else {
+        ctx.data_mut(|d| d.insert_temp(key, (now, done, 0.0)));
+        return None;
+    };
+    let gap = now - at;
+    if gap < 0.5 {
+        return (rate > 1.0).then_some(rate);
+    }
+    let recent = done.saturating_sub(then) as f64 / gap;
+    let rate = if rate > 0.0 { rate * 0.7 + recent * 0.3 } else { recent };
+    ctx.data_mut(|d| d.insert_temp(key, (now, done, rate)));
+    (rate > 1.0).then_some(rate)
+}
+
+fn time_left(seconds: f64) -> String {
+    match seconds {
+        s if s < 60.0 => format!("about {} s left", s.ceil().max(1.0) as u64),
+        s if s < 3600.0 => format!("about {} min left", (s / 60.0).ceil() as u64),
+        s => format!("about {:.1} h left", s / 3600.0),
+    }
 }
 
 /// Bytes for copies and moves, items for the rest.
@@ -70,7 +98,7 @@ fn contents(app: &mut App, ui: &mut Ui) {
             message: transfer.message.clone(),
             can_retry: transfer.retry.is_some(),
             took: transfer.took,
-            running_for: transfer.started.map(|at| at.elapsed()),
+            failures: transfer.failures.clone(),
         })
         .collect();
     if rows.is_empty() {
@@ -99,9 +127,9 @@ fn contents(app: &mut App, ui: &mut Ui) {
                 TransferState::Running if row.id == running_id => {
                     let fraction = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
                     let mut text = format!("{} of {}", amount(row.kind, done), amount(row.kind, total));
-                    let seconds = row.running_for.map_or(0.0, |time| time.as_secs_f64());
-                    if matches!(row.kind, JobKind::Copy | JobKind::Move | JobKind::Duplicate) && seconds >= 1.0 && !paused {
-                        text.push_str(&format!(", {}/s", fsops::format_size((done as f64 / seconds) as u64)));
+                    let moves_bytes = matches!(row.kind, JobKind::Copy | JobKind::Move | JobKind::Duplicate | JobKind::Sync);
+                    if let Some(rate) = speed(ui.ctx(), row.id, done, paused).filter(|_| moves_bytes) {
+                        text.push_str(&format!(", {}/s, {}", fsops::format_size(rate as u64), time_left(total.saturating_sub(done) as f64 / rate)));
                     }
                     ui.add(ProgressBar::new(fraction).text(text).desired_height(16.0));
                     ui.horizontal(|ui| {
@@ -135,6 +163,15 @@ fn contents(app: &mut App, ui: &mut Ui) {
                     }
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+                    });
+                    ui.horizontal(|ui| {
+                        if row.failures.len() > 1 {
+                            egui::CollapsingHeader::new(RichText::new(format!("Show all {} problems", row.failures.len())).size(12.0)).id_salt(("transfer-failures", row.id)).show(ui, |ui| {
+                                for failure in &row.failures {
+                                    ui.label(RichText::new(failure).size(12.0).color(p.danger));
+                                }
+                            });
+                        }
                         if row.can_retry {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let tip = "Runs again what failed or wasn't reached";

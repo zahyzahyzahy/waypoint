@@ -1028,7 +1028,12 @@ pub struct JobResult {
     /// What failed or wasn't reached, so it can be tried again.
     pub left: Vec<PathBuf>,
     pub left_steps: Vec<SyncStep>,
+    /// Every problem, each with what it happened to, up to `MOST_FAILURES`.
+    pub failures: Vec<String>,
 }
+
+/// The most problems kept for one job; the count of errors still says how many there were.
+const MOST_FAILURES: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TransferState {
@@ -1050,6 +1055,7 @@ pub struct Transfer {
     /// What's left after a failure or a stop, ready to run again.
     pub retry: Option<Job>,
     pub took: Option<Duration>,
+    pub failures: Vec<String>,
     pub bytes: u64,
     stop_before_start: bool,
 }
@@ -1170,6 +1176,7 @@ impl Worker {
                         let anything_left = !result.left.is_empty() || !result.left_steps.is_empty();
                         transfer.retry = anything_left.then(|| Job { sources: result.left.clone(), steps: result.left_steps.clone(), ..job.clone() });
                         transfer.took = Some(started.elapsed());
+                        transfer.failures = result.failures.clone();
                         transfer.bytes = bytes;
                     }
                     let finished = list.iter().filter(|transfer| !matches!(transfer.state, TransferState::Queued | TransferState::Running)).count();
@@ -1209,6 +1216,7 @@ impl Worker {
             message: String::new(),
             retry: None,
             took: None,
+            failures: Vec::new(),
             bytes: 0,
             stop_before_start: false,
         });
@@ -1309,6 +1317,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
 
     let mut errors = 0;
     let mut first_error = None;
+    let mut failures: Vec<String> = Vec::new();
     let mut finished = 0;
     let mut moved = Vec::new();
     let mut created = Vec::new();
@@ -1323,6 +1332,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             Ok(()) => finished = job.items.len(),
             Err(message) => {
                 errors = 1;
+                failures.push(message.clone());
                 first_error = Some(message);
             }
         }
@@ -1343,7 +1353,11 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                     SyncStep::Trash { path, .. } => path,
                 };
                 let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                first_error.get_or_insert(format!("{name}: {message}"));
+                let line = format!("{name}: {message}");
+                if failures.len() < MOST_FAILURES {
+                    failures.push(line.clone());
+                }
+                first_error.get_or_insert(line);
             }
         }
     }
@@ -1399,7 +1413,11 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 errors += 1;
                 left.push(source.clone());
                 let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
-                first_error.get_or_insert(format!("{name}: {message}"));
+                let line = format!("{name}: {message}");
+                if failures.len() < MOST_FAILURES {
+                    failures.push(line.clone());
+                }
+                first_error.get_or_insert(line);
             }
         }
     }
@@ -1441,7 +1459,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     } else {
         None
     };
-    JobResult { message, errors, undo, stopped: cancelled, left, left_steps }
+    JobResult { message, errors, undo, stopped: cancelled, left, left_steps, failures }
 }
 
 /// Refuses if `path` doesn't look as it did when the folders were compared.
@@ -1840,6 +1858,87 @@ mod tests {
         let shared = Mutex::new(Progress::default());
         let stop = AtomicBool::new(false);
         run_job(&Job::new(kind, sources, dest), &shared, &stop, &AtomicBool::new(false), &egui::Context::default())
+    }
+
+    fn wait_until(worker: &Worker, id: u64, wanted: &[TransferState]) -> TransferState {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = worker.transfers.lock().unwrap().iter().find(|t| t.id == id).map(|t| t.state).unwrap();
+            if wanted.contains(&state) || Instant::now() > deadline {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_queue_pauses_resumes_and_stops_waiting_jobs() {
+        let sandbox = Sandbox::new("worker-control");
+        let big = big_file(&sandbox, "big.bin", 64);
+        let small = sandbox.file("small.txt", "small");
+        let dest = sandbox.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let worker = Worker::new(egui::Context::default());
+        let first = worker.queue(Job::new(JobKind::Copy, vec![big.clone()], Some(dest.clone())));
+        let second = worker.queue(Job::new(JobKind::Copy, vec![small], Some(dest.clone())));
+        let partial = partial_path(&dest.join("big.bin"));
+        wait_for(&partial);
+        worker.set_paused(true);
+        worker.stop(second);
+        std::thread::sleep(Duration::from_millis(100));
+        let held = fs::metadata(&partial).unwrap().len();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(fs::metadata(&partial).unwrap().len(), held, "paused through the queue");
+        assert_eq!(wait_until(&worker, first, &[TransferState::Running]), TransferState::Running);
+        worker.set_paused(false);
+        assert_eq!(wait_until(&worker, first, &[TransferState::Done]), TransferState::Done);
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap().len(), fs::read(&big).unwrap().len());
+        assert_eq!(wait_until(&worker, second, &[TransferState::Stopped]), TransferState::Stopped);
+        assert!(!dest.join("small.txt").exists(), "a job stopped while waiting never runs");
+        assert!(worker.transfers.lock().unwrap().iter().any(|t| t.id == second && t.retry.is_some()), "and can still be run later");
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_fails_alone_and_cleanly() {
+        let sandbox = Sandbox::new("unreadable");
+        let locked = sandbox.file("src/locked.txt", "secret");
+        sandbox.file("src/ok.txt", "fine");
+        let fine = sandbox.file("fine.txt", "fine");
+        let dest = sandbox.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        #[cfg(windows)]
+        let _hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Held open with no sharing, as another program holding a file does.
+            fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&locked).is_ok() {
+                eprintln!("Running with rights that read anything, so the unreadable-file test was skipped.");
+                return;
+            }
+        }
+        let result = run_and_wait(JobKind::Copy, vec![sandbox.0.join("src"), fine], Some(dest.clone()));
+        assert_eq!(result.errors, 1, "{}", result.message);
+        assert_eq!(result.failures.len(), 1);
+        assert!(result.failures[0].starts_with("src:"), "{:?}", result.failures);
+        assert!(!dest.join("src").exists(), "the folder that couldn't be copied whole isn't left half done");
+        assert_eq!(fs::read_to_string(dest.join("fine.txt")).unwrap(), "fine", "the rest is copied");
+        assert_eq!(result.left, [sandbox.0.join("src")], "and what failed can be retried");
+    }
+
+    #[test]
+    fn copying_somewhere_that_isnt_a_folder_changes_nothing() {
+        let sandbox = Sandbox::new("bad-destination");
+        let source = sandbox.file("report.txt", "words");
+        let not_a_folder = sandbox.file("not a folder", "keep");
+        let result = run_and_wait(JobKind::Copy, vec![source], Some(not_a_folder.clone()));
+        assert_eq!(result.errors, 1);
+        assert_eq!(fs::read_to_string(&not_a_folder).unwrap(), "keep");
+        assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 2, "nothing else appeared");
     }
 
     #[test]
