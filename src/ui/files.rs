@@ -22,6 +22,8 @@ use crate::view::{self, Column, ColumnKind};
 
 const HEADER_H: f32 = 26.0;
 const ICON_SIZE: f32 = 16.0;
+/// Extra room before the icon when selection boxes are shown, so the box and the icon don't touch.
+const SELECTION_ROOM: f32 = 10.0;
 const MIN_NAME_W: f32 = 140.0;
 const LIST_CELL_W: f32 = 260.0;
 const TREE_INDENT: f32 = 16.0;
@@ -664,6 +666,9 @@ fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &It
             ColumnKind::Name => {
                 let indent = f32::from(entry.depth) * TREE_INDENT;
                 let mut x = left + 2.0 + indent;
+                if sh.settings.selection_boxes {
+                    x += SELECTION_ROOM;
+                }
                 if mode == ViewMode::Tree {
                     // Room between the arrows and the checkboxes in the row's margin.
                     if sh.settings.selection_boxes {
@@ -746,12 +751,13 @@ fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &It
 fn draw_compact(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx: &ItemCx, sh: &mut Shared) {
     let p = sh.palette;
     paint_item_background(ui, cell.shrink2(vec2(3.0, 1.0)), response, entry, cx, &p, p.radius.min(4.0), false);
-    recent_mark(ui, pos2(cell.left() + 6.0, cell.center().y), entry, sh);
-    let icon = Rect::from_center_size(pos2(cell.left() + 19.0, cell.center().y), vec2(ICON_SIZE, ICON_SIZE));
+    let room = if sh.settings.selection_boxes { SELECTION_ROOM } else { 0.0 };
+    recent_mark(ui, pos2(cell.left() + 6.0 + room, cell.center().y), entry, sh);
+    let icon = Rect::from_center_size(pos2(cell.left() + 19.0 + room, cell.center().y), vec2(ICON_SIZE, ICON_SIZE));
     if !paint_system_icon(ui, icon, entry, sh, cx.dimmed, ROW_ICON_PIXELS) {
         draw_entry_icon(ui, icon, entry, &p, cx.dimmed);
     }
-    let left = cell.left() + 33.0;
+    let left = cell.left() + 33.0 + room;
     if sh.rename.as_ref().is_some_and(|r| r.path == entry.path) {
         rename_box(ui, Rect::from_min_max(pos2(left - 4.0, cell.top() + 2.0), pos2(cell.right() - 6.0, cell.bottom() - 2.0)), sh);
     } else {
