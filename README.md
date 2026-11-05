@@ -58,7 +58,24 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Eject:** an eject button beside removable drives in the sidebar, or right-click the drive.
 - **Files:** copy, cut and paste through the system clipboard, duplicate, shortcuts, new file or folder,
   rename, rename many at once with a pattern, send to the next panel, drag and drop.
-- **Trash:** list it, restore items, remove them for good, or empty it. On a Mac, restoring goes through Finder.
+- **Safe copies:** each file is written under a hidden temporary name and only takes its real name once it's whole,
+  so a stop, a crash or a full disk never leaves a half-copied file. A copy or a move between drives that fails or is
+  stopped takes its unfinished copy away again, and a move removes the original only once the copy is on the disk.
+- **Transfers:** every copy, move and delete is listed in Transfers (Cmd/Ctrl+Shift+J, or click the progress in the
+  status bar), with progress and speed. Pause, resume or stop the running one, stop waiting ones, and retry what
+  failed or wasn't reached.
+- **Compare and sync:** "Select what differs from the next panel" compares the contents of files, not just names and
+  sizes. Compare and sync (Cmd/Ctrl+Shift+Y) lists every difference between two panels' folders and what it will do:
+  left to right, right to left or both ways, optionally moving what's only on the other side to the trash. Nothing
+  newer is replaced unless you choose it, conflicts wait for you, and replaced files go to the trash.
+- **Checksums:** SHA-256 of the chosen files, compared with one you paste, saved as a `.sha256` file, or checked
+  against a `.sha256` file you choose.
+- **Find duplicates:** files with the same contents below a folder, biggest savings first. Tick copies by hand or all
+  but the oldest or newest, then move them to the trash; one of each is always kept.
+- **What's using space:** a map of everything in a folder by size; click a folder to look inside. Totals by file type
+  below it.
+- **Trash:** list it, restore items, remove them for good, or empty it. On a Mac, items go back where Finder noted
+  they came from, and anything without a note is left for Finder's Put Back.
 - **Drives:** see free space, file system and how full each drive is.
 - **Right-click menu:** a filter box above one list. Groups open in place, and typing searches inside them.
   Pin any command to the top with its star. On Windows the list holds the system's own commands, with their
@@ -67,8 +84,9 @@ because it's signed for your own use rather than through an Apple developer acco
   Passwords are never saved. A Mac asks for them itself and can keep them in the Keychain. Type just a computer's
   name to list its shared folders, then add them all to the sidebar with one click.
 - **GitHub:** browse your repositories like folders, or type `github:owner/repo` or paste a GitHub link in the path
-  bar. Read only. Opening a file fetches a copy and opens it. It uses the sign-in of GitHub's `gh` tool, or a token
-  saved under Settings, GitHub, which goes in the system's password store.
+  bar. Read only. Opening a file fetches a copy and opens it. The Branch button in the path bar switches branch; a
+  link to a branch opens on it. It uses the sign-in of GitHub's `gh` tool, or a token saved under Settings, GitHub,
+  which goes in the system's password store.
 - **Remembered:** bookmarks, recent paths, a saved view per folder, and your last session.
 - **Settings:** colour schemes and accent colours, every colour changeable, interface zoom, fonts, sidebar sections,
   and how clicks and typing behave. Open it with the gear at the bottom right, or Cmd/Ctrl+,.

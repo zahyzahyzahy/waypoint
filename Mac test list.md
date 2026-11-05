@@ -119,6 +119,15 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] Tick a USB stick in the same menu: it's searched as well, and nothing on it shows up twice
 - [ ] The pin at the end of the search box keeps what's typed when you open another folder; click it again and it's cleared
 
+**Copies, sync and tools**
+- [ ] Copy a big file to a USB stick, press Pause in the status bar, then Resume: it carries on. Stop it: nothing is left on the stick
+- [ ] Cmd+Shift+J shows Transfers with what was done; Retry on a stopped copy finishes it
+- [ ] Split the window, open two folders, Cmd+Shift+Y: differences are listed; Sync copies the new ones across
+- [ ] Select a file, choose Checksums from the menu: the SHA-256 matches `shasum -a 256` in Terminal
+- [ ] Find duplicates in a folder with copies: they're listed, and moving one to the Trash leaves the other
+- [ ] What's using space shows boxes for the biggest items; clicking a folder's box goes inside it
+- [ ] Move a file to the Trash from Finder, then in Waypoint's Trash choose Restore: it goes back where it was
+
 **Movement**
 - [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open
 - [ ] Nothing feels slow or late. If it does, say which part. Settings can turn animations off
