@@ -13,11 +13,12 @@ use crate::app::{Action, Modal, Panel, Request, Shared};
 use crate::fsextra;
 use crate::fsops::{self, FolderOrder, SortKey};
 use crate::settings;
-use crate::theme::{draw_folder, draw_icon, Icon};
+use crate::theme::{draw_file, draw_folder, draw_icon, Icon};
 use crate::view::{GroupKey, ViewMode};
 
 pub const TAB_BAR_H: f32 = 32.0;
 pub const NAV_BAR_H: f32 = 40.0;
+const NARROW_NAV: f32 = 400.0;
 /// How far one click of a mouse wheel counts for on a device that reports points, such as a trackpad.
 const WHEEL_NOTCH: f32 = 40.0;
 
@@ -213,9 +214,13 @@ pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
                 sh.active_panel = panel.id;
                 sh.pending.push(Action::SplitBottom);
             }
+        }
+        // These two stay until the window is very narrow, unlike the splits.
+        if full.width() > NARROW_NAV {
             view_state_button(bar, panel, sh);
             let bookmarked = sh.bookmarks.contains(&panel.pane().dir);
-            let tip = tip_for(sh, "Bookmark this folder", Action::ToggleBookmark);
+            let label = if bookmarked { "Remove this folder's bookmark" } else { "Bookmark this folder" };
+            let tip = tip_for(sh, label, Action::ToggleBookmark);
             if icon_button(bar, &p, Icon::Star, &tip, !panel.pane().is_virtual(), bookmarked).clicked() {
                 sh.active_panel = panel.id;
                 sh.pending.push(Action::ToggleBookmark);
@@ -251,15 +256,22 @@ fn view_state_button(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     let p = sh.palette;
     let dir = panel.pane().dir.clone();
     let state = settings::view_for(&sh.folder_views, &dir).map(|(saved, inherited)| (saved.view == panel.pane().view_settings, saved.subfolders, inherited));
+    let using_default = panel.pane().use_default_view;
     let tip = match state {
-        None => "No saved view for this folder".to_owned(),
-        Some((true, false, _)) => "View saved for this folder".to_owned(),
-        Some((true, true, false)) => "View saved for this folder and subfolders".to_owned(),
-        Some((true, _, true)) => "View comes from a parent folder".to_owned(),
-        Some((false, _, _)) => "View changed since it was saved".to_owned(),
+        None => "No saved view for this folder. Click to save this view for it".to_owned(),
+        Some(_) if using_default => "Using the default view. Click to use this folder's saved view".to_owned(),
+        Some((true, false, _)) => "Using the view saved for this folder. Click to use the default view".to_owned(),
+        Some((true, true, false)) => "Using the view saved for this folder and subfolders. Click to use the default view".to_owned(),
+        Some((true, _, true)) => "Using a view from a parent folder. Click to use the default view".to_owned(),
+        Some((false, _, _)) => "Changed since it was saved. Click to use the default view, or right-click to save again".to_owned(),
     };
-    let button = icon_button(ui, &p, Icon::Save, &tip, !panel.pane().is_virtual(), state.is_some());
-    Popup::menu(&button).show(|ui| {
+    let hover = format!("{}\nRight-click for more", tip_for(sh, &tip, Action::ToggleFolderView));
+    let button = icon_button(ui, &p, Icon::Save, &hover, !panel.pane().is_virtual(), state.is_some() && !using_default);
+    if button.clicked() && !super::menu_click(ui, &button) {
+        sh.active_panel = panel.id;
+        sh.pending.push(Action::ToggleFolderView);
+    }
+    button.context_menu(|ui| {
         let own = sh.folder_views.get(&dir).map(|saved| saved.subfolders);
         ui.label(RichText::new(tip).color(p.dim).size(12.0));
         ui.separator();
@@ -274,6 +286,7 @@ fn view_state_button(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
         }
         ui.separator();
         menu_item(ui, sh, "Restore the saved view", Action::RestoreView);
+        menu_item(ui, sh, "Switch to the other view", Action::ToggleFolderView);
         menu_item(ui, sh, "Make this view the default", Action::SetDefaultView);
     });
 }
@@ -318,8 +331,8 @@ fn view_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
         let order = view.folder_order;
         let label = match order {
             FolderOrder::First => "Folders first",
-            FolderOrder::Last => "Folders last",
-            FolderOrder::Mixed => "Folders mixed in",
+            FolderOrder::Last => "Files first",
+            FolderOrder::Mixed => "Folders and files mixed",
         };
         menu_item(ui, sh, label, Action::CycleFolderOrder);
     });
@@ -697,10 +710,82 @@ fn zoom_controls(ui: &mut Ui, app: &mut crate::app::App) {
     ui.add_space(8.0);
 }
 
+#[derive(Clone, Copy)]
+enum CountKind {
+    Folders,
+    Files,
+}
+
+/// A count that doubles as a switch: click to hide or show what it counts.
+fn count_button(ui: &mut Ui, p: &crate::theme::Palette, kind: CountKind, count: usize, on: bool, tip: &str) -> egui::Response {
+    let color = if on { p.dim } else { p.faint };
+    let galley = text_galley(ui, &fsops::format_count(count as u64), 12.0, color, 70.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 22.0), Sense::click());
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
+    if lit > 0.0 {
+        ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(lit));
+    }
+    let icon = Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), vec2(13.0, 13.0));
+    match kind {
+        CountKind::Folders => draw_folder(ui.painter(), icon, if on { p.folder } else { p.faint }),
+        CountKind::Files => draw_file(ui.painter(), icon, color, Color32::from_gray(if p.dark { 112 } else { 200 })),
+    }
+    if !on {
+        ui.painter().line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.4, p.dim));
+    }
+    paint_centered_y(ui, rect, rect.left() + 21.0, galley);
+    response.on_hover_text(tip)
+}
+
+/// One button for the order: a little folder and file in the order they're listed.
+fn order_button(ui: &mut Ui, p: &crate::theme::Palette, order: FolderOrder, tip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
+    if lit > 0.0 {
+        ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(lit));
+    }
+    let center = rect.center();
+    let page = Color32::from_gray(if p.dark { 112 } else { 200 });
+    let (folder, file) = match order {
+        FolderOrder::First => (center + vec2(0.0, -4.0), center + vec2(0.0, 4.0)),
+        FolderOrder::Last => (center + vec2(0.0, 4.0), center + vec2(0.0, -4.0)),
+        FolderOrder::Mixed => (center + vec2(-4.0, 0.0), center + vec2(4.0, 0.0)),
+    };
+    draw_folder(ui.painter(), Rect::from_center_size(folder, vec2(9.0, 8.0)), p.folder);
+    draw_file(ui.painter(), Rect::from_center_size(file, vec2(8.0, 8.0)), p.dim, page);
+    response.on_hover_text(tip)
+}
+
 pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
     let p = app.sh.palette;
     ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
     ui.horizontal_centered(|ui| {
+        if !fsextra::is_computer(&app.pane().dir) {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let pane = app.pane();
+            let (folders, files) = (pane.listed_folders, pane.listed_files);
+            let (folders_on, files_on, order) = (pane.view_settings.show_folders, pane.view_settings.show_files, pane.view_settings.folder_order);
+            let label = if folders_on { format!("{folders} folders listed. Click to hide folders and show only files") } else { "Folders are hidden. Click to show them".to_owned() };
+            let tip = tip_for(&app.sh, &label, Action::ToggleFolders);
+            if count_button(ui, &p, CountKind::Folders, folders, folders_on, &tip).clicked() {
+                app.sh.pending.push(Action::ToggleFolders);
+            }
+            let label = if files_on { format!("{files} files listed. Click to hide files and show only folders") } else { "Files are hidden. Click to show them".to_owned() };
+            let tip = tip_for(&app.sh, &label, Action::ToggleFiles);
+            if count_button(ui, &p, CountKind::Files, files, files_on, &tip).clicked() {
+                app.sh.pending.push(Action::ToggleFiles);
+            }
+            let label = match order {
+                FolderOrder::First => "Folders first. Click for files first",
+                FolderOrder::Last => "Files first. Click to mix them",
+                FolderOrder::Mixed => "Folders and files mixed. Click for folders first",
+            };
+            let tip = tip_for(&app.sh, label, Action::CycleFolderOrder);
+            if order_button(ui, &p, order, &tip).clicked() {
+                app.sh.pending.push(Action::CycleFolderOrder);
+            }
+            ui.spacing_mut().item_spacing.x = 10.0;
+        }
         let pane = app.pane();
         let mut text = if pane.loading && pane.deep {
             format!("Searching… {} found", pane.view.len())

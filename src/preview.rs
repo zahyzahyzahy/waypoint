@@ -170,6 +170,29 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
     }
 }
 
+/// Draws an SVG at the size wanted, so it stays sharp. It goes on white because so many are dark
+/// shapes on nothing, which would vanish on a dark background. Files it refers to aren't loaded.
+fn load_svg(path: &Path, size: u32) -> Option<egui::ColorImage> {
+    use resvg::{tiny_skia, usvg};
+    // Finding the system's fonts is slow, and only needs doing once.
+    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    let fontdb = FONTS.get_or_init(|| {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        std::sync::Arc::new(fonts)
+    });
+    let options = usvg::Options { fontdb: fontdb.clone(), ..usvg::Options::default() };
+    let tree = usvg::Tree::from_data(&fs::read(path).ok()?, &options).ok()?;
+    let shape = tree.size();
+    let scale = size as f32 / shape.width().max(shape.height());
+    let width = (shape.width() * scale).ceil().clamp(1.0, size as f32) as u32;
+    let height = (shape.height() * scale).ceil().clamp(1.0, size as f32) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    pixmap.fill(tiny_skia::Color::WHITE);
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    Some(egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], pixmap.data()))
+}
+
 fn load_image(path: &Path, size: u32) -> Option<egui::ColorImage> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_IMAGE_FILE {
@@ -179,6 +202,9 @@ fn load_image(path: &Path, size: u32) -> Option<egui::ColorImage> {
         let page = crate::system::pdf_first_page(path, size)?;
         let rgba = page.thumbnail(size, size).to_rgba8();
         return Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()));
+    }
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg")) {
+        return load_svg(path, size);
     }
     let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = image::Limits::default();

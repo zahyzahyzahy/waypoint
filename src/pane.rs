@@ -83,6 +83,11 @@ pub struct Pane {
     pub filter_start: Option<String>,
     /// Shift+Enter left the box on purpose, so Backspace is free to leave the folder.
     pub filter_kept: bool,
+    /// This folder has a saved view, but the default one was asked for.
+    pub use_default_view: bool,
+    /// What's listed right now, for the buttons in the status bar.
+    pub listed_folders: usize,
+    pub listed_files: usize,
     pub pin_filter: bool,
     pub hidden_types: HashSet<String>,
     pub deep: bool,
@@ -183,6 +188,9 @@ impl Pane {
             shown_at: Instant::now(),
             filter_start: None,
             filter_kept: false,
+            use_default_view: false,
+            listed_folders: 0,
+            listed_files: 0,
         };
         pane.load(dir, ctx);
         pane
@@ -211,6 +219,7 @@ impl Pane {
             self.shown_at = Instant::now();
             self.filter_start = None;
             self.filter_kept = false;
+            self.use_default_view = false;
         }
         self.dir = dir.clone();
         self.entries.clear();
@@ -734,6 +743,8 @@ impl Pane {
             }
         }
         self.hidden_count = hidden;
+        self.listed_folders = shown.iter().filter(|&&index| self.entries[index as usize].is_dir).count();
+        self.listed_files = shown.len() - self.listed_folders;
         self.total_size = self.entries.iter().filter(|e| e.depth == 0).map(Entry::effective_size).sum();
         self.groups.clear();
 

@@ -203,11 +203,22 @@ pub struct BatchRename {
     pub case: crate::fsextra::LetterCase,
 }
 
+pub struct FindReplaceState {
+    pub sources: Vec<crate::fsextra::RenameSource>,
+    pub options: crate::rename::FindReplace,
+    /// The preview, and the options it was worked out for. Checking names touches the disk, so it
+    /// only happens when something changes.
+    pub preview: Option<(crate::rename::FindReplace, crate::rename::Preview)>,
+    pub fresh: bool,
+}
+
 pub enum Modal {
     Palette(PaletteState),
     SearchTabs { query: String, selected: usize, fresh: bool },
     Options(Box<crate::ui::settings_page::SettingsState>),
     BatchRename(BatchRename),
+    FindReplace(Box<FindReplaceState>),
+    ResizeCustom { width: u32, height: u32 },
     ConfirmDelete(Vec<PathBuf>),
     ConfirmEmptyTrash,
     SaveLayout { name: String, fresh: bool },
@@ -255,6 +266,8 @@ pub enum Request {
     MoveTab(u64, usize, u64),
     ReopenClosedTab(usize),
     SaveViewFor(bool),
+    ResizeImages(crate::resize::ResizePreset),
+    Eject(PathBuf),
     ForgetViewForFolder,
 }
 
@@ -296,6 +309,8 @@ pub struct Shared {
     /// The frame in which the filter box used Enter or Esc. A frame can run twice over the same
     /// keys, and the list mustn't act on them a second time.
     pub filter_keys_frame: Option<u64>,
+    /// A drive being ejected in the background.
+    pub ejecting: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pub toast: Option<Toast>,
     pub pending: Vec<Action>,
     pub requests: Vec<Request>,
@@ -468,6 +483,7 @@ impl App {
             focus_filter: None,
             filter_box_focused: false,
             filter_keys_frame: None,
+            ejecting: None,
             toast: None,
             pending: Vec::new(),
             requests: Vec::new(),
@@ -614,7 +630,7 @@ impl App {
                 } else if fsextra::is_trash(&pane.dir) {
                     pane.view_settings = base(view::trash_columns());
                     pane.view_is_special = true;
-                } else if let Some((saved, _)) = crate::settings::view_for(&sh.folder_views, &pane.dir) {
+                } else if let Some((saved, _)) = crate::settings::view_for(&sh.folder_views, &pane.dir).filter(|_| !pane.use_default_view) {
                     pane.view_settings = saved.view.clone();
                     pane.view_is_special = true;
                 } else if pane.view_is_special {
@@ -679,6 +695,14 @@ impl App {
     fn poll_everything(&mut self, ctx: &egui::Context) {
         self.sh.loader.poll(ctx);
         self.poll_mac_extras(ctx);
+        if let Some(outcome) = self.sh.ejecting.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.sh.ejecting = None;
+            match outcome {
+                Ok(message) => self.sh.say(message, false),
+                Err(message) => self.sh.say(message, true),
+            }
+            self.sh.scan_volumes(ctx);
+        }
         while let Ok((text, is_error)) = self.sh.notes.1.try_recv() {
             self.sh.say(text, is_error);
         }

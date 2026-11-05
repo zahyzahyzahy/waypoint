@@ -623,6 +623,10 @@ fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &It
                 let indent = f32::from(entry.depth) * TREE_INDENT;
                 let mut x = left + 2.0 + indent;
                 if mode == ViewMode::Tree {
+                    // Room between the arrows and the checkboxes in the row's margin.
+                    if sh.settings.selection_boxes {
+                        x += sh.settings.tree_gap;
+                    }
                     if entry.is_dir && !entry.is_link {
                         let arrow = Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(14.0, 14.0));
                         let click = ui.interact(arrow, ui.scope_id().with(("expand", &entry.path)), Sense::click());

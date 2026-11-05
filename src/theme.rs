@@ -451,6 +451,7 @@ pub enum Icon {
     Network,
     Gear,
     Repo,
+    Eject,
 }
 
 fn scaled(rect: Rect, x: f32, y: f32) -> egui::Pos2 {
@@ -635,6 +636,10 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Check => line(&[(0.18, 0.54), (0.42, 0.78), (0.84, 0.26)]),
         Icon::Expand => line(&[(0.34, 0.2), (0.68, 0.5), (0.34, 0.8)]),
         Icon::Collapse => line(&[(0.2, 0.34), (0.5, 0.68), (0.8, 0.34)]),
+        Icon::Eject => {
+            line(&[(0.5, 0.18), (0.84, 0.58), (0.16, 0.58), (0.5, 0.18)]);
+            line(&[(0.16, 0.8), (0.84, 0.8)]);
+        }
         Icon::Repo => {
             // Two branches, the usual picture for version control.
             painter.circle_stroke(scaled(rect, 0.3, 0.2), radius * 0.1, stroke);

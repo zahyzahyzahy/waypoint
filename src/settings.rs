@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::pane::ViewSettings;
+use crate::resize::{ResizeFit, ResizePreset};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CharacterKeys {
@@ -97,6 +98,13 @@ pub struct Settings {
     pub defaults_version: u32,
     pub inspector_side: InspectorSide,
     pub inspector_font: f32,
+    /// Between a tree's arrows and the checkboxes beside them.
+    pub tree_gap: f32,
+    pub resize_presets: Vec<ResizePreset>,
+    pub resize_fit: ResizeFit,
+    /// Leaves pictures alone that are already smaller than the size chosen.
+    pub resize_shrink_only: bool,
+    pub resize_jpeg_quality: u8,
     pub startup: Startup,
     pub new_tab: NewTabPlace,
 }
@@ -108,6 +116,8 @@ const CURRENT_DEFAULTS: u32 = 2;
 pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
 pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Storage", "Network", "GitHub", "Places", "Recent", "Open tabs"];
 pub const DEFAULT_SPACING: f32 = 4.0;
+pub const DEFAULT_TREE_GAP: f32 = 10.0;
+pub const TREE_GAP_RANGE: std::ops::RangeInclusive<f32> = 0.0..=30.0;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 pub const SPACING_RANGE: std::ops::RangeInclusive<f32> = 1.0..=10.0;
 
@@ -176,6 +186,11 @@ impl Default for Settings {
             defaults_version: CURRENT_DEFAULTS,
             inspector_side: InspectorSide::Auto,
             inspector_font: 10.0,
+            tree_gap: DEFAULT_TREE_GAP,
+            resize_presets: crate::resize::standard_presets(),
+            resize_fit: ResizeFit::Fit,
+            resize_shrink_only: true,
+            resize_jpeg_quality: 90,
             startup: Startup::LastSession,
             new_tab: NewTabPlace::Current,
         }

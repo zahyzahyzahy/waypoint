@@ -50,7 +50,7 @@ fn sort_group(keymap: &Keymap, current: SortKey, dir: &std::path::Path) -> MenuI
         choices.extend([("Date modified", Action::SortModified, SortKey::Modified), ("Date created", Action::SortCreated, SortKey::Created), ("Date accessed", Action::SortAccessed, SortKey::Accessed), ("Type", Action::SortType, SortKey::Kind), ("Size", Action::SortSize, SortKey::Size), ("Number of items", Action::SortItems, SortKey::Items)]);
     }
     let mut children: Vec<MenuItem> = choices.into_iter().map(|(label, action, key)| MenuItem::action(keymap, label, action).choice(key == current)).collect();
-    children.push(MenuItem::action(keymap, "Folders first, last or mixed", Action::CycleFolderOrder).starting_group());
+    children.push(MenuItem::action(keymap, "Folders first, files first or mixed", Action::CycleFolderOrder).starting_group());
     MenuItem::group("Sort by", children)
 }
 
@@ -156,6 +156,17 @@ fn add_our_selection_items(items: &mut Vec<MenuItem>, app: &App, any_folder: boo
     }
     insert_after(items, "Copy", MenuItem::action(keymap, "Copy name", Action::CopyName));
     insert_after(items, "CopyName", MenuItem::action(keymap, "Select same type", Action::SelectSameType));
+    let can_change = !pane.is_virtual();
+    insert_after(items, "Rename", MenuItem::action(keymap, "Find and replace in names…", Action::FindReplaceNames).enabled_if(can_change));
+    if can_change && pane.selected_entries().any(|entry| entry.is_file && crate::resize::can_resize(&entry.path)) {
+        let mut sizes: Vec<MenuItem> = app.sh.settings.resize_presets.iter().map(|preset| MenuItem::request(&format!("{}  ({} × {})", preset.name, preset.width, preset.height), Request::ResizeImages(preset.clone()))).collect();
+        sizes.push(MenuItem::action(keymap, "Custom size…", Action::ResizeCustom).starting_group());
+        sizes.push(MenuItem::action(keymap, "Resize settings…", Action::ResizeSettings));
+        insert_after(items, "Reveal", MenuItem::group("Resize pictures", sizes));
+    }
+    if let Some(entry) = pane.selected_entries().find(|entry| entry.drive.as_ref().is_some_and(|drive| drive.ejectable)) {
+        items.insert(1.min(items.len()), MenuItem::request("Eject", Request::Eject(entry.path.clone())));
+    }
     if any_folder {
         let bookmarked = path.is_some_and(|path| app.sh.bookmarks.iter().any(|b| b == path));
         let extras = vec![
@@ -307,6 +318,9 @@ fn place_menu(app: &App, state: &mut MenuState, path: &std::path::Path, kind: Pl
         PlaceKind::Plain => {
             if !fsextra::is_virtual(path) && !app.sh.bookmarks.iter().any(|b| b == path) {
                 extras.push(MenuItem::request("Bookmark", Request::Bookmark(path.to_path_buf())).starting_group());
+            }
+            if app.sh.volumes.iter().any(|volume| volume.place.path == path && volume.info.ejectable) {
+                extras.push(MenuItem::request("Eject", Request::Eject(path.to_path_buf())).starting_group());
             }
         }
     }

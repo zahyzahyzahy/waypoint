@@ -767,6 +767,8 @@ pub enum JobKind {
     Link,
     Restore,
     Purge,
+    /// A resized copy next to each picture.
+    Resize,
 }
 
 pub struct Job {
@@ -775,11 +777,17 @@ pub struct Job {
     pub dest: Option<PathBuf>,
     /// Items in the trash, for restoring or removing them for good.
     pub items: Vec<crate::fsextra::TrashRef>,
+    pub resize: Option<crate::resize::ResizeSpec>,
 }
 
 impl Job {
     pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
-        Job { kind, sources, dest, items: Vec::new() }
+        Job { kind, sources, dest, items: Vec::new(), resize: None }
+    }
+
+    /// Restoring from the trash, or removing from it.
+    pub fn for_trash_items(kind: JobKind, items: Vec<crate::fsextra::TrashRef>) -> Job {
+        Job { kind, sources: Vec::new(), dest: None, items, resize: None }
     }
 }
 
@@ -893,7 +901,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
     ctx.request_repaint();
     let total = match job.kind {
         JobKind::Copy | JobKind::Move | JobKind::Duplicate => job.sources.iter().map(|s| measure(s, stop)).sum(),
-        JobKind::Trash | JobKind::Delete | JobKind::Link => job.sources.len() as u64,
+        JobKind::Trash | JobKind::Delete | JobKind::Link | JobKind::Resize => job.sources.len() as u64,
         JobKind::Restore | JobKind::Purge => job.items.len() as u64,
     };
     shared.lock().unwrap().total = total;
@@ -904,6 +912,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
     let mut finished = 0;
     let mut moved = Vec::new();
     let mut created = Vec::new();
+    let mut already_small = 0;
     if matches!(job.kind, JobKind::Restore | JobKind::Purge) {
         let outcome = if job.kind == JobKind::Restore {
             crate::fsextra::restore_items(job.items.clone())
@@ -941,6 +950,16 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
                 crate::fsextra::make_link(source, &target).map(|()| created.push(target))
             }
             JobKind::Restore | JobKind::Purge => Ok(()),
+            JobKind::Resize => match &job.resize {
+                Some(spec) => crate::resize::resize_one(source, spec).map(|made| {
+                    run.advance(1, source.file_name().unwrap_or_default());
+                    match made {
+                        Some(target) => created.push(target),
+                        None => already_small += 1,
+                    }
+                }),
+                None => Ok(()),
+            },
         };
         match outcome {
             Ok(()) => finished += 1,
@@ -967,9 +986,14 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
         JobKind::Link => "Made shortcuts for",
         JobKind::Restore => "Restored",
         JobKind::Purge => "Removed for good",
+        JobKind::Resize => "Made resized copies of",
     };
     let cancelled = run.stopped();
+    finished -= already_small;
     let mut message = format!("{verb} {finished} {}", plural(finished));
+    if already_small > 0 {
+        message = format!("{message}. {already_small} already small enough");
+    }
     if cancelled {
         message = format!("Stopped. {message}");
     }

@@ -9,7 +9,8 @@ use crate::app::{Action, App, Modal, Request};
 use crate::commands::COMMANDS;
 use crate::fsops;
 use crate::network;
-use crate::settings::{CharacterKeys, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
+use crate::resize::ResizeFit;
+use crate::settings::{CharacterKeys, TREE_GAP_RANGE, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
 use crate::theme::{self, ACCENTS, CUSTOM_COLORS, SCHEMES};
 use crate::view::ViewMode;
 
@@ -19,6 +20,7 @@ pub enum Page {
     Colours,
     Sidebar,
     Files,
+    Pictures,
     Mouse,
     Panels,
     Shortcuts,
@@ -32,6 +34,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Colours, "Colours"),
     (Page::Sidebar, "Sidebar"),
     (Page::Files, "Files and folders"),
+    (Page::Pictures, "Resizing pictures"),
     (Page::Mouse, "Mouse and keyboard"),
     (Page::Panels, "Panels and startup"),
     (Page::Shortcuts, "Keyboard shortcuts"),
@@ -289,6 +292,46 @@ fn colours_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
     }
 }
 
+fn pictures_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    let s = &mut app.sh.settings;
+    heading(ui, "Resizing pictures", cx.accent);
+    ui.label(RichText::new("Right-click pictures and choose Resize pictures. This makes copies, and never changes the originals.").size(11.5).color(cx.dim));
+    cx.choice(ui, "How pictures fit the size", "", &mut s.resize_fit, &[(ResizeFit::Fit, "Keep the whole picture"), (ResizeFit::Fill, "Fill it, cutting off the edges"), (ResizeFit::Stretch, "Stretch to the exact size")]);
+    cx.toggle(ui, "Only make pictures smaller", "Leaves pictures alone that are already smaller.", &mut s.resize_shrink_only);
+    row(ui, cx.query, "JPEG quality", "Higher looks better and makes bigger files.", cx.dim, |ui| ui.add(Slider::new(&mut s.resize_jpeg_quality, 10..=100).suffix("%")).changed());
+
+    heading(ui, "Sizes in the menu", cx.accent);
+    if !visible(cx.query, "Sizes in the menu presets width height") {
+        return;
+    }
+    let mut remove = None;
+    for (index, preset) in s.resize_presets.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.push_id(index, |ui| {
+                ui.add(TextEdit::singleline(&mut preset.name).desired_width(130.0).hint_text("Name"));
+                ui.add(egui::DragValue::new(&mut preset.width).range(1..=crate::resize::LARGEST_SIDE));
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut preset.height).range(1..=crate::resize::LARGEST_SIDE));
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove {
+        s.resize_presets.remove(index);
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("Add a size").clicked() {
+            s.resize_presets.push(crate::resize::ResizePreset { name: "New size".to_owned(), width: 1280, height: 720 });
+        }
+        if ui.button("Restore the standard sizes").clicked() {
+            s.resize_presets = crate::resize::standard_presets();
+        }
+    });
+}
+
 fn sidebar_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     heading(ui, "Sidebar", cx.accent);
     cx.toggle(ui, "Show the sidebar", "", &mut app.sh.show_sidebar);
@@ -315,6 +358,7 @@ fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
     cx.toggle(ui, "Thumbnails on network drives", "Slower, because each picture has to be fetched.", &mut s.thumbnails_network);
     cx.toggle(ui, "Compact paths", "Starts paths at your home folder.", &mut s.compact_paths);
     cx.toggle(ui, "Path trail", "Keeps subfolders you visited in the path bar.", &mut s.breadcrumb_trail);
+    row(ui, cx.query, "Tree arrow spacing", "Space between a tree's arrows and the checkboxes.", cx.dim, |ui| ui.add(Slider::new(&mut s.tree_gap, TREE_GAP_RANGE).step_by(1.0)).changed());
 
     heading(ui, "Folder sizes", cx.accent);
     fx.relist |= cx.toggle(ui, "Calculate folder sizes", "Adds up each folder in the background.", &mut s.folder_sizes);
@@ -514,6 +558,7 @@ fn draw_page(page: Page, app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut Settin
         Page::Colours => colours_page(app, ui, cx, fx),
         Page::Sidebar => sidebar_page(app, ui, cx),
         Page::Files => files_page(app, ui, cx, fx),
+        Page::Pictures => pictures_page(app, ui, cx),
         Page::Mouse => mouse_page(app, ui, cx),
         Page::Panels => panels_page(app, ui, cx),
         Page::Shortcuts => shortcuts_page(app, ui, cx),

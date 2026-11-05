@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use eframe::egui::{self, Align, Button, Color32, Frame, Key, Layout, Margin, Modifiers, RichText, ScrollArea, TextEdit, Ui};
 
 use super::gid;
-use crate::app::{App, BatchRename, Modal};
+use crate::app::{App, BatchRename, FindReplaceState, Modal};
+use crate::rename::{self, NameScope, TextFormat};
+use crate::resize::ResizePreset;
 use crate::fsextra::{self, LetterCase};
 use crate::fsops::{Job, JobKind};
 
@@ -87,6 +89,126 @@ pub fn batch_rename(app: &mut App, ui: &mut Ui, mut state: BatchRename) -> Optio
         return None;
     }
     Some(Modal::BatchRename(state))
+}
+
+pub fn find_replace(app: &mut App, ui: &mut Ui, mut state: Box<FindReplaceState>) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    let p = app.sh.palette;
+    let (mut close, mut apply) = (false, false);
+    if state.preview.as_ref().is_none_or(|(options, _)| *options != state.options) {
+        state.preview = Some((state.options.clone(), rename::preview(&state.sources, &state.options)));
+    }
+
+    egui::Modal::new(gid("find-replace")).frame(Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(16))).show(&ctx, |ui| {
+        ui.set_width(600.0_f32.min(ctx.content_rect().width() - 80.0));
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        ui.label(RichText::new(format!("Find and replace in {} names", state.sources.len())).size(16.0).strong());
+        let options = &mut state.options;
+        let find = ui.add(TextEdit::singleline(&mut options.find).hint_text("Find").desired_width(f32::INFINITY));
+        if std::mem::take(&mut state.fresh) {
+            find.request_focus();
+        }
+        ui.add(TextEdit::singleline(&mut options.replace).hint_text("Replace with").desired_width(f32::INFINITY));
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut options.regex, "Regular expression").on_hover_text("Groups go in the replacement as $1, or ${1} when letters follow");
+            ui.checkbox(&mut options.match_case, "Match case");
+            ui.checkbox(&mut options.all, "Every match").on_hover_text("Off changes only the first match in each name");
+            ui.checkbox(&mut options.number, "Number items").on_hover_text("${} in the replacement becomes a number. ${start=10,increment=2,padding=3} sets how it counts");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Change").color(p.dim));
+            ui.selectable_value(&mut options.scope, NameScope::NameAndExtension, "Whole name");
+            ui.selectable_value(&mut options.scope, NameScope::NameOnly, "Name only");
+            ui.selectable_value(&mut options.scope, NameScope::ExtensionOnly, "Extension only");
+            ui.add_space(8.0);
+            ui.checkbox(&mut options.skip_folders, "Skip folders");
+            ui.checkbox(&mut options.skip_files, "Skip files");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Letters").color(p.dim));
+            ui.selectable_value(&mut options.format, TextFormat::Keep, "Keep");
+            ui.selectable_value(&mut options.format, TextFormat::Lower, "lower");
+            ui.selectable_value(&mut options.format, TextFormat::Upper, "UPPER");
+            ui.selectable_value(&mut options.format, TextFormat::Title, "Every Word");
+            ui.selectable_value(&mut options.format, TextFormat::Sentence, "First word");
+        });
+        ui.label(RichText::new("Dates in the replacement: $YYYY $YY $MM $DD $hh $mm $ss, from when the file was created.").size(11.5).color(p.faint));
+        ui.separator();
+        let Some((_, preview)) = &state.preview else { return };
+        ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+            for row in preview.rows.iter().take(1000) {
+                let old = row.path.file_name().unwrap_or_default().to_string_lossy();
+                ui.horizontal(|ui| {
+                    if row.new_name == old {
+                        ui.add(egui::Label::new(RichText::new(old).size(12.5).color(p.faint)).truncate());
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(old).size(12.5).color(p.dim)).truncate());
+                        ui.label(RichText::new("→").color(p.faint));
+                        ui.add(egui::Label::new(RichText::new(&row.new_name).size(12.5)).truncate());
+                    }
+                });
+            }
+        });
+        if let Some(problem) = &preview.problem {
+            ui.label(RichText::new(problem).color(p.danger));
+        }
+        ui.separator();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let usable = preview.problem.is_none() && !preview.plan.is_empty();
+            let label = if preview.plan.is_empty() { "Nothing to rename".to_owned() } else { format!("Rename {}", preview.plan.len()) };
+            apply |= ui.add_enabled(usable, Button::new(label)).clicked();
+            close |= ui.button("Cancel").clicked();
+        });
+    });
+
+    let (enter, escape) = ctx.input_mut(|i| (i.key_pressed(Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+    if escape || close {
+        return None;
+    }
+    let ready = state.preview.as_ref().is_some_and(|(_, preview)| preview.problem.is_none() && !preview.plan.is_empty());
+    if (apply || enter) && ready {
+        let Some((_, preview)) = &state.preview else { return None };
+        match fsextra::run_batch(&preview.plan) {
+            Ok(count) => {
+                app.sh.undo.push(crate::fsops::UndoStep::renames(&preview.plan));
+                app.sh.say(format!("Renamed {count} items"), false);
+                app.refresh_visible(&ctx);
+            }
+            Err(message) => app.sh.say(message, true),
+        }
+        return None;
+    }
+    Some(Modal::FindReplace(state))
+}
+
+pub fn resize_custom(app: &mut App, ui: &mut Ui, mut width: u32, mut height: u32) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    let p = app.sh.palette;
+    let (mut close, mut apply) = (false, false);
+    egui::Modal::new(gid("resize-custom")).frame(Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(16))).show(&ctx, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+        ui.label(RichText::new("Resize to a custom size").size(16.0).strong());
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut width).range(1..=crate::resize::LARGEST_SIDE).suffix(" wide"));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut height).range(1..=crate::resize::LARGEST_SIDE).suffix(" high"));
+        });
+        ui.label(RichText::new("Makes copies. How they fit is under Settings, Resizing pictures.").size(11.5).color(p.faint));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            apply |= ui.button("Resize").clicked();
+            close |= ui.button("Cancel").clicked();
+        });
+    });
+    let (enter, escape) = ctx.input_mut(|i| (i.key_pressed(Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+    if escape || close {
+        return None;
+    }
+    if apply || enter {
+        let name = format!("{width}x{height}");
+        app.resize_selected(ResizePreset { name, width, height });
+        return None;
+    }
+    Some(Modal::ResizeCustom { width, height })
 }
 
 pub fn save_layout(app: &mut App, ui: &mut Ui, mut name: String, mut fresh: bool) -> Option<Modal> {
@@ -171,7 +293,7 @@ pub fn confirm_delete(app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option
         Some(true) => {
             if in_trash {
                 let items: Vec<_> = app.pane().selected_entries().filter_map(|e| e.trash.clone()).collect();
-                app.sh.worker.submit(Job { kind: JobKind::Purge, sources: Vec::new(), dest: None, items });
+                app.sh.worker.submit(Job::for_trash_items(JobKind::Purge, items));
             } else {
                 app.sh.worker.submit(Job::new(JobKind::Delete, paths, None));
             }
@@ -209,7 +331,7 @@ pub fn confirm_empty_trash(app: &mut App, ui: &mut Ui) -> Option<Modal> {
     match decision {
         Some(true) => {
             match fsextra::all_trash_items() {
-                Ok(items) => app.sh.worker.submit(Job { kind: JobKind::Purge, sources: Vec::new(), dest: None, items }),
+                Ok(items) => app.sh.worker.submit(Job::for_trash_items(JobKind::Purge, items)),
                 Err(message) => app.sh.say(message, true),
             }
             None

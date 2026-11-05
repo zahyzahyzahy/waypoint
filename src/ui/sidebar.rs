@@ -85,6 +85,19 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 let free = format!("{} free of {}", fsops::format_size(volume.info.free), fsops::format_size(volume.info.total));
                 let response = response.on_hover_text(format!("{free}\n{}", volume.info.file_system));
                 place_menu(ui, &response, sh, &path, PlaceKind::Plain);
+                if volume.info.ejectable {
+                    let spot = Rect::from_center_size(pos2(response.rect.right() - 13.0, response.rect.center().y - 1.0), vec2(18.0, 18.0));
+                    let tip = super::tip_for(sh, "Eject", Action::EjectDrive);
+                    let eject = ui.interact(spot, gid(("eject", &path)), Sense::click()).on_hover_text(tip);
+                    let lit = ui.ctx().animate_bool(eject.id.with("lit"), eject.hovered());
+                    if lit > 0.0 {
+                        ui.painter().rect_filled(spot, p.radius, p.border.gamma_multiply(lit));
+                    }
+                    draw_icon(ui.painter(), spot.shrink(3.0), Icon::Eject, if eject.hovered() { p.text } else { p.dim });
+                    if eject.clicked() {
+                        sh.requests.push(Request::Eject(path.clone()));
+                    }
+                }
             }
         }
 

@@ -38,7 +38,16 @@ because it's signed for your own use rather than through an Apple developer acco
   other controls say what they do and which keys do the same.
 - **Folder sizes:** worked out in the background and usable for sorting.
 - **Inspector:** details and previews of pictures and PDFs (zoom and pan), text (line numbers, wrap, filter) and folders.
-- **Thumbnails:** pictures and the first page of PDFs, using the system's own PDF reader.
+- **Thumbnails:** pictures, SVG drawings and the first page of PDFs, using the system's own PDF reader.
+- **Resizing pictures:** right-click pictures and choose a size to make resized copies. The sizes, how pictures
+  fit and the JPEG quality are under Settings, Resizing pictures.
+- **Find and replace in names:** with a live preview, regular expressions, letter case, numbering and dates.
+  Works on what's selected, or everything listed if nothing is. Cmd/Ctrl+Shift+F2, and it can be undone.
+- **Status bar buttons:** click the folder count to hide folders and show only files, or the file count to do the
+  opposite. The button beside them changes the order: folders first, files first or mixed.
+- **Folder views:** the save button in the path bar saves this folder's view, then switches between it and the
+  default view. Right-click it for more. The star beside it bookmarks the folder.
+- **Eject:** an eject button beside removable drives in the sidebar, or right-click the drive.
 - **Files:** copy, cut and paste through the system clipboard, duplicate, shortcuts, new file or folder,
   rename, rename many at once with a pattern, send to the next panel, drag and drop.
 - **Trash:** list it, restore items, remove them for good, or empty it. On a Mac, restoring goes through Finder.

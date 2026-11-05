@@ -126,6 +126,8 @@ pub struct DriveInfo {
     pub total: u64,
     pub free: u64,
     pub removable: bool,
+    /// Worth offering Eject for, which covers more than the system's idea of removable.
+    pub ejectable: bool,
 }
 
 impl DriveInfo {
@@ -152,6 +154,25 @@ fn is_user_volume(mount: &Path) -> bool {
     !["/proc", "/sys", "/dev", "/run", "/snap", "/boot"].iter().any(|skip| text.starts_with(skip))
 }
 
+fn is_network_system(system: &str) -> bool {
+    ["nfs", "smb", "cifs", "afp", "webdav", "9p"].iter().any(|name| system.contains(name))
+}
+
+/// Finder offers Eject for anything in /Volumes, and external USB disks don't count as removable
+/// on Windows, so the system's flag alone would miss them.
+fn can_eject(mount: &Path, file_system: &str, removable: bool) -> bool {
+    if is_network_system(&file_system.to_lowercase()) {
+        return false;
+    }
+    if cfg!(debug_assertions) && std::env::var_os("WAYPOINT_FAKE_EJECT").is_some() {
+        return true;
+    }
+    if cfg!(target_os = "macos") {
+        return mount != Path::new("/") && mount.starts_with("/Volumes");
+    }
+    removable || crate::system::is_usb_drive(mount)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DiskClass {
     HardDisk,
@@ -166,7 +187,7 @@ pub fn disk_class(path: &Path) -> DiskClass {
         let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else { return Vec::new() };
         disks.iter().map(|disk| {
             let system = disk.file_system().to_string_lossy().to_lowercase();
-            let class = if ["nfs", "smb", "cifs", "afp", "webdav", "9p"].iter().any(|name| system.contains(name)) {
+            let class = if is_network_system(&system) {
                 DiskClass::Network
             } else if disk.kind() == sysinfo::DiskKind::HDD {
                 DiskClass::HardDisk
@@ -203,12 +224,9 @@ pub fn find_volumes() -> Vec<Volume> {
         } else {
             name
         };
-        let info = DriveInfo {
-            file_system: disk.file_system().to_string_lossy().to_uppercase(),
-            total: disk.total_space(),
-            free: disk.available_space(),
-            removable: disk.is_removable(),
-        };
+        let file_system = disk.file_system().to_string_lossy().to_uppercase();
+        let ejectable = can_eject(&mount, &file_system, disk.is_removable());
+        let info = DriveInfo { file_system, total: disk.total_space(), free: disk.available_space(), removable: disk.is_removable(), ejectable };
         volumes.push(Volume { place: Place { label, path: mount }, info });
     }
     volumes.sort_by(|a, b| a.place.path.cmp(&b.place.path));
@@ -444,27 +462,40 @@ pub fn apply_pattern(pattern: &str, source: &RenameSource, number: u64, width: u
 
 /// Works out every new name, and why the plan can't go ahead if it can't.
 pub fn plan_batch(sources: &[RenameSource], pattern: &str, start: u64, case: LetterCase) -> Result<Vec<(PathBuf, String)>, String> {
-    let moving: HashSet<&Path> = sources.iter().map(|s| s.path.as_path()).collect();
     // Numbers are as wide as the count of files, so they sort properly: 01 to 12.
     let width = sources.len().to_string().len();
+    let plan: Vec<(PathBuf, String)> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| (source.path.clone(), apply_pattern(pattern, source, start + index as u64, width, case)))
+        .collect();
+    check_plan(&plan)?;
+    Ok(plan)
+}
+
+/// Why these renames can't go ahead, if they can't.
+pub fn check_plan(plan: &[(PathBuf, String)]) -> Result<(), String> {
+    let moving: HashSet<PathBuf> = plan.iter().map(|(path, _)| comparable(path)).collect();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut plan = Vec::with_capacity(sources.len());
-    for (index, source) in sources.iter().enumerate() {
-        let name = apply_pattern(pattern, source, start + index as u64, width, case);
-        if let Some(reason) = crate::fsops::invalid_name_reason(&name) {
+    for (path, name) in plan {
+        if let Some(reason) = crate::fsops::invalid_name_reason(name) {
             return Err(reason.to_owned());
         }
-        let parent = source.path.parent().ok_or("This can't be renamed.")?;
-        let target = parent.join(&name);
-        if !seen.insert(comparable(&target)) {
-            return Err(format!("Two files would both be called \"{name}\". Try adding {{n}}."));
+        // Renaming a folder would lose track of anything inside it.
+        if path.ancestors().skip(1).any(|parent| moving.contains(&comparable(parent))) {
+            return Err("A folder and something inside it can't be renamed together.".to_owned());
         }
-        if !moving.contains(target.as_path()) && fs::symlink_metadata(&target).is_ok() {
+        let parent = path.parent().ok_or("This can't be renamed.")?;
+        let target = parent.join(name);
+        let key = comparable(&target);
+        if !seen.insert(key.clone()) {
+            return Err(format!("Two files would both be called \"{name}\". Try adding a number."));
+        }
+        if !moving.contains(&key) && fs::symlink_metadata(&target).is_ok() {
             return Err(format!("\"{name}\" already exists."));
         }
-        plan.push((source.path.clone(), name));
     }
-    Ok(plan)
+    Ok(())
 }
 
 /// Case-insensitive disks treat `A.txt` and `a.txt` as the same file.
@@ -619,7 +650,7 @@ mod tests {
 
     #[test]
     fn drive_fullness_handles_an_empty_total() {
-        let drive = |total, free| DriveInfo { file_system: String::new(), total, free, removable: false };
+        let drive = |total, free| DriveInfo { file_system: String::new(), total, free, removable: false, ejectable: false };
         assert_eq!(drive(0, 0).percent_full(), 0);
         assert_eq!(drive(200, 50).percent_full(), 75);
     }

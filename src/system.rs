@@ -40,6 +40,90 @@ fn shell_verb(paths: &[PathBuf], verb: &str) -> Result<(), String> {
     shell.invoke_verb(verb)
 }
 
+/// Whether a drive letter is on a USB connection. Only asks about the disk, and opens nothing on it.
+#[cfg(windows)]
+pub fn is_usb_drive(mount: &Path) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{BusTypeUsb, CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows::Win32::System::Ioctl::{PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY};
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let Some(letter) = mount.to_string_lossy().chars().next().filter(char::is_ascii_alphabetic) else { return false };
+    let name = HSTRING::from(format!(r"\\.\{letter}:"));
+    let Ok(handle) = (unsafe { CreateFileW(&name, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }) else {
+        return false;
+    };
+    let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, ..Default::default() };
+    let mut description = STORAGE_DEVICE_DESCRIPTOR::default();
+    let asked = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(std::ptr::from_ref(&query).cast()),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(std::ptr::from_mut(&mut description).cast()),
+            size_of::<STORAGE_DEVICE_DESCRIPTOR>() as u32,
+            None,
+            None,
+        )
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    asked.is_ok() && description.BusType == BusTypeUsb
+}
+
+#[cfg(not(windows))]
+pub fn is_usb_drive(_mount: &Path) -> bool {
+    false
+}
+
+/// Asks the system to eject a drive, from a background thread, and waits to see that it went.
+pub fn eject(mount: &Path) -> Result<(), String> {
+    if cfg!(debug_assertions) && std::env::var_os("WAYPOINT_FAKE_EJECT").is_some() {
+        return Ok(());
+    }
+    request_eject(mount)?;
+    for _ in 0..20 {
+        if !mount.exists() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    Err("It didn't eject. Something may still be using it.".to_owned())
+}
+
+#[cfg(windows)]
+fn request_eject(mount: &Path) -> Result<(), String> {
+    // The same command Explorer has, which also tells Windows to let go of the hardware.
+    let shell = crate::shellmenu::ShellMenu::for_items(&[mount.to_path_buf()], mount, false).ok_or("Windows doesn't offer that for this drive")?;
+    shell.invoke_verb("eject")
+}
+
+#[cfg(target_os = "macos")]
+fn request_eject(mount: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("/usr/sbin/diskutil").arg("eject").arg(mount).output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // A disk that's only partly ours can refuse to eject but still unmount.
+    let output = std::process::Command::new("/usr/sbin/diskutil").arg("unmount").arg(mount).output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("It didn't eject. Something may still be using it.".to_owned())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn request_eject(mount: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("gio").args(["mount", "--eject"]).arg(mount).output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
 #[cfg(windows)]
 pub fn show_properties(paths: &[PathBuf]) -> Result<(), String> {
     shell_verb(paths, "properties")

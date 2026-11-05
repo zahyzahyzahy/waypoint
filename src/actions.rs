@@ -10,7 +10,7 @@ use crate::network;
 use crate::system;
 use crate::ui::connect::ConnectState;
 use crate::ui::settings_page::SettingsState;
-use crate::app::{Action, App, BatchRename, Clip, ClosedTab, DropHow, ImageScale, Inspector, Modal, PaletteMode, PaletteState, Panel, RenameState, Request};
+use crate::app::{Action, App, BatchRename, Clip, ClosedTab, DropHow, FindReplaceState, ImageScale, Inspector, Modal, PaletteMode, PaletteState, Panel, RenameState, Request};
 use crate::fsextra::{self, LetterCase, RenameSource};
 use crate::github;
 use crate::fsops::{self, FolderOrder, Job, JobKind, SortKey};
@@ -30,7 +30,7 @@ impl App {
         if github::is_github(&self.pane().dir)
             && matches!(
                 action,
-                A::NewFolder | A::NewFile | A::Rename | A::BatchRename | A::Copy | A::Cut | A::Paste | A::PasteShortcut | A::Duplicate
+                A::NewFolder | A::NewFile | A::Rename | A::BatchRename | A::FindReplaceNames | A::ResizeCustom | A::Copy | A::Cut | A::Paste | A::PasteShortcut | A::Duplicate
                     | A::Trash | A::DeleteForever | A::CopyToNextPanel | A::CopyToPreviousPanel | A::MoveToNextPanel | A::MoveToPreviousPanel
                     | A::Reveal | A::OpenTerminal | A::Compress | A::MakeShortcut | A::OpenWith | A::Properties | A::QuickLook
             )
@@ -310,6 +310,38 @@ impl App {
             A::NewFile => self.new_item(true, ctx),
             A::Rename => self.start_rename(),
             A::BatchRename => self.start_batch_rename(),
+            A::FindReplaceNames => self.start_find_replace(),
+            A::ResizeCustom => {
+                if self.pictures_to_resize().is_empty() {
+                    self.sh.say("Select some pictures to resize first", false);
+                } else {
+                    self.sh.modal = Some(Modal::ResizeCustom { width: 1280, height: 720 });
+                }
+            }
+            A::ResizeSettings => {
+                let mut state = crate::ui::settings_page::SettingsState::new(ctx);
+                state.page = crate::ui::settings_page::Page::Pictures;
+                self.sh.modal = Some(Modal::Options(Box::new(state)));
+            }
+            A::EjectDrive => match self.drive_to_eject() {
+                Some(path) => self.sh.requests.push(Request::Eject(path)),
+                None => self.sh.say("That isn't a drive that can be ejected", false),
+            },
+            A::ToggleFolderView => {
+                let dir = self.pane().dir.clone();
+                if !fsextra::is_virtual(&dir) {
+                    if crate::settings::view_for(&self.sh.folder_views, &dir).is_none() {
+                        self.remember_view(false);
+                    } else {
+                        let pane = self.pane_mut();
+                        pane.use_default_view = !pane.use_default_view;
+                        pane.needs_view = true;
+                        pane.view_is_special = true;
+                        let now = if pane.use_default_view { "Using the default view" } else { "Using this folder's saved view" };
+                        self.sh.say(now, false);
+                    }
+                }
+            }
             A::Copy => self.set_clip(false),
             A::Cut => self.set_clip(true),
             A::Paste => self.paste(false),
@@ -345,11 +377,11 @@ impl App {
                 if items.is_empty() {
                     self.sh.say("Select something in the trash to restore", false);
                 } else {
-                    self.sh.worker.submit(Job { kind: JobKind::Restore, sources: Vec::new(), dest: None, items });
+                    self.sh.worker.submit(Job::for_trash_items(JobKind::Restore, items));
                 }
             }
             A::RestoreAll => match fsextra::all_trash_items() {
-                Ok(items) => self.sh.worker.submit(Job { kind: JobKind::Restore, sources: Vec::new(), dest: None, items }),
+                Ok(items) => self.sh.worker.submit(Job::for_trash_items(JobKind::Restore, items)),
                 Err(message) => self.sh.say(message, true),
             },
             A::EmptyTrash => self.sh.modal = Some(Modal::ConfirmEmptyTrash),
@@ -427,6 +459,7 @@ impl App {
             }
             A::RestoreView => {
                 let pane = self.pane_mut();
+                pane.use_default_view = false;
                 pane.needs_view = true;
                 pane.view_is_special = true;
             }
@@ -1112,6 +1145,73 @@ impl App {
         self.sh.modal = Some(Modal::BatchRename(BatchRename { sources, pattern, start: 1, case: LetterCase::Keep }));
     }
 
+    fn start_find_replace(&mut self) {
+        if self.pane().is_virtual() {
+            return;
+        }
+        // With nothing selected, it works on everything listed.
+        let pane = self.pane();
+        let source = |e: &fsops::Entry| RenameSource { path: e.path.clone(), created: e.created, modified: e.modified };
+        let mut sources: Vec<RenameSource> = pane.selected_entries().map(source).collect();
+        if sources.is_empty() {
+            sources = pane.view.iter().map(|&index| source(&pane.entries[index as usize])).collect();
+        }
+        if sources.is_empty() {
+            self.sh.say("There's nothing here to rename", false);
+            return;
+        }
+        self.sh.modal = Some(Modal::FindReplace(Box::new(FindReplaceState { sources, options: Default::default(), preview: None, fresh: true })));
+    }
+
+    fn pictures_to_resize(&self) -> Vec<PathBuf> {
+        self.pane().selected_entries().filter(|entry| entry.is_file && crate::resize::can_resize(&entry.path)).map(|entry| entry.path.clone()).collect()
+    }
+
+    pub fn resize_selected(&mut self, preset: crate::resize::ResizePreset) {
+        let sources = self.pictures_to_resize();
+        if sources.is_empty() {
+            self.sh.say("Select some pictures to resize first", false);
+            return;
+        }
+        let settings = &self.sh.settings;
+        let resize = Some(crate::resize::ResizeSpec { preset, fit: settings.resize_fit, shrink_only: settings.resize_shrink_only, jpeg_quality: settings.resize_jpeg_quality });
+        self.sh.worker.submit(Job { resize, ..Job::new(JobKind::Resize, sources, None) });
+    }
+
+    /// The selected drive, or else the one this folder is on.
+    fn drive_to_eject(&self) -> Option<PathBuf> {
+        let pane = self.pane();
+        if let Some(entry) = pane.selected_entries().find(|entry| entry.drive.as_ref().is_some_and(|drive| drive.ejectable)) {
+            return Some(entry.path.clone());
+        }
+        self.sh.volumes.iter().filter(|volume| volume.info.ejectable && pane.dir.starts_with(&volume.place.path)).max_by_key(|volume| volume.place.path.as_os_str().len()).map(|volume| volume.place.path.clone())
+    }
+
+    /// Lets go of the drive first, because a folder open on it would stop it ejecting.
+    fn eject(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if self.sh.ejecting.is_some() {
+            return;
+        }
+        for panel in &mut self.panels {
+            for pane in &mut panel.tabs {
+                if pane.dir.starts_with(&path) {
+                    pane.navigate(PathBuf::from(fsextra::COMPUTER), ctx);
+                }
+            }
+        }
+        self.sh.say("Ejecting…", false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            // Long enough for the folder watchers to let go.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let name = path.to_string_lossy().into_owned();
+            let _ = tx.send(crate::system::eject(&path).map(|()| format!("{name} can be removed safely")));
+            wake.request_repaint();
+        });
+        self.sh.ejecting = Some(rx);
+    }
+
     pub fn finish_rename(&mut self, ctx: &egui::Context) {
         let Some(state) = &mut self.sh.rename else { return };
         state.age += 1;
@@ -1239,6 +1339,7 @@ impl App {
         }
         self.sh.folder_views.insert(dir, SavedView { view, subfolders });
         self.pane_mut().view_is_special = true;
+        self.pane_mut().use_default_view = false;
         let scope = if subfolders { "this folder and its subfolders" } else { "this folder" };
         self.sh.say(format!("View saved for {scope}"), false);
     }
@@ -1345,7 +1446,10 @@ impl App {
                     }
                 }
                 Request::SaveViewFor(subfolders) => self.remember_view(subfolders),
+                Request::ResizeImages(preset) => self.resize_selected(preset),
+                Request::Eject(path) => self.eject(path, ctx),
                 Request::ForgetViewForFolder => {
+                    self.pane_mut().use_default_view = false;
                     let dir = self.pane().dir.clone();
                     self.sh.folder_views.remove(&dir);
                 }

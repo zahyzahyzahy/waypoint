@@ -43,6 +43,8 @@ pub fn modal(app: &mut App, ui: &mut Ui) {
         Modal::SaveLayout { name, fresh } => super::options::save_layout(app, ui, name, fresh),
         Modal::Options(state) => super::settings_page::settings_window(app, ui, *state),
         Modal::BatchRename(state) => super::options::batch_rename(app, ui, state),
+        Modal::FindReplace(state) => super::options::find_replace(app, ui, state),
+        Modal::ResizeCustom { width, height } => super::options::resize_custom(app, ui, width, height),
         Modal::ConfirmDelete(paths) => super::options::confirm_delete(app, ui, paths),
         Modal::ConfirmEmptyTrash => super::options::confirm_empty_trash(app, ui),
         Modal::ContextMenu(state) => super::context_menu::context_menu(app, ui, state),

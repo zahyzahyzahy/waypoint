@@ -81,6 +81,19 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] Open a repository and a folder inside it, then open a file: a copy opens in its usual app
 - [ ] Press Backspace to go back up, and try deleting something: it says GitHub is read only
 
+**New buttons and tools**
+- [ ] A folder with an .svg file shows a picture of it in a big icon view
+- [ ] Right-click a picture, choose Resize pictures, then a size: a copy appears beside it and the original stays
+- [ ] Change the sizes under Settings, Resizing pictures: the right-click menu changes to match
+- [ ] Press Cmd+Shift+F2, type something to find and something to replace it with: the preview updates, Return renames, and Cmd+Z undoes it
+- [ ] Plug in a USB drive or open a disk image: an eject button shows beside it in the sidebar, and clicking it ejects it
+- [ ] With a folder open on that drive, eject it: the window moves to Computer and the drive goes
+- [ ] Click the folder count at the bottom left: folders hide. Click it again: they come back
+- [ ] Click the button beside the counts three times: folders first, files first, then mixed
+- [ ] Change a folder's view and click the save button in the path bar: it lights up. Click again: the default view. Again: the saved view
+- [ ] Click the star in the path bar: the folder is bookmarked in the sidebar
+- [ ] In tree view, the arrows and checkboxes no longer crowd each other. The space is under Settings, Files and folders, Tree arrow spacing
+
 **Movement**
 - [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open
 - [ ] Nothing feels slow or late. If it does, say which part. Settings can turn animations off
