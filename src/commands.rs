@@ -30,6 +30,7 @@ pub enum Action {
     GroupNone, GroupName, GroupSize, GroupModified, GroupCreated, GroupAccessed, GroupType, GroupItems, GroupDeleted,
     GroupOriginal, GroupFree, GroupFileSystem, GroupPercent, CollapseGroups, ExpandGroups,
     SizeColumnsToFit, RestoreColumns,
+    OpenGitHub, OpenOnGitHub, CopyGitHubLink,
     Undo, CopyName, SelectSameType, ComparePanels, UiZoomIn, UiZoomOut, UiZoomReset,
     ContextMenu, ConnectShare, OpenWith, Properties, QuickLook, Compress, MakeShortcut,
 }
@@ -71,6 +72,9 @@ pub const COMMANDS: &[Command] = &[
     c(A::FolderDropdown, "Go", "Show subfolders of this folder", "dropdown list", &["Alt+ArrowDown"]),
     c(A::OpenComputer, "Go", "Show all drives", "computer root this pc storage volumes", &[]),
     c(A::OpenTrash, "Go", "Show the trash", "recycle bin deleted", &[]),
+    c(A::OpenGitHub, "Go", "Show my GitHub repositories", "git code repo browse", &[]),
+    c(A::OpenOnGitHub, "Open", "Open on GitHub's website", "browser git repo", &[]),
+    c(A::CopyGitHubLink, "Files", "Copy GitHub link", "url address git repo", &[]),
     c(A::ToggleBookmark, "Go", "Bookmark this folder", "pin favourite save", &["Mod+Shift+D"]),
     c(A::ClearBookmarks, "Go", "Clear all bookmarks", "remove delete", &[]),
     c(A::ClearRecents, "Go", "Clear recent paths", "remove delete history", &[]),

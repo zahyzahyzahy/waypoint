@@ -264,6 +264,7 @@ fn goto_items(app: &App, state: &PaletteState) -> Vec<(i32, Row, Item)> {
         add("Place", place.label.clone(), place.path.clone(), 30);
     }
     add("Place", "Computer".to_owned(), PathBuf::from(fsextra::COMPUTER), 20);
+    add("Place", "GitHub".to_owned(), PathBuf::from(crate::github::ROOT), 20);
     add("Place", if cfg!(windows) { "Recycle Bin" } else { "Trash" }.to_owned(), PathBuf::from(fsextra::TRASH), 20);
     for volume in &app.sh.volumes {
         add("Drive", volume.place.label.clone(), volume.place.path.clone(), 20);

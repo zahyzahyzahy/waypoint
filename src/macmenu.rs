@@ -181,6 +181,7 @@ impl MacMenu {
             Some(("Go to Folder…", A::GoTo)),
             Some(("Computer", A::OpenComputer)),
             Some(("Trash", A::OpenTrash)),
+            Some(("GitHub", A::OpenGitHub)),
             None,
             Some(("Bookmark This Folder", A::ToggleBookmark)),
         ]);

@@ -61,7 +61,28 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] It's now listed under Network in the sidebar, and its files open
 - [ ] Right-click it there and choose Disconnect: it disconnects
 - [ ] Click it again: it reconnects
-- [ ] Type just the computer's name, such as `nas`: the Mac asks which folder you want
+- [ ] Type just the computer's name, such as `nas`: its shared folders are listed. If that fails, type your name and password and try again, or click "Let the Mac ask"
+- [ ] Click "Add all to Network": every folder appears under Network, and clicking one connects to it
+- [ ] Right-click a folder under Network and choose "Add all folders on…"
+
+**Typing and hints**
+- [ ] Click Downloads under Places, then Documents, then Downloads again: each click works, even once they're in Recent
+- [ ] Start typing in a folder: a text cursor appears in the filter box
+- [ ] Press Backspace more times than there are letters: you stay in the same folder
+- [ ] Press Esc, then Backspace: you go up a folder
+- [ ] Rest the pointer on a file for about 1.5 seconds: its details appear
+- [ ] Rest the pointer on a button or the filter box: it shows the keys, such as Cmd+F, and they're shown the Mac way
+- [ ] Click the zoom percentage at the bottom right, type 50 and press Return
+
+**PDFs and GitHub**
+- [ ] A folder of PDFs shows their first pages in a big icon view, and in the inspector
+- [ ] Click My repositories under GitHub: your repositories are listed (needs the `gh` tool signed in, or a token under Settings, GitHub)
+- [ ] Open a repository and a folder inside it, then open a file: a copy opens in its usual app
+- [ ] Press Backspace to go back up, and try deleting something: it says GitHub is read only
+
+**Movement**
+- [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open
+- [ ] Nothing feels slow or late. If it does, say which part. Settings can turn animations off
 
 ## Send back
 

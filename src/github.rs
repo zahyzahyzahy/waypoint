@@ -1,0 +1,474 @@
+//! Browsing GitHub like folders, read only. `github:` is your own repositories, `github:owner` is
+//! someone's, and `github:owner/repo/some/folder` is inside a repository.
+//!
+//! It talks to GitHub through the system's `curl`, which keeps the app small. The sign-in goes to
+//! curl through a pipe, where other programs can't see it.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use crate::fsops::{self, Entry, Kind, ListMsg};
+
+pub const ROOT: &str = "github:";
+const API: &str = "https://api.github.com";
+const WEB: &str = "https://github.com";
+const PER_PAGE: usize = 100;
+const MOST_PAGES: usize = 10;
+
+pub fn is_github(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| text.starts_with(ROOT))
+}
+
+/// The pieces after `github:`: owner, repository, then folders.
+fn parts(path: &Path) -> Vec<String> {
+    let text = path.to_string_lossy();
+    let rest = text.strip_prefix(ROOT).unwrap_or(&text);
+    rest.split(['/', '\\']).filter(|part| !part.is_empty()).map(str::to_owned).collect()
+}
+
+fn path_of(parts: &[String]) -> PathBuf {
+    PathBuf::from(format!("{ROOT}{}", parts.join("/")))
+}
+
+/// One level up, or nothing from the top.
+pub fn parent(path: &Path) -> Option<PathBuf> {
+    let parts = parts(path);
+    let (_, rest) = parts.split_last()?;
+    Some(path_of(rest))
+}
+
+pub fn title(path: &Path) -> String {
+    parts(path).pop().unwrap_or_else(|| "GitHub".to_owned())
+}
+
+/// The clickable pieces of the path bar.
+pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    let parts = parts(path);
+    let mut crumbs = vec![("GitHub".to_owned(), PathBuf::from(ROOT))];
+    for (index, part) in parts.iter().enumerate() {
+        crumbs.push((part.clone(), path_of(&parts[..=index])));
+    }
+    crumbs
+}
+
+/// Where this is on the GitHub website.
+pub fn web_url(path: &Path, is_dir: bool) -> String {
+    let parts = parts(path);
+    match parts.as_slice() {
+        [] => WEB.to_owned(),
+        [owner] => format!("{WEB}/{owner}"),
+        [owner, repo] => format!("{WEB}/{owner}/{repo}"),
+        [owner, repo, rest @ ..] => {
+            let kind = if is_dir { "tree" } else { "blob" };
+            format!("{WEB}/{owner}/{repo}/{kind}/HEAD/{}", encode_path(rest))
+        }
+    }
+}
+
+/// Understands `github:owner/repo` and links such as `https://github.com/owner/repo`.
+pub fn from_text(text: &str) -> Option<PathBuf> {
+    if text.starts_with(ROOT) {
+        return Some(PathBuf::from(text));
+    }
+    let rest = text.strip_prefix("https://github.com").or_else(|| text.strip_prefix("github.com"))?;
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return None;
+    }
+    let mut pieces: Vec<String> = rest.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
+    // A link into a repository has `tree/branch` or `blob/branch` before the folders.
+    if pieces.len() >= 4 && (pieces[2] == "tree" || pieces[2] == "blob") {
+        pieces.drain(2..4);
+    }
+    if let Some(repo) = pieces.get_mut(1) {
+        *repo = repo.trim_end_matches(".git").to_owned();
+    }
+    Some(path_of(&pieces))
+}
+
+fn encode_path(parts: &[String]) -> String {
+    parts.iter().map(|part| crate::network::percent_encode(part)).collect::<Vec<_>>().join("/")
+}
+
+// ------------------------------------------------------------------------------------------------
+// Signing in
+
+static TOKEN: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+#[cfg(any(windows, target_os = "macos"))]
+fn keychain() -> Option<keyring::Entry> {
+    keyring::Entry::new("Waypoint", "github").ok()
+}
+
+/// Lets the public side be tested without touching anyone's account.
+fn testing_without_sign_in() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("WAYPOINT_GITHUB_ANONYMOUS").is_some()
+}
+
+/// A token saved from Settings, kept in the system's password store.
+fn saved_token() -> Option<String> {
+    if testing_without_sign_in() {
+        return None;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        keychain()?.get_password().ok().filter(|token| !token.is_empty())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(NO_WINDOW);
+    }
+    command
+}
+
+/// The sign-in of GitHub's own command line tool, if it's installed. Apps started from the Finder
+/// don't get the Terminal's search path, so the usual places are tried by name.
+fn gh_token() -> Option<String> {
+    if testing_without_sign_in() {
+        return None;
+    }
+    let programs: &[&str] = if cfg!(target_os = "macos") { &["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "gh"] } else { &["gh"] };
+    programs.iter().find_map(|program| {
+        let output = command(program).args(["auth", "token"]).stdin(Stdio::null()).output().ok()?;
+        let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (output.status.success() && !token.is_empty()).then_some(token)
+    })
+}
+
+fn token() -> Option<String> {
+    let mut cached = TOKEN.lock().ok()?;
+    cached.get_or_insert_with(|| saved_token().or_else(gh_token)).clone()
+}
+
+/// Saves a token from Settings, or removes it if empty.
+pub fn save_token(token: &str) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let entry = keychain().ok_or("The system's password store isn't available.")?;
+        let token = token.trim();
+        if token.is_empty() {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            entry.set_password(token).map_err(|error| error.to_string())?;
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = token;
+        return Err("Saving a token isn't available on this system. Sign in with the gh tool instead.".to_owned());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if let Ok(mut cached) = TOKEN.lock() {
+            *cached = None;
+        }
+        Ok(())
+    }
+}
+
+/// How this app is signed in, for Settings.
+pub fn sign_in_status() -> &'static str {
+    if saved_token().is_some() {
+        "Signed in with a saved token."
+    } else if gh_token().is_some() {
+        "Signed in through GitHub's gh tool."
+    } else {
+        "Not signed in. Public repositories still work."
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Talking to GitHub
+
+fn config_text(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Runs one request. Returns the status and body; with `save_to`, the body goes to that file.
+fn request(url: &str, accept: &str, save_to: Option<&Path>) -> Result<(u16, String), String> {
+    let program = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut child = command(program)
+        .args(["--silent", "--show-error", "--location", "--max-time", "30", "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "This needs the curl program, which wasn't found.".to_owned())?;
+    let mut config = format!(
+        "url = {}\nheader = {}\nheader = \"User-Agent: Waypoint\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nwrite-out = \"\\n%{{http_code}}\"\n",
+        config_text(url),
+        config_text(&format!("Accept: {accept}")),
+    );
+    if let Some(token) = token() {
+        config.push_str(&format!("header = {}\n", config_text(&format!("Authorization: Bearer {token}"))));
+    }
+    if let Some(file) = save_to {
+        config.push_str(&format!("output = {}\n", config_text(&file.to_string_lossy())));
+    }
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(config.as_bytes()).map_err(|error| error.to_string())?;
+    }
+    let output = child.wait_with_output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("Couldn't reach GitHub. Check your internet connection.".to_owned());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    split_status(&text).ok_or_else(|| "GitHub's answer couldn't be read.".to_owned())
+}
+
+/// The status code is written on the last line, after the body.
+fn split_status(text: &str) -> Option<(u16, String)> {
+    let (body, code) = text.rsplit_once('\n')?;
+    Some((code.trim().parse().ok()?, body.to_owned()))
+}
+
+fn describe_status(status: u16) -> String {
+    match status {
+        401 => "GitHub didn't accept the sign-in. Check it under Settings, GitHub.".to_owned(),
+        403 | 429 => "GitHub is limiting requests. Sign in under Settings, GitHub, or try again in a while.".to_owned(),
+        404 => "That wasn't found on GitHub, or it needs you to sign in. See Settings, GitHub.".to_owned(),
+        409 => "That repository is empty.".to_owned(),
+        other => format!("GitHub answered with error {other}."),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Repo {
+    full_name: String,
+    /// In kilobytes.
+    #[serde(default)]
+    size: u64,
+    pushed_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Item {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    size: u64,
+}
+
+fn parse_time(text: &str) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc3339(text).ok().map(SystemTime::from)
+}
+
+fn repo_entries(body: &str, owner_shown: bool) -> Result<Vec<Entry>, String> {
+    let repos: Vec<Repo> = serde_json::from_str(body).map_err(|error| error.to_string())?;
+    Ok(repos
+        .into_iter()
+        .map(|repo| {
+            let name = if owner_shown { repo.full_name.clone() } else { repo.full_name.rsplit('/').next().unwrap_or_default().to_owned() };
+            let path = PathBuf::from(format!("{ROOT}{}", repo.full_name));
+            let mut entry = Entry::virtual_item(name, path, true, Kind::Folder);
+            entry.size = repo.size.saturating_mul(1024);
+            entry.modified = repo.pushed_at.as_deref().and_then(parse_time);
+            entry
+        })
+        .collect())
+}
+
+fn item_entries(body: &str, parent: &[String]) -> Result<Vec<Entry>, String> {
+    let items: Vec<Item> = serde_json::from_str(body).map_err(|_| "That's a file rather than a folder.".to_owned())?;
+    Ok(items
+        .into_iter()
+        .map(|item| {
+            let mut pieces = parent.to_vec();
+            pieces.push(item.name.clone());
+            let is_dir = item.kind == "dir";
+            let kind = fsops::kind_of(&item.name.to_lowercase(), is_dir);
+            let mut entry = Entry::virtual_item(item.name, path_of(&pieces), is_dir, kind);
+            entry.size = item.size;
+            entry
+        })
+        .collect())
+}
+
+fn list_repos(base: &str, owner_shown: bool) -> Result<Vec<Entry>, String> {
+    let mut entries = Vec::new();
+    for page in 1..=MOST_PAGES {
+        let url = format!("{base}per_page={PER_PAGE}&page={page}");
+        let (status, body) = request(&url, "application/vnd.github+json", None)?;
+        if status != 200 {
+            return Err(describe_status(status));
+        }
+        let mut found = repo_entries(&body, owner_shown)?;
+        let last = found.len() < PER_PAGE;
+        entries.append(&mut found);
+        if last {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+fn list_inside(parts: &[String]) -> Result<Vec<Entry>, String> {
+    let url = format!("{API}/repos/{}/{}/contents/{}", parts[0], parts[1], encode_path(&parts[2..]));
+    let (status, body) = request(&url, "application/vnd.github+json", None)?;
+    if status != 200 {
+        return Err(describe_status(status));
+    }
+    item_entries(&body, parts)
+}
+
+/// Lists a `github:` place, from a background thread.
+pub fn list(dir: &Path, tx: &Sender<ListMsg>) {
+    let parts = parts(dir);
+    let listed = match parts.as_slice() {
+        [] if token().is_none() => Err("Sign in under Settings, GitHub to see your repositories. Public ones still open if you type github:owner in the path bar.".to_owned()),
+        [] => list_repos(&format!("{API}/user/repos?sort=pushed&"), true),
+        [owner] => list_repos(&format!("{API}/users/{}/repos?sort=pushed&", crate::network::percent_encode(owner)), false),
+        _ => list_inside(&parts),
+    };
+    let _ = match listed {
+        Ok(entries) => {
+            let _ = tx.send(ListMsg::Batch(entries));
+            tx.send(ListMsg::Done(None))
+        }
+        Err(message) => tx.send(ListMsg::Done(Some(message))),
+    };
+}
+
+/// Fetches a file into the temporary folder and returns where it landed.
+pub fn download(path: &Path) -> Result<PathBuf, String> {
+    let parts = parts(path);
+    if parts.len() < 3 {
+        return Err("That isn't a file.".to_owned());
+    }
+    let mut target = std::env::temp_dir().join("waypoint-github");
+    target.extend(&parts);
+    if let Some(folder) = target.parent() {
+        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    }
+    let url = format!("{API}/repos/{}/{}/contents/{}", parts[0], parts[1], encode_path(&parts[2..]));
+    let (status, _) = request(&url, "application/vnd.github.raw+json", Some(&target))?;
+    if status == 200 {
+        Ok(target)
+    } else {
+        Err(describe_status(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(text: &str) -> PathBuf {
+        PathBuf::from(text)
+    }
+
+    #[test]
+    fn paths_go_up_one_level_at_a_time() {
+        assert_eq!(parent(&path("github:a/b/c")), Some(path("github:a/b")));
+        assert_eq!(parent(&path("github:a")), Some(path("github:")));
+        assert_eq!(parent(&path("github:")), None);
+        assert_eq!(title(&path("github:a/b")), "b");
+        assert_eq!(title(&path("github:")), "GitHub");
+    }
+
+    #[test]
+    fn only_github_paths_count() {
+        assert!(is_github(&path("github:")));
+        assert!(is_github(&path("github:a/b")));
+        assert!(!is_github(&path("/home/github:a")));
+        assert!(!is_github(&path("computer:")));
+    }
+
+    #[test]
+    fn the_path_bar_has_a_piece_for_each_level() {
+        let crumbs = crumbs(&path("github:a/b/c"));
+        assert_eq!(crumbs.len(), 4);
+        assert_eq!(crumbs[0].0, "GitHub");
+        assert_eq!(crumbs[2], ("b".to_owned(), path("github:a/b")));
+    }
+
+    #[test]
+    fn links_lead_to_the_website() {
+        assert_eq!(web_url(&path("github:"), true), "https://github.com");
+        assert_eq!(web_url(&path("github:a/b"), true), "https://github.com/a/b");
+        assert_eq!(web_url(&path("github:a/b/src"), true), "https://github.com/a/b/tree/HEAD/src");
+        assert_eq!(web_url(&path("github:a/b/my file.rs"), false), "https://github.com/a/b/blob/HEAD/my%20file.rs");
+    }
+
+    #[test]
+    fn typed_links_become_places() {
+        assert_eq!(from_text("github:a/b"), Some(path("github:a/b")));
+        assert_eq!(from_text("https://github.com/a/b"), Some(path("github:a/b")));
+        assert_eq!(from_text("https://github.com/a/b.git"), Some(path("github:a/b")));
+        assert_eq!(from_text("https://github.com/a/b/tree/main/src/ui"), Some(path("github:a/b/src/ui")));
+        assert_eq!(from_text("https://github.community"), None);
+        assert_eq!(from_text("/some/folder"), None);
+    }
+
+    #[test]
+    fn the_status_is_read_off_the_last_line() {
+        assert_eq!(split_status("{\"a\":1}\n200"), Some((200, "{\"a\":1}".to_owned())));
+        assert_eq!(split_status("line one\nline two\n404"), Some((404, "line one\nline two".to_owned())));
+        assert_eq!(split_status("no status"), None);
+    }
+
+    #[test]
+    fn config_text_cant_break_out_of_its_quotes() {
+        assert_eq!(config_text(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn repositories_are_read_from_githubs_answer() {
+        let body = r#"[{"full_name":"me/tool","size":2,"pushed_at":"2026-01-02T03:04:05Z","extra":1}]"#;
+        let mine = repo_entries(body, true).unwrap();
+        assert_eq!(mine[0].name, "me/tool");
+        assert_eq!(mine[0].path, path("github:me/tool"));
+        assert_eq!(mine[0].size, 2048);
+        assert!(mine[0].is_dir);
+        assert!(mine[0].modified.is_some());
+        assert_eq!(repo_entries(body, false).unwrap()[0].name, "tool");
+    }
+
+    #[test]
+    fn folders_and_files_are_read_from_githubs_answer() {
+        let body = r#"[{"name":"src","type":"dir","size":0},{"name":"a.rs","type":"file","size":9}]"#;
+        let parent = vec!["me".to_owned(), "tool".to_owned()];
+        let items = item_entries(body, &parent).unwrap();
+        assert!(items[0].is_dir);
+        assert_eq!(items[0].path, path("github:me/tool/src"));
+        assert!(!items[1].is_dir);
+        assert_eq!(items[1].size, 9);
+        assert!(item_entries(r#"{"name":"a.rs","type":"file"}"#, &parent).is_err());
+    }
+
+    /// Fetches a public file, so it needs the internet.
+    #[test]
+    #[ignore = "uses the internet"]
+    fn a_public_file_can_be_fetched() {
+        let file = download(&path("github:rust-lang/rust/README.md")).unwrap();
+        assert!(std::fs::read_to_string(file).unwrap().contains("Rust"));
+        assert!(download(&path("github:rust-lang/rust/no-such-file-here")).is_err());
+    }
+
+    /// Fetches a public repository, so it needs the internet.
+    #[test]
+    #[ignore = "uses the internet"]
+    fn a_public_repository_can_be_listed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        list(&path("github:rust-lang/rust"), &tx);
+        assert!(matches!(rx.recv().unwrap(), ListMsg::Batch(entries) if entries.iter().any(|entry| entry.name == "src")));
+    }
+}

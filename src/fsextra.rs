@@ -19,7 +19,7 @@ pub const COMPUTER: &str = "computer:";
 pub const TRASH: &str = "trash:";
 
 pub fn is_virtual(path: &Path) -> bool {
-    path == Path::new(COMPUTER) || path == Path::new(TRASH)
+    path == Path::new(COMPUTER) || path == Path::new(TRASH) || crate::github::is_github(path)
 }
 
 pub fn is_trash(path: &Path) -> bool {
@@ -217,6 +217,10 @@ pub fn find_volumes() -> Vec<Volume> {
 
 /// Handles the locations that aren't real folders. Returns false for ordinary folders.
 pub(crate) fn list_virtual(dir: &Path, tx: &Sender<ListMsg>) -> bool {
+    if crate::github::is_github(dir) {
+        crate::github::list(dir, tx);
+        return true;
+    }
     if is_computer(dir) {
         let drives = find_volumes().into_iter().map(|volume| {
             let mut entry = Entry::virtual_item(volume.place.label, volume.place.path, true, Kind::Folder);

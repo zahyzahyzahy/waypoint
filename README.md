@@ -31,9 +31,14 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Six views:** details, tree, compact list and three icon sizes, with thumbnails.
 - **Columns:** dates, type, size, folder and file counts, and share-of-folder bars. Add, move and resize them.
 - **Sorting and groups:** by name, date, size, type or item count; folders first, last or mixed.
-- **Filtering:** type to filter, include all subfolders, hide file types, keep a filter between folders.
+- **Filtering:** type to filter, include all subfolders, hide file types, keep a filter between folders. Once you
+  start typing, Backspace only edits the text and the arrows move through the matches. Enter opens the highlighted
+  one and Esc clears it, after which Backspace goes up a folder again.
+- **Hints:** rest the pointer on a file or folder for 1.5 seconds to see its details. Buttons and other controls
+  say what they do and which keys do the same.
 - **Folder sizes:** worked out in the background and usable for sorting.
-- **Inspector:** details and previews of pictures (zoom and pan), text (line numbers, wrap, filter) and folders.
+- **Inspector:** details and previews of pictures and PDFs (zoom and pan), text (line numbers, wrap, filter) and folders.
+- **Thumbnails:** pictures and the first page of PDFs, using the system's own PDF reader.
 - **Files:** copy, cut and paste through the system clipboard, duplicate, shortcuts, new file or folder,
   rename, rename many at once with a pattern, send to the next panel, drag and drop.
 - **Trash:** list it, restore items, remove them for good, or empty it. On a Mac, restoring goes through Finder.
@@ -42,11 +47,15 @@ because it's signed for your own use rather than through an Apple developer acco
   Pin any command to the top with its star. On Windows the list holds the system's own commands, with their
   pictures. On a Mac it adds Open with, Quick Look, Compress, Make alias and Get Info.
 - **Shared folders:** connect to SMB shares by address, keep them in the sidebar and disconnect from them.
-  Passwords are never saved. A Mac asks for them itself and can keep them in the Keychain.
+  Passwords are never saved. A Mac asks for them itself and can keep them in the Keychain. Type just a computer's
+  name to list its shared folders, then add them all to the sidebar with one click.
+- **GitHub:** browse your repositories like folders, or type `github:owner/repo` or paste a GitHub link in the path
+  bar. Read only. Opening a file fetches a copy and opens it. It uses the sign-in of GitHub's `gh` tool, or a token
+  saved under Settings, GitHub, which goes in the system's password store.
 - **Remembered:** bookmarks, recent paths, a saved view per folder, and your last session.
 - **Settings:** colour schemes and accent colours, every colour changeable, interface zoom, fonts, sidebar sections,
   and how clicks and typing behave. Open it with the gear at the bottom right, or Cmd/Ctrl+,.
-- **Zoom:** a slider in the status bar, pinching, or Cmd/Ctrl with the scroll wheel, from details up to extra large icons.
+- **Zoom:** a slider in the status bar whose value can be clicked and typed, pinching, or Cmd/Ctrl with the scroll wheel, from details up to extra large icons.
 - **Undo:** take back the last rename, move or copy.
 - **On a Mac:** the space bar opens Quick Look, there's a proper menu bar, and the look follows the system's light or dark.
 - **Keys:** every command is in the palette, and any key can be reassigned there.

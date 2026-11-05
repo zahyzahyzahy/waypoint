@@ -23,6 +23,7 @@ pub enum Page {
     Panels,
     Shortcuts,
     Network,
+    GitHub,
     Data,
 }
 
@@ -35,6 +36,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Panels, "Panels and startup"),
     (Page::Shortcuts, "Keyboard shortcuts"),
     (Page::Network, "Shared folders"),
+    (Page::GitHub, "GitHub"),
     (Page::Data, "Data"),
 ];
 
@@ -45,6 +47,9 @@ pub struct SettingsState {
     fonts_rx: Option<Receiver<Vec<theme::FontChoice>>>,
     font_filter: String,
     confirm_reset: bool,
+    github_token: String,
+    github_status: Option<&'static str>,
+    github_rx: Option<Receiver<&'static str>>,
 }
 
 impl SettingsState {
@@ -56,7 +61,17 @@ impl SettingsState {
             let _ = tx.send(theme::list_fonts());
             wake.request_repaint();
         });
-        SettingsState { query: String::new(), page: Page::Appearance, fonts: Vec::new(), fonts_rx: Some(rx), font_filter: String::new(), confirm_reset: false }
+        SettingsState {
+            query: String::new(),
+            page: Page::Appearance,
+            fonts: Vec::new(),
+            fonts_rx: Some(rx),
+            font_filter: String::new(),
+            confirm_reset: false,
+            github_token: String::new(),
+            github_status: None,
+            github_rx: Some(check_github(ctx)),
+        }
     }
 }
 
@@ -221,6 +236,7 @@ fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsStat
     fx.restyle |= picked;
 
     heading(ui, "Zoom and size", cx.accent);
+    ui.label(RichText::new("Click any number beside a slider to type a value.").size(11.5).color(cx.dim));
     fx.restyle |= row(ui, cx.query, "Interface zoom", "Makes everything in the window bigger or smaller.", cx.dim, |ui| {
         sized_slider(ui, Slider::new(&mut s.ui_zoom, UI_ZOOM_RANGE).step_by(5.0).suffix("%"))
     });
@@ -229,7 +245,7 @@ fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsStat
     let mut zoom = view.content_zoom;
     let mut zoom_changed = false;
     row(ui, cx.query, "Zoom in this folder", "From details at 0% to extra large icons at 100%.", cx.dim, |ui| {
-        zoom_changed = ui.add(Slider::new(&mut zoom, 0.0..=1.0).custom_formatter(|value, _| format!("{:.0}%", value * 100.0))).changed();
+        zoom_changed = ui.add(Slider::new(&mut zoom, 0.0..=1.0).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)).custom_parser(parse_percent)).changed();
         zoom_changed
     });
     if zoom_changed {
@@ -407,6 +423,54 @@ fn network_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     }
 }
 
+fn check_github(ctx: &egui::Context) -> Receiver<&'static str> {
+    let (tx, rx) = mpsc::channel();
+    let wake = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::github::sign_in_status());
+        wake.request_repaint();
+    });
+    rx
+}
+
+fn github_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState) {
+    heading(ui, "GitHub", cx.accent);
+    if !visible(cx.query, "GitHub sign in token repositories") {
+        return;
+    }
+    ui.label(state.github_status.unwrap_or("Checking…"));
+    ui.add_space(4.0);
+    ui.label(RichText::new("If GitHub's gh tool is signed in on this computer, there's nothing to do. Otherwise paste a personal access token here. It's kept in the system's password store and only ever sent to GitHub. Browsing is read only, so a token that can only read is enough.").size(11.5).color(cx.dim));
+    ui.add_space(6.0);
+    ui.add(TextEdit::singleline(&mut state.github_token).password(true).hint_text("Personal access token").desired_width(320.0));
+    ui.horizontal(|ui| {
+        let token = state.github_token.trim().to_owned();
+        if ui.add_enabled(!token.is_empty(), Button::new("Save token")).clicked() {
+            match crate::github::save_token(&token) {
+                Ok(()) => {
+                    state.github_token.clear();
+                    state.github_status = None;
+                    state.github_rx = Some(check_github(ui.ctx()));
+                    app.sh.say("Saved your GitHub token", false);
+                }
+                Err(message) => app.sh.say(message, true),
+            }
+        }
+        if ui.button("Remove saved token").clicked() {
+            match crate::github::save_token("") {
+                Ok(()) => {
+                    state.github_status = None;
+                    state.github_rx = Some(check_github(ui.ctx()));
+                }
+                Err(message) => app.sh.say(message, true),
+            }
+        }
+        if ui.button("Show my repositories").clicked() {
+            app.sh.pending.push(Action::OpenGitHub);
+        }
+    });
+}
+
 fn data_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx: &mut Effects) {
     heading(ui, "Remembered things", cx.accent);
     if visible(cx.query, "Clear forget remembered data") {
@@ -454,6 +518,7 @@ fn draw_page(page: Page, app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut Settin
         Page::Panels => panels_page(app, ui, cx),
         Page::Shortcuts => shortcuts_page(app, ui, cx),
         Page::Network => network_page(app, ui, cx),
+        Page::GitHub => github_page(app, ui, cx, state),
         Page::Data => data_page(app, ui, cx, state, fx),
     }
 }
@@ -464,6 +529,12 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, mut state: SettingsState) -> 
         if let Ok(fonts) = rx.try_recv() {
             state.fonts = fonts;
             state.fonts_rx = None;
+        }
+    }
+    if let Some(rx) = &state.github_rx {
+        if let Ok(status) = rx.try_recv() {
+            state.github_status = Some(status);
+            state.github_rx = None;
         }
     }
     let p = app.sh.palette;
@@ -530,6 +601,15 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, mut state: SettingsState) -> 
         return None;
     }
     Some(Modal::Options(Box::new(state)))
+}
+
+fn parse_percent(text: &str) -> Option<f64> {
+    text.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)
+}
+
+/// A value from 0 to 1 shown as a percentage, which can be dragged or clicked and typed.
+pub fn percent_value(value: &mut f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).range(0.0..=1.0).speed(0.005).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)).custom_parser(parse_percent)
 }
 
 /// A short name for the view, for the status bar.

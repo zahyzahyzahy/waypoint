@@ -38,7 +38,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.ctx().memory_mut(|m| m.request_focus(id));
     }
     let width = ui.available_width();
-    ui.add(TextEdit::singleline(&mut sh.sidebar_filter).id(id).hint_text("Filter this list…").desired_width(width).margin(vec2(6.0, 3.0)));
+    let tip = super::tip_for(sh, "Filter this list", Action::FilterSidebar);
+    ui.add(TextEdit::singleline(&mut sh.sidebar_filter).id(id).hint_text("Filter this list…").desired_width(width).margin(vec2(6.0, 3.0))).on_hover_text(tip);
     ui.add_space(4.0);
     let needle = sh.sidebar_filter.trim().to_lowercase();
 
@@ -58,7 +59,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if !matches(&label, "") {
                     continue;
                 }
-                let response = place_row(ui, sh, &label, &path, Some(Icon::Star), path == current);
+                let response = place_row(ui, sh, "Bookmarks", &label, &path, Some(Icon::Star), path == current);
                 place_menu(ui, &response, sh, &path, PlaceKind::Bookmark);
             }
         }
@@ -67,7 +68,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if section(ui, sh, "Storage") {
             let computer = PathBuf::from(fsextra::COMPUTER);
             if matches("Computer", "root drives this pc") {
-                let response = place_row(ui, sh, "Computer", &computer, Some(Icon::Computer), computer == current);
+                let response = place_row(ui, sh, "Storage", "Computer", &computer, Some(Icon::Computer), computer == current);
                 place_menu(ui, &response, sh, &computer, PlaceKind::Plain);
             }
             for volume in sh.volumes.clone() {
@@ -75,7 +76,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let path = volume.place.path.clone();
-                let response = place_row(ui, sh, &volume.place.label, &path, Some(Icon::Drive), path == current);
+                let response = place_row(ui, sh, "Storage", &volume.place.label, &path, Some(Icon::Drive), path == current);
                 let used = volume.info.percent_full() as f32 / 100.0;
                 let bar = Rect::from_min_size(pos2(response.rect.left() + 30.0, response.rect.bottom() - 4.0), vec2((response.rect.width() - 38.0).max(1.0), 2.5));
                 ui.painter().rect_filled(bar, 1.0, p.border);
@@ -112,16 +113,31 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                             sh.requests.push(Request::DisconnectShare(share.address.clone()));
                         }
                     }
+                    if let Ok(address) = network::parse_address(&share.address) {
+                        if ui.button(format!("Add all folders on {}…", address.server)).clicked() {
+                            sh.requests.push(Request::ConnectShare(address.server.clone(), share.user.clone()));
+                        }
+                    }
                     if ui.button("Remove from this list").clicked() {
                         sh.requests.push(Request::ForgetShare(share.address.clone()));
                     }
                 });
             }
             if matches("Connect to a shared folder", "smb network server share mount") {
-                let response = command_row(ui, sh, "connect", "Connect to a shared folder…", Icon::Plus, false);
+                let tip = super::tip_for(sh, "Connect to a shared folder", Action::ConnectShare);
+                let response = command_row(ui, sh, "connect", "Connect to a shared folder…", Icon::Plus, false).on_hover_text(tip);
                 if response.clicked() {
                     sh.pending.push(Action::ConnectShare);
                 }
+            }
+        }
+
+        ui.add_space(6.0);
+        if section(ui, sh, "GitHub") {
+            let repositories = PathBuf::from(crate::github::ROOT);
+            if matches("My repositories", "github git repo code") {
+                let response = place_row(ui, sh, "GitHub", "My repositories", &repositories, Some(Icon::Repo), current == repositories);
+                place_menu(ui, &response, sh, &repositories, PlaceKind::Plain);
             }
         }
 
@@ -132,13 +148,13 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let icon = (place.label == "Home").then_some(Icon::Home);
-                let response = place_row(ui, sh, &place.label, &place.path, icon, place.path == current);
+                let response = place_row(ui, sh, "Places", &place.label, &place.path, icon, place.path == current);
                 place_menu(ui, &response, sh, &place.path, PlaceKind::Plain);
             }
             let trash = PathBuf::from(fsextra::TRASH);
             let trash_name = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
             if matches(trash_name, "deleted") {
-                let response = place_row(ui, sh, trash_name, &trash, Some(Icon::Trash), trash == current);
+                let response = place_row(ui, sh, "Places", trash_name, &trash, Some(Icon::Trash), trash == current);
                 response.context_menu(|ui| {
                     menu_item(ui, sh, "Open", Action::OpenTrash);
                     menu_item(ui, sh, "Restore everything", Action::RestoreAll);
@@ -153,8 +169,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             let recents: Vec<PathBuf> = sh.recents.iter().filter(|path| matches(&name_of(path), "")).take(limit).cloned().collect();
             for path in recents {
                 let label = name_of(&path);
-                let response = place_row(ui, sh, &label, &path, Some(Icon::Clock), path == current);
-                let response = response.on_hover_text(path.to_string_lossy());
+                let response = place_row(ui, sh, "Recent", &label, &path, Some(Icon::Clock), path == current);
                 place_menu(ui, &response, sh, &path, PlaceKind::Recent);
             }
         }
@@ -200,8 +215,9 @@ fn command_row(ui: &mut Ui, sh: &Shared, salt: &str, label: &str, icon: Icon, li
     let p = sh.palette;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let response = ui.interact(rect, gid(("command-row", salt)), Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, p.radius, p.hover);
+    let glow = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
+    if glow > 0.0 {
+        ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(glow));
     }
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(15.0, 15.0));
     draw_icon(ui.painter(), icon_rect, icon, if lit { p.accent } else { p.dim });
@@ -217,7 +233,7 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
     }
     let p = sh.palette;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-    let response = ui.interact(rect, gid(("section", title)), Sense::click());
+    let response = ui.interact(rect, gid(("section", title)), Sense::click()).on_hover_text("Click to show or hide this section");
     let open = !sh.collapsed_sections.contains(title);
     let arrow = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), vec2(9.0, 9.0));
     draw_icon(ui.painter(), arrow, if open { Icon::Collapse } else { Icon::Expand }, p.faint);
@@ -235,14 +251,16 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
 }
 
 /// One sidebar row. With no icon given, it shows a folder.
-fn place_row(ui: &mut Ui, sh: &mut Shared, label: &str, path: &Path, icon: Option<Icon>, current: bool) -> Response {
+fn place_row(ui: &mut Ui, sh: &mut Shared, section: &str, label: &str, path: &Path, icon: Option<Icon>, current: bool) -> Response {
     let p = sh.palette;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let response = ui.interact(rect, gid(("place", path, label)), Sense::click());
+    // The same folder can be in several sections, and each row needs an id of its own.
+    let response = ui.interact(rect, gid(("place", section, path, label)), Sense::click());
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
     if current {
         ui.painter().rect_filled(rect, p.radius, p.selected);
-    } else if response.hovered() {
-        ui.painter().rect_filled(rect, p.radius, p.hover);
+    } else if lit > 0.0 {
+        ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(lit));
     }
     if !fsextra::is_virtual(path) {
         drop_target(ui, &response, path, sh, rect);
@@ -260,5 +278,11 @@ fn place_row(ui: &mut Ui, sh: &mut Shared, label: &str, path: &Path, icon: Optio
     if response.middle_clicked() {
         sh.requests.push(Request::OpenTab(path.to_path_buf()));
     }
-    response
+    if crate::github::is_github(path) {
+        response.on_hover_text("Browse your repositories")
+    } else if fsextra::is_virtual(path) {
+        response
+    } else {
+        response.on_hover_text(path.to_string_lossy())
+    }
 }

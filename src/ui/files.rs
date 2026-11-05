@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, pos2, text::{CCursor, CCursorRange, LayoutJob, TextWrapping}, vec2, Align, Align2, Color32, CursorIcon, FontId,
-    Frame, Galley, Layout, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, TextureHandle,
+    self, pos2, text::{CCursor, CCursorRange, LayoutJob, TextWrapping}, vec2, Align, Color32, CursorIcon, FontId,
+    Frame, Galley, Layout, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, TextureHandle,
     Ui, UiBuilder,
 };
 
@@ -27,6 +27,9 @@ const LIST_CELL_W: f32 = 260.0;
 const TREE_INDENT: f32 = 16.0;
 
 /// What happened to an item this frame, applied once drawing no longer borrows it.
+/// How long the pointer rests on an item before it says what it is, in seconds.
+const ITEM_TIP_DELAY: f32 = 1.5;
+
 #[derive(Default)]
 struct RowInput {
     /// A right-click landed on the picture or name rather than elsewhere in the row.
@@ -64,7 +67,10 @@ pub fn draw_pane(ui: &mut Ui, pane: &mut Pane, sh: &mut Shared, is_active: bool)
         rect
     };
 
-    let row_h = row_height(&sh.settings, mode, pane.view_settings.content_zoom);
+    // Icons ease to their new size when zooming.
+    let zoom_time = (ui.style().animation_time * 1.4).max(0.001);
+    let shown_zoom = ui.ctx().animate_value_with_time(gid(("content-zoom", pane.uid)), pane.view_settings.content_zoom, zoom_time);
+    let row_h = row_height(&sh.settings, mode, shown_zoom);
     let columns = match mode {
         ViewMode::Details | ViewMode::Tree => 1,
         ViewMode::List => ((body.width() - 12.0) / LIST_CELL_W).floor().max(1.0) as usize,
@@ -226,7 +232,10 @@ fn empty_message(ui: &Ui, body: Rect, pane: &Pane, p: &Palette) {
         "This folder is empty.".to_owned()
     };
     let color = if pane.error.is_some() { p.danger } else { p.faint };
-    ui.painter().text(body.center(), Align2::CENTER_CENTER, message, FontId::proportional(13.5), color);
+    // A long message wraps rather than running off both sides.
+    let galley = ui.painter().layout(message, FontId::proportional(13.5), color, (body.width() - 48.0).max(80.0));
+    let at = body.center() - galley.size() / 2.0;
+    ui.painter().galley(at, galley, color);
 }
 
 /// Where each column falls. Name takes the spare room; columns that don't fit are left off.
@@ -266,7 +275,8 @@ fn column_header(ui: &mut Ui, rect: Rect, pane: &mut Pane, sh: &mut Shared) {
     let view = pane.view_settings.clone();
     for (index, kind, left, right) in placed {
         let cell = Rect::from_min_max(pos2(left - 3.0, rect.top()), pos2(right + 3.0, rect.bottom() - 1.0));
-        let response = ui.interact(cell, ui.scope_id().with(("column", kind.label())), Sense::click());
+        let header_tip = format!("Sort by {}. Right-click to change the columns", kind.label().to_lowercase());
+        let response = ui.interact(cell, ui.scope_id().with(("column", kind.label())), Sense::click()).on_hover_text(header_tip);
         if response.hovered() {
             ui.painter().rect_filled(cell, 3.0, p.hover);
         }
@@ -428,6 +438,7 @@ fn list_body(ui: &mut Ui, pane: &mut Pane, sh: &mut Shared, body: Rect, is_activ
                             selection_box(ui, cell, &response, entry, at, sh, &mut input);
                         }
                         collect_row_input(&response, super::menu_click(ui, &response), at, entry, &mut input, sh.settings.hover_select && pointer_moved);
+                        item_tooltip(ui, &response, entry, sh);
                         if entry.is_dir && !entry.selected && !fsextra::is_virtual(&pane.dir) {
                             drop_target(ui, &response, &entry.path, sh, cell);
                         }
@@ -470,6 +481,40 @@ fn selection_box(ui: &Ui, cell: Rect, response: &Response, entry: &Entry, at: us
     if click.clicked() {
         input.toggled = Some(at);
     }
+}
+
+/// After the pointer has rested on an item for a moment, says what it is.
+fn item_tooltip(ui: &Ui, response: &Response, entry: &Entry, sh: &Shared) {
+    if !response.hovered() || !sh.settings.tooltips || ui.ctx().dragged_id().is_some() {
+        return;
+    }
+    let still = ui.input(|i| i.pointer.time_since_last_movement());
+    if still < ITEM_TIP_DELAY {
+        ui.ctx().request_repaint_after_secs(ITEM_TIP_DELAY - still + 0.02);
+        return;
+    }
+    let p = sh.palette;
+    response.clone().on_hover_ui_at_pointer(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(&entry.name).strong());
+        let line = |ui: &mut Ui, name: &str, value: String| {
+            if !value.is_empty() {
+                ui.label(RichText::new(format!("{name}: {value}")).size(12.0).color(p.dim));
+            }
+        };
+        line(ui, "Type", entry.kind_label());
+        if !entry.is_dir || entry.effective_size() > 0 {
+            line(ui, "Size", fsops::format_size(entry.effective_size()));
+        }
+        if let Some(stats) = entry.stats {
+            line(ui, "Contains", format!("{} folders, {} files", fsops::format_count(stats.folders), fsops::format_count(stats.files)));
+        }
+        line(ui, "Modified", fsops::format_date(entry.modified));
+        line(ui, "Created", fsops::format_date(entry.created));
+        if let Some(location) = entry.location.as_ref().filter(|location| !location.is_empty()) {
+            line(ui, "In", location.clone());
+        }
+    });
 }
 
 fn collect_row_input(response: &Response, menu_click: bool, at: usize, entry: &Entry, input: &mut RowInput, hover_select: bool) {
@@ -525,12 +570,17 @@ struct ItemCx<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_item_background(ui: &Ui, area: Rect, response: &Response, entry: &Entry, cx: &ItemCx, p: &Palette, radius: f32, alternate: bool) {
-    if entry.selected {
-        ui.painter().rect_filled(area, radius, p.selected);
-    } else if response.hovered() {
-        ui.painter().rect_filled(area, radius, p.hover);
-    } else if alternate {
+    if alternate {
         ui.painter().rect_filled(area, 0.0, p.alt_row);
+    }
+    // Selection and pointing ease in and out, drawn over each other.
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
+    if lit > 0.0 {
+        ui.painter().rect_filled(area, radius, p.hover.gamma_multiply(lit));
+    }
+    let chosen = ui.ctx().animate_bool(response.id.with("chosen"), entry.selected);
+    if chosen > 0.0 {
+        ui.painter().rect_filled(area, radius, p.selected.gamma_multiply(chosen));
     }
     if cx.highlighted {
         let strength = if entry.selected { 0.9 } else { 0.55 };
@@ -646,6 +696,9 @@ fn draw_compact(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx:
 
 /// Pictures on network drives are slow to fetch, so they only get thumbnails if that's turned on.
 fn thumbnails_allowed(sh: &Shared, entry: &Entry) -> bool {
+    if crate::github::is_github(&entry.path) {
+        return false;
+    }
     sh.settings.thumbnails_network || fsextra::disk_class(&entry.path) != fsextra::DiskClass::Network
 }
 
@@ -656,7 +709,7 @@ fn draw_cell(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx: &I
     let picture_area = Rect::from_min_max(cell.min + vec2(6.0, 6.0), cell.max - vec2(6.0, name_room + 2.0));
     let side = picture_area.width().min(picture_area.height());
     let picture = Rect::from_center_size(picture_area.center(), vec2(side, side));
-    let texture = (sh.settings.thumbnails && entry.kind == Kind::Image && entry.is_file && thumbnails_allowed(sh, entry))
+    let texture = (sh.settings.thumbnails && (entry.kind == Kind::Image || entry.is_pdf()) && entry.is_file && thumbnails_allowed(sh, entry))
         .then(|| sh.loader.image(&entry.path, THUMBNAIL_SIZE, entry.modified))
         .flatten();
     if let Some(texture) = texture {

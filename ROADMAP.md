@@ -29,6 +29,7 @@ background thread and only touches what's on screen. Roughly in the order they'd
 
 - **Browse the network:** list computers on the network, not only shares you type in.
 - **SFTP and cloud drives:** remote folders through the same views, loaded in the background.
+- **More of GitHub:** branches, pull requests, and thumbnails of pictures in a repository. It's read only for now.
 - **Plugins:** let people add commands to the menu and the command list.
 - **Drag files out to other apps:** needs the system's own drag support, which the window library doesn't offer yet.
 - **Real window translucency (Mac):** the sidebar showing the desktop through it, as Finder's does.

@@ -27,6 +27,8 @@ use crate::view::ViewMode;
 /// The height of a line of text in a row, before spacing.
 pub const ROW_LINE_H: f32 = 20.0;
 pub const GROUP_H: f32 = 30.0;
+/// How long a folder takes to fade in, in seconds.
+const FOLDER_FADE: f32 = 0.16;
 const STATUS_H: f32 = 28.0;
 const SPLITTER: f32 = 5.0;
 
@@ -74,13 +76,13 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         .show_separator_line(false)
         .frame(Frame::NONE.fill(p.bar).inner_margin(Margin::symmetric(10, 0)))
         .show(ui, |ui| bars::status_bar(app, ui));
-    if app.sh.show_sidebar {
-        EguiPanel::left("sidebar")
-            .default_size(210.0)
-            .size_range(140.0..=420.0)
-            .frame(Frame::NONE.fill(p.side).inner_margin(Margin::symmetric(6, 8)))
-            .show(ui, |ui| sidebar::sidebar(app, ui));
-    }
+    let mut show_sidebar = app.sh.show_sidebar;
+    EguiPanel::left("sidebar")
+        .default_size(210.0)
+        .size_range(140.0..=420.0)
+        .frame(Frame::NONE.fill(p.side).inner_margin(Margin::symmetric(6, 8)))
+        .show_collapsible(ui, &mut show_sidebar, |ui| sidebar::sidebar(app, ui));
+    app.sh.show_sidebar = show_sidebar;
     CentralPanel::no_frame().show(ui, |ui| {
         let rect = ui.max_rect();
         let App { panels, layout, sh, .. } = app;
@@ -168,6 +170,15 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
     let (list_rect, inspector_rect) = split_for_inspector(ui, panel, sh, body);
     let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect).id_salt(("pane", panel.pane().uid)).layout(Layout::top_down(eframe::egui::Align::LEFT)));
     list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+    // A folder eases in when you arrive, rather than snapping into place.
+    let fade_time = ui.style().animation_time;
+    if fade_time > 0.0 {
+        let arrived = panel.pane().shown_at.elapsed().as_secs_f32() / FOLDER_FADE;
+        if arrived < 1.0 {
+            list_ui.set_opacity(eframe::egui::emath::easing::cubic_out(arrived));
+            ui.ctx().request_repaint();
+        }
+    }
     files::draw_pane(&mut list_ui, panel.pane_mut(), sh, is_active);
 
     if let Some(area) = inspector_rect {
@@ -189,7 +200,9 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
 
 /// Divides the panel's body between the list and the inspector, which can be dragged to resize.
 fn split_for_inspector(ui: &mut Ui, panel: &mut Panel, sh: &Shared, body: Rect) -> (Rect, Option<Rect>) {
-    if !panel.inspector.open {
+    // It slides in and out rather than appearing all at once.
+    let opened = ui.ctx().animate_bool(gid(("inspector-open", panel.id)), panel.inspector.open);
+    if opened <= 0.0 {
         return (body, None);
     }
     let side = panel.inspector.side.unwrap_or(sh.settings.inspector_side);
@@ -199,7 +212,7 @@ fn split_for_inspector(ui: &mut Ui, panel: &mut Panel, sh: &Shared, body: Rect) 
         InspectorSide::Auto => body.width() > body.height() * 1.15,
     };
     let limit = if to_right { body.width() } else { body.height() };
-    let size = panel.inspector.size.clamp(120.0, (limit - 120.0).max(120.0));
+    let size = panel.inspector.size.clamp(120.0, (limit - 120.0).max(120.0)) * eframe::egui::emath::easing::cubic_out(opened);
     let (list, inspector, bar) = if to_right {
         let edge = body.right() - size;
         (
@@ -231,10 +244,11 @@ fn split_for_inspector(ui: &mut Ui, panel: &mut Panel, sh: &Shared, body: Rect) 
 pub(crate) fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str, enabled: bool, active: bool) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), enabled && response.hovered());
     if active {
         ui.painter().rect_filled(rect, p.radius, p.selected);
-    } else if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, p.radius, p.hover);
+    } else if lit > 0.0 {
+        ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(lit));
     }
     let color = if !enabled {
         p.faint
@@ -251,8 +265,9 @@ pub(crate) fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str, enabl
 
 pub(crate) fn small_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, p.radius, p.hover);
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
+    if lit > 0.0 {
+        ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(lit));
     }
     let color = if active { p.accent } else { p.dim };
     draw_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), icon, color);
@@ -260,9 +275,11 @@ pub(crate) fn small_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str,
 }
 
 pub(crate) fn tip_for(sh: &Shared, label: &str, action: Action) -> String {
-    match sh.keymap.label_for(action) {
-        keys if keys.is_empty() => label.to_owned(),
-        keys => format!("{label}  ({keys})"),
+    let keys = sh.keymap.labels_for(action);
+    if keys.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}  ({})", keys.join(" or "))
     }
 }
 

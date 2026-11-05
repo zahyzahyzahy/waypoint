@@ -24,11 +24,13 @@ pub struct ConnectState {
     pub shares: Vec<String>,
     pub working: Option<(ShareAddress, Receiver<ConnectOutcome>)>,
     pub fresh: bool,
+    /// On a Mac, listing failed and the person chose to let the Mac ask which share they want.
+    pub let_system_pick: bool,
 }
 
 impl ConnectState {
     pub fn new(address: String, user: String) -> ConnectState {
-        ConnectState { address, user, password: String::new(), error: None, shares: Vec::new(), working: None, fresh: true }
+        ConnectState { address, user, password: String::new(), error: None, shares: Vec::new(), working: None, fresh: true, let_system_pick: false }
     }
 
     /// Starts connecting in the background, since an unreachable computer can take a while to fail.
@@ -41,7 +43,9 @@ impl ConnectState {
                 return;
             }
         };
-        if address.share.is_empty() && !network::SYSTEM_PICKS_SHARE {
+        let list_first = address.share.is_empty() && !self.let_system_pick;
+        self.let_system_pick = false;
+        if list_first {
             self.shares.clear();
         }
         let user = if self.user.trim().is_empty() { address.user.clone() } else { self.user.trim().to_owned() };
@@ -50,8 +54,16 @@ impl ConnectState {
         let wake = ctx.clone();
         let target = address.clone();
         std::thread::spawn(move || {
-            let outcome = if target.share.is_empty() && !network::SYSTEM_PICKS_SHARE {
-                match network::list_shares(&target.server, &user, &password) {
+            let outcome = if list_first {
+                // Development builds can test this window without a computer sharing folders.
+                #[cfg(debug_assertions)]
+                let listed = match std::env::var("WAYPOINT_FAKE_SHARES") {
+                    Ok(names) => Ok(names.split(',').map(str::to_owned).collect()),
+                    Err(_) => network::list_shares(&target.server, &user, &password),
+                };
+                #[cfg(not(debug_assertions))]
+                let listed = network::list_shares(&target.server, &user, &password);
+                match listed {
                     Ok(shares) if shares.is_empty() => ConnectOutcome::Failed("That computer isn't offering any shared folders you can see.".to_owned()),
                     Ok(shares) => ConnectOutcome::Shares(shares),
                     Err(message) => ConnectOutcome::Failed(message),
@@ -75,6 +87,8 @@ pub fn connect_window(app: &mut App, ui: &mut Ui, mut state: ConnectState) -> Op
     let mut close = false;
     let mut connect = false;
     let mut picked: Option<String> = None;
+    let mut add_all = false;
+    let mut system_pick = false;
 
     if let Some((address, rx)) = &state.working {
         if let Ok(outcome) = rx.try_recv() {
@@ -103,7 +117,7 @@ pub fn connect_window(app: &mut App, ui: &mut Ui, mut state: ConnectState) -> Op
             state.fresh = false;
             response.request_focus();
         }
-        ui.label(RichText::new("Also works as smb://server/share or \\\\server\\share.").size(11.5).color(p.faint));
+        ui.label(RichText::new("Also works as smb://server/share or \\\\server\\share. Just the computer's name lists all its folders.").size(11.5).color(p.faint));
         ui.horizontal(|ui| {
             let half = (ui.available_width() - 6.0) / 2.0;
             ui.vertical(|ui| {
@@ -125,17 +139,32 @@ pub fn connect_window(app: &mut App, ui: &mut Ui, mut state: ConnectState) -> Op
         ui.label(RichText::new(hint).size(11.5).color(p.faint));
         if !state.shares.is_empty() {
             ui.separator();
-            ui.label(RichText::new("Choose a shared folder").color(p.dim));
-            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} shared folders", state.shares.len())).color(p.dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let tip = "Lists them all under Network in the sidebar, ready to click";
+                    add_all |= ui.add_enabled(!busy, Button::new("Add all to Network")).on_hover_text(tip).clicked();
+                });
+            });
+            egui::ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
                 for share in &state.shares {
-                    if ui.add_enabled(!busy, Button::new(share.as_str())).clicked() {
-                        picked = Some(share.clone());
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(share.as_str());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add_enabled(!busy, Button::new("Connect")).clicked() {
+                                picked = Some(share.clone());
+                            }
+                        });
+                    });
                 }
             });
         }
         if let Some(error) = &state.error {
             ui.label(RichText::new(error).color(p.danger));
+            if network::SYSTEM_PICKS_SHARE && network::parse_address(&state.address).is_ok_and(|address| address.share.is_empty()) {
+                system_pick = ui.add_enabled(!busy, Button::new("Let the Mac ask")).clicked();
+            }
         }
         ui.separator();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -148,6 +177,16 @@ pub fn connect_window(app: &mut App, ui: &mut Ui, mut state: ConnectState) -> Op
         });
     });
 
+    if add_all {
+        if let Ok(address) = network::parse_address(&state.address) {
+            app.add_all_shares(&address.server, state.user.trim(), &state.shares);
+        }
+        return None;
+    }
+    if system_pick {
+        state.let_system_pick = true;
+        connect = true;
+    }
     if let Some(share) = picked {
         if let Ok(address) = network::parse_address(&state.address) {
             state.address = format!("{}/{share}", address.server);
@@ -165,6 +204,20 @@ pub fn connect_window(app: &mut App, ui: &mut Ui, mut state: ConnectState) -> Op
 }
 
 impl App {
+    /// Lists every share under Network, without connecting to any until it's clicked.
+    fn add_all_shares(&mut self, server: &str, user: &str, shares: &[String]) {
+        let mut added = 0;
+        for share in shares {
+            let address = format!("{server}/{share}");
+            let key = address.to_lowercase();
+            if !self.sh.shares.iter().any(|known| known.address.to_lowercase() == key) {
+                self.sh.shares.push(SavedShare { address, user: user.to_owned() });
+                added += 1;
+            }
+        }
+        self.sh.say(format!("Added {added} shared folders from {server} to Network"), false);
+    }
+
     fn finish_connecting(&mut self, address: &ShareAddress, user: &str, path: PathBuf) {
         // Connecting from just a computer's name: the Mac picked the share, so use where it landed.
         let plain = if address.share.is_empty() {

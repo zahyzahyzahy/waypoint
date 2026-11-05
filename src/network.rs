@@ -89,7 +89,7 @@ impl ShareAddress {
     }
 }
 
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -141,6 +141,24 @@ fn smb_mounts(listing: &str) -> Vec<(String, String, PathBuf)> {
         found.push((server.to_lowercase(), percent_decode(share).to_lowercase(), PathBuf::from(path)));
     }
     found
+}
+
+/// Reads what `smbutil view` prints: a heading, a line of dashes, then a share on each line. The
+/// type is read from under the heading, since a share's own name can have "Disk" in it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn smbutil_shares(listing: &str) -> Vec<String> {
+    let mut lines = listing.lines().skip_while(|line| !line.starts_with("Share"));
+    let Some(column) = lines.next().and_then(|heading| heading.find("Type")) else { return Vec::new() };
+    let mut shares: Vec<String> = Vec::new();
+    for line in lines.skip_while(|line| !line.starts_with("---")).skip(1) {
+        let Some((name, rest)) = line.is_char_boundary(column).then(|| line.split_at(column)) else { continue };
+        let name = name.trim();
+        if rest.split_whitespace().next() == Some("Disk") && !name.is_empty() && !name.ends_with('$') {
+            shares.push(name.to_owned());
+        }
+    }
+    shares.sort_by_key(|share| share.to_lowercase());
+    shares
 }
 
 /// A Mac can list a server as `nas` or `nas.local`, so either counts as the same computer.
@@ -280,8 +298,28 @@ mod platform {
         }
     }
 
-    pub fn list_shares(_server: &str, _user: &str, _password: &str) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
+    /// Asks the computer which folders it shares. `smbutil` only takes a password on its command
+    /// line, where other programs on this Mac could glimpse it, so a typed one is used only for this
+    /// one short run. With none typed it tries without asking, then as a guest.
+    pub fn list_shares(server: &str, user: &str, password: &str) -> Result<Vec<String>, String> {
+        let view = |flag: Option<&str>, target: String| -> Option<Vec<String>> {
+            let mut command = Command::new("/usr/bin/smbutil");
+            command.arg("view");
+            if let Some(flag) = flag {
+                command.arg(flag);
+            }
+            let output = command.arg(target).stdin(std::process::Stdio::null()).output().ok()?;
+            output.status.success().then(|| smbutil_shares(&String::from_utf8_lossy(&output.stdout)))
+        };
+        let person = percent_encode(user);
+        let listed = if !user.is_empty() && !password.is_empty() {
+            view(None, format!("//{person}:{}@{server}", percent_encode(password)))
+        } else if !user.is_empty() {
+            view(Some("-N"), format!("//{person}@{server}"))
+        } else {
+            view(Some("-N"), format!("//{server}")).or_else(|| view(Some("-G"), format!("//{server}")))
+        };
+        listed.ok_or_else(|| "Couldn't list that computer's folders. Type its name and password above and try again, or let the Mac ask.".to_owned())
     }
 }
 
@@ -400,6 +438,13 @@ mod tests {
         assert_eq!(found[0].0, "nas._smb._tcp.local");
         assert_eq!(found[0].1, "my photos");
         assert_eq!(found[0].2, PathBuf::from("/Volumes/My Photos"));
+    }
+
+    #[test]
+    fn the_macs_share_list_is_read_correctly() {
+        let listing = "Share                                           Type       Comments\n-------------------------------\nphotos                                          Disk\nMy Disk Backup                                  Disk       songs\nIPC$                                            Pipe       Remote IPC\nprinter                                         Printer\nsecret$                                         Disk\n\n5 shares listed\n";
+        assert_eq!(smbutil_shares(listing), ["My Disk Backup", "photos"]);
+        assert!(smbutil_shares("nothing useful").is_empty());
     }
 
     #[test]

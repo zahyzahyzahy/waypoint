@@ -169,6 +169,7 @@ impl App {
         if let Some(open) = tree_step {
             self.tree_step(open, ctx);
         }
+        let mut refocus_filter = false;
         let pane = self.pane_mut();
         if erase {
             if pane.filter.is_empty() {
@@ -176,6 +177,8 @@ impl App {
             } else {
                 pane.filter.pop();
                 pane.filter_changed(ctx);
+                // The cursor goes back to the box, so more presses can't leave the folder.
+                refocus_filter = true;
             }
         }
         if escape {
@@ -188,6 +191,9 @@ impl App {
             } else {
                 pane.select_none();
             }
+        }
+        if refocus_filter {
+            self.sh.focus_filter = Some(self.sh.active_panel);
         }
         if !typed.is_empty() {
             // Space on its own is a quick look; anywhere else it's part of a name.
@@ -203,6 +209,8 @@ impl App {
                 CharacterKeys::Filter => {
                     pane.filter.push_str(&typed);
                     pane.filter_changed(ctx);
+                    // From here the text cursor owns Backspace, until Esc.
+                    self.sh.focus_filter = Some(self.sh.active_panel);
                 }
                 CharacterKeys::Jump => pane.jump_to_typed(&typed),
                 CharacterKeys::Hotkeys => {}

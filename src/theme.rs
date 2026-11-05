@@ -152,6 +152,11 @@ pub fn mac_window() -> bool {
 pub const MAC_BUTTONS_W: f32 = 78.0;
 pub const MAC_TITLE_H: f32 = 28.0;
 
+/// How long things take to ease between states, in seconds.
+pub const ANIMATION_TIME: f32 = 0.14;
+/// How long a button waits before explaining itself, in seconds.
+pub const TOOLTIP_DELAY: f32 = 0.5;
+
 /// Colours that can be changed one by one in Options.
 pub const CUSTOM_COLORS: &[&str] = &["List", "Sidebar", "Bars", "Text boxes", "Border", "Text", "Secondary text", "Section headings", "Accent", "Selection", "Text on selection", "Hover", "Alternating rows", "Folders", "Warnings"];
 
@@ -251,8 +256,8 @@ pub fn apply_settings(settings: &Settings, palette: &Palette, ctx: &egui::Contex
     let animations = settings.animations;
     let tooltips = settings.tooltips;
     ctx.all_styles_mut(|style| {
-        style.animation_time = if animations { 0.06 } else { 0.0 };
-        style.scroll_animation = egui::style::ScrollAnimation::none();
+        style.animation_time = if animations { ANIMATION_TIME } else { 0.0 };
+        style.scroll_animation = if animations { egui::style::ScrollAnimation::new(1500.0, egui::Rangef::new(0.1, 0.25)) } else { egui::style::ScrollAnimation::none() };
         style.interaction.selectable_labels = false;
         style.spacing.button_padding = vec2(8.0, 4.0);
         style.spacing.menu_margin = egui::Margin::same(5);
@@ -260,7 +265,7 @@ pub fn apply_settings(settings: &Settings, palette: &Palette, ctx: &egui::Contex
         style.spacing.scroll.bar_width = 8.0;
         style.spacing.scroll.floating = true;
         // Tooltips can't be switched off outright, so they wait until they'll never show.
-        style.interaction.tooltip_delay = if tooltips { 0.5 } else { f32::MAX };
+        style.interaction.tooltip_delay = if tooltips { TOOLTIP_DELAY } else { f32::MAX };
         style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
         style.text_styles.insert(TextStyle::Button, FontId::proportional(13.0));
         style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
@@ -442,6 +447,7 @@ pub enum Icon {
     Collapse,
     Network,
     Gear,
+    Repo,
 }
 
 fn scaled(rect: Rect, x: f32, y: f32) -> egui::Pos2 {
@@ -626,6 +632,14 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Check => line(&[(0.18, 0.54), (0.42, 0.78), (0.84, 0.26)]),
         Icon::Expand => line(&[(0.34, 0.2), (0.68, 0.5), (0.34, 0.8)]),
         Icon::Collapse => line(&[(0.2, 0.34), (0.5, 0.68), (0.8, 0.34)]),
+        Icon::Repo => {
+            // Two branches, the usual picture for version control.
+            painter.circle_stroke(scaled(rect, 0.3, 0.2), radius * 0.1, stroke);
+            painter.circle_stroke(scaled(rect, 0.3, 0.8), radius * 0.1, stroke);
+            painter.circle_stroke(scaled(rect, 0.72, 0.32), radius * 0.1, stroke);
+            line(&[(0.3, 0.3), (0.3, 0.7)]);
+            line(&[(0.72, 0.42), (0.72, 0.5), (0.3, 0.66)]);
+        }
         Icon::Gear => {
             let center = scaled(rect, 0.5, 0.5);
             painter.circle_stroke(center, radius * 0.16, stroke);

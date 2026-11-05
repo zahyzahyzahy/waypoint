@@ -12,6 +12,7 @@ use crate::ui::connect::ConnectState;
 use crate::ui::settings_page::SettingsState;
 use crate::app::{Action, App, BatchRename, Clip, ClosedTab, DropHow, ImageScale, Inspector, Modal, PaletteMode, PaletteState, Panel, RenameState, Request};
 use crate::fsextra::{self, LetterCase, RenameSource};
+use crate::github;
 use crate::fsops::{self, FolderOrder, Job, JobKind, SortKey};
 use crate::pane::{Pane, ViewMode};
 use crate::settings::{InspectorSide, NewTabPlace, SavedView, DEFAULT_FONT_SIZE, FONT_SIZE_RANGE, SPACING_RANGE, UI_ZOOM_RANGE};
@@ -25,6 +26,18 @@ impl App {
 
     pub fn run(&mut self, action: Action, ctx: &egui::Context) {
         use Action as A;
+        // What's on GitHub is only for looking at.
+        if github::is_github(&self.pane().dir)
+            && matches!(
+                action,
+                A::NewFolder | A::NewFile | A::Rename | A::BatchRename | A::Copy | A::Cut | A::Paste | A::PasteShortcut | A::Duplicate
+                    | A::Trash | A::DeleteForever | A::CopyToNextPanel | A::CopyToPreviousPanel | A::MoveToNextPanel | A::MoveToPreviousPanel
+                    | A::Reveal | A::OpenTerminal | A::Compress | A::MakeShortcut | A::OpenWith | A::Properties | A::QuickLook
+            )
+        {
+            self.sh.say("GitHub is read only here. Right-click an item for its link", false);
+            return;
+        }
         match action {
             A::Back => self.pane_mut().go_back(ctx),
             A::Forward => self.pane_mut().go_forward(ctx),
@@ -111,6 +124,8 @@ impl App {
             }
             A::OpenComputer => self.go(PathBuf::from(fsextra::COMPUTER), ctx),
             A::OpenTrash => self.go(PathBuf::from(fsextra::TRASH), ctx),
+            A::OpenGitHub => self.go(PathBuf::from(github::ROOT), ctx),
+            A::OpenOnGitHub | A::CopyGitHubLink => self.github_link(action),
 
             A::NewTab => {
                 let dir = match self.sh.settings.new_tab {
@@ -516,6 +531,37 @@ impl App {
         self.sh.modal = if same { None } else { Some(Modal::Palette(App::palette_state(mode, String::new()))) };
     }
 
+    fn open_github_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.sh.say(format!("Fetching {} from GitHub…", github::title(&path)), false);
+        let tx = self.sh.notes.0.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let opened = github::download(&path).and_then(|file| open::that_detached(&file).map_err(|error| error.to_string()));
+            if let Err(message) = opened {
+                let _ = tx.send((message, true));
+            }
+            wake.request_repaint();
+        });
+    }
+
+    /// Opens or copies the website address of what's selected, or else of this folder.
+    fn github_link(&mut self, action: Action) {
+        let pane = self.pane();
+        if !github::is_github(&pane.dir) {
+            self.sh.say("That's for items on GitHub", false);
+            return;
+        }
+        let chosen = pane.selected_entries().next().or_else(|| pane.cursor_entry());
+        let url = chosen.map_or_else(|| github::web_url(&pane.dir, true), |entry| github::web_url(&entry.path, entry.is_dir));
+        if action == Action::OpenOnGitHub {
+            if let Err(error) = open::that_detached(&url) {
+                self.sh.say(format!("Couldn't open it: {error}"), true);
+            }
+        } else {
+            self.sh.copy_text(url);
+        }
+    }
+
     /// Sets the place on the zoom scale, which also decides the view.
     fn set_content_zoom(&mut self, zoom: f32) {
         let zoom = zoom.clamp(0.0, 1.0);
@@ -908,6 +954,10 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if let Some(place) = github::from_text(text) {
+            self.go(place, ctx);
+            return;
+        }
         let as_path = Path::new(text);
         let path = if text == "~" {
             dirs::home_dir().unwrap_or_default()
@@ -953,6 +1003,12 @@ impl App {
         }
         let mut entered = false;
         for target in targets {
+            // A file on GitHub comes down first, then opens like any other.
+            let github_file = github::is_github(&target) && self.pane().entries.iter().any(|entry| entry.path == target && !entry.is_dir);
+            if github_file {
+                self.open_github_file(target, ctx);
+                continue;
+            }
             if fsextra::is_virtual(&target) || (target.is_dir() && !fsops::is_package(&target)) {
                 if entered {
                     self.add_tab(target, ctx);
@@ -1234,7 +1290,9 @@ impl App {
                 Request::Drop { paths, dest, how } => {
                     // Files dropped from outside the app land in the current folder.
                     let dest = if dest.as_os_str().is_empty() { self.pane().dir.clone() } else { dest };
-                    if fsextra::is_virtual(&dest) {
+                    if paths.iter().any(|path| github::is_github(path)) {
+                        self.sh.say("GitHub is read only here, so that can't be moved or copied", true);
+                    } else if fsextra::is_virtual(&dest) {
                         self.sh.say("That isn't a folder that can hold files", true);
                         continue;
                     }

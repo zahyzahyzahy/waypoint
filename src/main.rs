@@ -5,6 +5,7 @@ mod app;
 mod commands;
 mod fsextra;
 mod fsops;
+mod github;
 mod keys;
 #[cfg(target_os = "macos")]
 mod macmenu;

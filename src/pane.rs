@@ -50,6 +50,8 @@ pub struct Row {
 static NEXT_PANE: AtomicU64 = AtomicU64::new(1);
 
 pub struct Pane {
+    /// When this folder was opened, for easing it in.
+    pub shown_at: Instant,
     pub uid: u64,
     pub dir: PathBuf,
     pub back: Vec<PathBuf>,
@@ -174,6 +176,7 @@ impl Pane {
             rename_pending: false,
             view_dirty: false,
             last_rebuild: Instant::now(),
+            shown_at: Instant::now(),
         };
         pane.load(dir, ctx);
         pane
@@ -191,10 +194,16 @@ impl Pane {
         if fsextra::is_trash(&self.dir) {
             return "Trash".to_owned();
         }
+        if crate::github::is_github(&self.dir) {
+            return crate::github::title(&self.dir);
+        }
         self.dir.file_name().map_or_else(|| self.dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
     }
 
     fn load(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        if self.dir != dir {
+            self.shown_at = Instant::now();
+        }
         self.dir = dir.clone();
         self.entries.clear();
         self.view.clear();
@@ -281,7 +290,9 @@ impl Pane {
         if !self.can_go_up() {
             return;
         }
-        let parent = if self.is_virtual() {
+        let parent = if let Some(higher) = crate::github::parent(&self.dir).filter(|_| crate::github::is_github(&self.dir)) {
+            higher
+        } else if self.is_virtual() {
             PathBuf::from(fsextra::COMPUTER)
         } else {
             self.dir.parent().map_or_else(|| PathBuf::from(fsextra::COMPUTER), Path::to_path_buf)

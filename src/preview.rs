@@ -175,6 +175,11 @@ fn load_image(path: &Path, size: u32) -> Option<egui::ColorImage> {
     if !meta.is_file() || meta.len() > MAX_IMAGE_FILE {
         return None;
     }
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pdf")) {
+        let page = crate::system::pdf_first_page(path, size)?;
+        let rgba = page.thumbnail(size, size).to_rgba8();
+        return Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()));
+    }
     let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(1024 * 1024 * 1024);

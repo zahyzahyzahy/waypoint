@@ -115,6 +115,8 @@ pub struct MenuState {
     pub at: Pos2,
     /// Filtering looks inside every group, so they all get read the first time.
     pub read_everything: bool,
+    /// When it opened, for easing it in.
+    pub born: std::time::Instant,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub ctx: Context,
     #[cfg(windows)]
@@ -130,6 +132,7 @@ impl MenuState {
             selected: 0,
             at,
             read_everything: false,
+            born: std::time::Instant::now(),
             ctx: ctx.clone(),
             #[cfg(windows)]
             shell: None,

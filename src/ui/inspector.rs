@@ -24,7 +24,7 @@ pub fn draw(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, area: Rect) {
     let selected_count = pane.selected_count;
     let single = if selected_count > 1 { None } else { pane.cursor_entry() };
     let details = single.map(|entry| sh.loader.details(&entry.path).cloned().unwrap_or_default());
-    let is_image = single.is_some_and(|e| e.kind == Kind::Image && e.is_file);
+    let is_image = single.is_some_and(|e| (e.kind == Kind::Image || e.is_pdf()) && e.is_file);
     let has_text = details.as_ref().is_some_and(|d| d.text.is_some());
     let has_children = details.as_ref().is_some_and(|d| !d.children.is_empty());
     toolbar(&mut content, sh, inspector, is_image, has_text, has_text || has_children);

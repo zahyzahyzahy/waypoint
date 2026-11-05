@@ -59,13 +59,9 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         let response = ui.interact(rect, gid(("tab", panel.id, index)), Sense::click_and_drag());
         response.dnd_set_drag_payload(TabDrag { panel: panel.id, index });
         let active = index == panel.active;
-        let fill = if active {
-            p.bar
-        } else if response.hovered() {
-            p.hover
-        } else {
-            p.side
-        };
+        // Tabs ease between their colours rather than snapping.
+        let lit = ui.ctx().animate_bool(response.id.with("lit"), active || response.hovered());
+        let fill = p.side.lerp_to_gamma(if active { p.bar } else { p.hover }, lit);
         let corner = p.radius as u8 + 1;
         ui.painter().rect_filled(rect.shrink2(vec2(1.0, 0.0)), CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }, fill);
 
@@ -73,7 +69,13 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         let color = if active { p.text } else { p.dim };
         let icon = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(13.0, 13.0));
         if panel.tabs[index].is_virtual() {
-            let which = if fsextra::is_trash(&panel.tabs[index].dir) { Icon::Trash } else { Icon::Computer };
+            let which = if crate::github::is_github(&panel.tabs[index].dir) {
+                Icon::Repo
+            } else if fsextra::is_trash(&panel.tabs[index].dir) {
+                Icon::Trash
+            } else {
+                Icon::Computer
+            };
             draw_icon(ui.painter(), icon, which, p.dim);
         } else {
             draw_folder(ui.painter(), icon, p.folder);
@@ -83,7 +85,8 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
 
         if active || ui.rect_contains_pointer(rect) {
             let close_rect = Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(16.0, 16.0));
-            let close = ui.interact(close_rect, gid(("tab-close", panel.id, index)), Sense::click());
+            let close_tip = tip_for(sh, "Close tab", Action::CloseTab);
+            let close = ui.interact(close_rect, gid(("tab-close", panel.id, index)), Sense::click()).on_hover_text(close_tip);
             if close.hovered() {
                 ui.painter().rect_filled(close_rect, p.radius, p.border);
             }
@@ -99,6 +102,8 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
             sh.requests.push(Request::CloseTab(panel.id, index));
         }
         let panel_id = panel.id;
+        let tab_tip = if panel.tabs[index].is_virtual() { panel.tabs[index].title() } else { panel.tabs[index].dir.to_string_lossy().into_owned() };
+        let response = response.on_hover_text(tab_tip);
         response.context_menu(|ui| tab_menu(ui, sh, panel_id, index));
     }
 
@@ -171,7 +176,8 @@ pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     // Right-hand controls are placed first so the path bar can take whatever is left.
     bar.with_layout(Layout::right_to_left(Align::Center), |bar| {
         bar.spacing_mut().item_spacing = vec2(1.0, 0.0);
-        let menu = icon_button(bar, &p, Icon::Menu, "Menu", true, false);
+        let menu_tip = tip_for(sh, "Menu, and all commands", Action::Commands);
+        let menu = icon_button(bar, &p, Icon::Menu, &menu_tip, true, false);
         Popup::menu(&menu).show(|ui| main_menu(ui, sh));
 
         let inspecting = panel.inspector.open;
@@ -391,6 +397,11 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     if sh.focus_filter == Some(panel.id) {
         sh.focus_filter = None;
         ctx.memory_mut(|m| m.request_focus(id));
+        // The cursor starts after what's already typed, ready for more.
+        let end = panel.pane().filter.chars().count();
+        let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+        state.store(&ctx, id);
     }
     let pane = panel.pane_mut();
     let count = pane.view.len();
@@ -404,12 +415,38 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     let icon = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
     draw_icon(child.painter(), icon, Icon::Search, p.dim);
     let edit_rect = Rect::from_min_max(pos2(rect.left() + 25.0, rect.top() + 4.0), pos2(rect.right() - 6.0, rect.bottom() - 4.0));
+    // The arrows move through the matches while the cursor stays in the box. They're taken before
+    // the box sees them, or it would move its own cursor as well.
+    if ctx.memory(|m| m.has_focus(id)) {
+        let columns = pane.columns.max(1) as isize;
+        let row = super::row_height(&sh.settings, pane.view_settings.mode, pane.view_settings.content_zoom);
+        let page = ((pane.viewport_h / row) as isize - 1).max(1) * columns;
+        let (down, up, page_down, page_up) = ctx.input_mut(|i| {
+            (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::PageDown), i.consume_key(Modifiers::NONE, Key::PageUp))
+        });
+        let step = match (down, up, page_down, page_up) {
+            (true, ..) => columns,
+            (_, true, ..) => -columns,
+            (_, _, true, _) => page,
+            (_, _, _, true) => -page,
+            _ => 0,
+        };
+        if step != 0 {
+            pane.move_cursor(step, false);
+        }
+    }
     let response = child.put(
         edit_rect,
         TextEdit::singleline(&mut pane.filter).id(id).hint_text(hint).frame(Frame::NONE).desired_width(edit_rect.width()),
     );
     if response.changed() {
         pane.filter_changed(&ctx);
+    }
+    let filter_tip = tip_for(sh, "Filter this folder", Action::FocusFilter);
+    let response = response.on_hover_text(filter_tip);
+    if response.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+        // Enter opens the highlighted match.
+        sh.pending.push(Action::Open);
     }
     if response.lost_focus() && ctx.input(|i| i.key_pressed(Key::Escape)) {
         if pane.deep {
@@ -420,11 +457,7 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
             pane.filter_changed(&ctx);
         }
     }
-    // Down arrow hands the keyboard back to the list.
-    if response.has_focus() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-        response.surrender_focus();
-        pane.move_cursor(1, false);
-    }
+
 }
 
 /// `C:\Users\me` becomes clickable pieces `C:`, `Users`, `me`.
@@ -434,6 +467,9 @@ fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
     }
     if fsextra::is_trash(dir) {
         return vec![("Trash".to_owned(), dir.to_path_buf())];
+    }
+    if crate::github::is_github(dir) {
+        return crate::github::crumbs(dir);
     }
     let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
     let mut so_far = PathBuf::new();
@@ -478,10 +514,16 @@ fn path_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, is_active: bool) {
     if sh.path_edit.as_ref().is_some_and(|(id, _)| *id == panel_id) {
         let Some((_, mut text)) = sh.path_edit.take() else { return };
         let inner = rect.shrink2(vec2(9.0, 4.0));
-        let edit = TextEdit::singleline(&mut text).id(gid(("path-edit", panel_id))).frame(Frame::NONE).desired_width(inner.width());
+        let edit_id = gid(("path-edit", panel_id));
+        let edit = TextEdit::singleline(&mut text).id(edit_id).frame(Frame::NONE).desired_width(inner.width());
         let response = ui.put(inner, edit);
         if !response.has_focus() && !response.lost_focus() {
             response.request_focus();
+            // Everything starts selected, so typing or pasting a new path replaces the old one.
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+            let mut state = TextEdit::load_state(&ctx, edit_id).unwrap_or_default();
+            state.cursor.set_char_range(Some(all));
+            state.store(&ctx, edit_id);
         }
         if response.lost_focus() {
             if ctx.input(|i| i.key_pressed(Key::Enter)) {
@@ -495,7 +537,8 @@ fn path_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, is_active: bool) {
     }
 
     // Clicking the empty part of the bar switches to typing a path.
-    let background = ui.interact(rect, gid(("path-background", panel_id)), Sense::click());
+    let path_tip = tip_for(sh, "Click to type a path", Action::FocusPath);
+    let background = ui.interact(rect, gid(("path-background", panel_id)), Sense::click()).on_hover_text(path_tip);
     if background.clicked() {
         sh.active_panel = panel_id;
         sh.pending.push(Action::FocusPath);
@@ -554,9 +597,11 @@ fn path_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, is_active: bool) {
         let width = (galley.size().x + PAD * 2.0).min((rect.right() - x - 3.0).max(1.0));
         let crumb = Rect::from_min_size(pos2(x, center - 11.0), vec2(width, 22.0));
         let response = ui.interact(crumb, gid(("crumb", panel_id, index)), Sense::click());
-        if response.hovered() {
-            ui.painter().rect_filled(crumb, p.radius, p.hover);
+        let lit = ctx.animate_bool(response.id.with("lit"), response.hovered());
+        if lit > 0.0 {
+            ui.painter().rect_filled(crumb, p.radius, p.hover.gamma_multiply(lit));
         }
+        let response = if index + 1 == current_count { response } else { response.on_hover_text(format!("Go to {}", path.to_string_lossy())) };
         drop_target(ui, &response, path, sh, crumb);
         ui.painter().galley(pos2(x + PAD, center - galley.size().y / 2.0), galley, Color32::PLACEHOLDER);
         if response.clicked() && index + 1 != current_count {
@@ -567,7 +612,8 @@ fn path_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, is_active: bool) {
         // The arrow after each piece lists what's inside it.
         if !fsextra::is_virtual(path) && x + CHEVRON < rect.right() {
             let arrow = Rect::from_min_size(pos2(x, center - 9.0), vec2(CHEVRON, 18.0));
-            let arrow_response = ui.interact(arrow, gid(("crumb-arrow", panel_id, index)), Sense::click());
+            let arrow_tip = tip_for(sh, "Show the folders inside", Action::FolderDropdown);
+            let arrow_response = ui.interact(arrow, gid(("crumb-arrow", panel_id, index)), Sense::click()).on_hover_text(arrow_tip);
             let color = if arrow_response.hovered() { p.text } else { p.faint };
             if arrow_response.hovered() {
                 ui.painter().rect_filled(arrow, p.radius, p.hover);
@@ -584,23 +630,30 @@ fn path_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, is_active: bool) {
                 sh.modal = Some(Modal::FolderDropdown { dir: path.clone(), children: None, rx: Some(rx), query: String::new(), selected: 0, fresh: true, at });
             }
             x += CHEVRON;
+        } else if crate::github::is_github(path) && index + 1 < last && x + CHEVRON < rect.right() {
+            // Nothing to list without asking GitHub, so here it only separates the pieces.
+            let arrow = Rect::from_min_size(pos2(x, center - 9.0), vec2(CHEVRON, 18.0));
+            draw_icon(ui.painter(), Rect::from_center_size(arrow.center(), vec2(10.0, 10.0)), Icon::Forward, p.faint);
+            x += CHEVRON;
         }
     }
 }
 
 /// The view's name and the zoom slider, at the right of the status bar.
 fn zoom_controls(ui: &mut Ui, app: &mut crate::app::App) {
-    let p = app.sh.palette;
     let view = &app.pane().view_settings;
     let (mode, mut zoom) = (view.mode, view.content_zoom);
     ui.add_space(8.0);
-    ui.label(RichText::new(format!("{:.0}%", zoom * 100.0)).size(12.0).color(p.dim));
+    let typed = ui.add(super::settings_page::percent_value(&mut zoom)).on_hover_text("Zoom. Click to type a value, or drag");
     ui.spacing_mut().slider_width = 90.0;
-    if ui.add(egui::Slider::new(&mut zoom, 0.0..=1.0).show_value(false)).on_hover_text("Zoom: pinch, or Cmd or Ctrl with the scroll wheel").changed() {
+    let zoom_tip = format!("{}. Or pinch, or Cmd or Ctrl with the scroll wheel", tip_for(&app.sh, "Bigger icons", Action::ZoomIn));
+    let slid = ui.add(egui::Slider::new(&mut zoom, 0.0..=1.0).show_value(false)).on_hover_text(zoom_tip);
+    if typed.changed() || slid.changed() {
         app.sh.requests.push(Request::ContentZoom(zoom));
     }
     ui.add_space(4.0);
     let button = ui.add(egui::Button::new(RichText::new(super::settings_page::view_name(mode)).size(12.0)).frame(false));
+    let button = button.on_hover_text(format!("Change the view  ({} to {})", app.sh.keymap.label_for(Action::ViewDetails), app.sh.keymap.label_for(Action::ViewHuge)));
     let sh = &mut app.sh;
     Popup::menu(&button).show(|ui| {
         for (choice, action) in [
@@ -664,7 +717,8 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
                 app.sh.pending.push(Action::Options);
             }
             let (icon, tip) = if p.dark { (Icon::Sun, "Switch to light") } else { (Icon::Moon, "Switch to dark") };
-            if small_icon_button(ui, &p, icon, tip, false).clicked() {
+            let tip = tip_for(&app.sh, tip, Action::ToggleTheme);
+            if small_icon_button(ui, &p, icon, &tip, false).clicked() {
                 app.sh.pending.push(Action::ToggleTheme);
             }
             let tip = tip_for(&app.sh, "Show hidden files", Action::ToggleHidden);

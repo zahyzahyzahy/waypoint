@@ -96,6 +96,10 @@ impl Entry {
         self.stats.as_ref().map_or(0, |s| s.files + s.folders)
     }
 
+    pub fn is_pdf(&self) -> bool {
+        self.extension() == "pdf"
+    }
+
     pub fn extension(&self) -> &str {
         if self.is_dir {
             ""

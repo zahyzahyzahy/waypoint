@@ -178,6 +178,14 @@ fn selection_menu(app: &App, state: &mut MenuState, _extended: bool) {
         ];
         return;
     }
+    if crate::github::is_github(&pane.dir) {
+        state.items = vec![
+            MenuItem::action(keymap, "Open", Action::Open),
+            MenuItem::action(keymap, "Open on GitHub's website", Action::OpenOnGitHub),
+            MenuItem::action(keymap, "Copy GitHub link", Action::CopyGitHubLink).starting_group(),
+        ];
+        return;
+    }
     let paths = pane.selected_paths();
     let any_folder = pane.selected_entries().any(|entry| entry.is_dir);
     let many = paths.len() > 1;
@@ -212,6 +220,12 @@ fn background_menu(app: &mut App, state: &mut MenuState, _extended: bool) {
     if fsextra::is_trash(&dir) {
         top.push(MenuItem::action(keymap, "Restore everything", Action::RestoreAll).starting_group());
         top.push(MenuItem::action(keymap, "Empty the trash…", Action::EmptyTrash));
+        state.items = top;
+        return;
+    }
+    if crate::github::is_github(&dir) {
+        top.push(MenuItem::action(keymap, "Open on GitHub's website", Action::OpenOnGitHub).starting_group());
+        top.push(MenuItem::action(keymap, "Copy GitHub link", Action::CopyGitHubLink));
         state.items = top;
         return;
     }
@@ -561,6 +575,14 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
         state.at.y.min(content.bottom() - total_h - 8.0).max(content.top() + 8.0),
     );
 
+    let appear_time = ui.style().animation_time;
+    let appeared = if appear_time > 0.0 { (state.born.elapsed().as_secs_f32() / appear_time).min(1.0) } else { 1.0 };
+    if appeared < 1.0 {
+        ctx.request_repaint();
+    }
+    let eased = egui::emath::easing::cubic_out(appeared);
+    let position = position + vec2(0.0, (1.0 - eased) * -6.0);
+
     let mut close = false;
     let mut activate: Option<Vec<usize>> = None;
     let mut toggle_pin: Option<String> = None;
@@ -568,6 +590,7 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
     let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     let filter_id = gid("context-menu-filter");
     let area = egui::Area::new(gid("context-menu")).order(egui::Order::Foreground).fixed_pos(position).default_size(vec2(width, total_h)).show(&ctx, |ui| {
+        ui.set_opacity(eased);
         Frame::new().fill(p.side).stroke(Stroke::new(1.0, p.border)).corner_radius(p.radius + 3.0).inner_margin(Margin::symmetric(0, 6)).show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
