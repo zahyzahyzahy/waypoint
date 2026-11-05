@@ -57,11 +57,10 @@ impl Sha256 {
             compress(&mut self.state, &block);
             self.filled = 0;
         }
-        let mut blocks = data.chunks_exact(64);
-        for block in &mut blocks {
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
             compress(&mut self.state, block);
         }
-        let rest = blocks.remainder();
         self.buffer[..rest.len()].copy_from_slice(rest);
         self.filled = rest.len();
     }
@@ -73,21 +72,21 @@ impl Sha256 {
         tail[self.filled] = 0x80;
         let end = if self.filled < 56 { 64 } else { 128 };
         tail[end - 8..end].copy_from_slice(&bits.to_be_bytes());
-        for block in tail[..end].chunks_exact(64) {
+        for block in tail[..end].as_chunks::<64>().0 {
             compress(&mut self.state, block);
         }
         let mut out = [0u8; 32];
-        for (place, word) in out.chunks_exact_mut(4).zip(self.state) {
-            place.copy_from_slice(&word.to_be_bytes());
+        for (place, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *place = word.to_be_bytes();
         }
         out
     }
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8]) {
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -289,8 +288,11 @@ pub fn spawn_duplicates(roots: Vec<PathBuf>, ctx: egui::Context) -> DupRun {
     DupRun { rx, stop, counter }
 }
 
+/// Each file's hash or error as it's done, with a stop switch and a count of what's been read.
+pub type ChecksumRun = (Receiver<(usize, Result<String, String>)>, Arc<AtomicBool>, Arc<Counter>);
+
 /// Hashes each file in turn, sending (index, hash or error) as each is done.
-pub fn spawn_checksums(paths: Vec<PathBuf>, ctx: egui::Context) -> (Receiver<(usize, Result<String, String>)>, Arc<AtomicBool>, Arc<Counter>) {
+pub fn spawn_checksums(paths: Vec<PathBuf>, ctx: egui::Context) -> ChecksumRun {
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let counter = Arc::new(Counter::default());

@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod commands;
+mod dsstore;
 mod fsextra;
 mod fsops;
 mod github;

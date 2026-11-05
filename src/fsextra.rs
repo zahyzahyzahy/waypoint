@@ -311,7 +311,8 @@ pub(crate) fn list_virtual(dir: &Path, tx: &Sender<ListMsg>) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub type TrashRef = trash::TrashItem;
 
-/// A Mac offers no way to list the trash with original locations, so this is the file in ~/.Trash.
+/// A Mac offers no way to list the trash with original locations, so this is the file in ~/.Trash,
+/// and where it came from is read from Finder's own notes (see `dsstore`).
 #[cfg(target_os = "macos")]
 pub type TrashRef = PathBuf;
 
@@ -340,8 +341,17 @@ fn list_trash() -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+/// Finder's Put Back notes for the home Trash: each item's folder from the top of the drive, and
+/// its name there.
+#[cfg(target_os = "macos")]
+fn put_back_records() -> HashMap<String, (String, String)> {
+    let Some(home) = dirs::home_dir() else { return HashMap::new() };
+    fs::read(home.join(".Trash/.DS_Store")).ok().and_then(|data| crate::dsstore::put_back_records(&data).ok()).unwrap_or_default()
+}
+
 #[cfg(target_os = "macos")]
 fn list_trash() -> Result<Vec<Entry>, String> {
+    let records = put_back_records();
     let dir = dirs::home_dir().ok_or("Can't find your home folder.")?.join(".Trash");
     let read = fs::read_dir(&dir).map_err(|e| {
         format!("{} A Mac asks you to allow Full Disk Access for this.", describe_error(&e))
@@ -353,8 +363,10 @@ fn list_trash() -> Result<Vec<Entry>, String> {
         if name == ".DS_Store" {
             continue;
         }
+        let original = records.get(&name).map(|(folder, _)| crate::dsstore::original_path(folder, "").to_string_lossy().trim_end_matches('/').to_owned());
         let mut entry = Entry::build(name, item.path(), &meta);
         entry.trash = Some(item.path());
+        entry.original = original;
         entries.push(entry);
     }
     Ok(entries)
@@ -365,9 +377,34 @@ pub fn restore_items(items: Vec<TrashRef>) -> Result<(), String> {
     trash::os_limited::restore_all(items).map_err(|e| e.to_string())
 }
 
+/// Puts items back where Finder noted they came from. Nothing is ever put over something that's
+/// there now, and items Finder has no note for are left in the Trash.
 #[cfg(target_os = "macos")]
-pub fn restore_items(_items: Vec<TrashRef>) -> Result<(), String> {
-    Err("A Mac only restores from the Trash through Finder: use Show in Finder, then Put Back.".to_owned())
+pub fn restore_items(items: Vec<TrashRef>) -> Result<(), String> {
+    let records = put_back_records();
+    let mut problems = Vec::new();
+    let total = items.len();
+    for path in items {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some((folder, original)) = records.get(&name) else {
+            problems.push(format!("{name}: Finder didn't note where it came from, so use Show in Finder, then Put Back"));
+            continue;
+        };
+        let target = crate::dsstore::original_path(folder, original);
+        if fs::symlink_metadata(&target).is_ok() {
+            problems.push(format!("{name}: something is already at {}", target.display()));
+            continue;
+        }
+        let moved = target.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::rename(&path, &target));
+        if let Err(error) = moved {
+            problems.push(format!("{name}: {}", describe_error(&error)));
+        }
+    }
+    match problems.len() {
+        0 => Ok(()),
+        count if count == total => Err(problems.join(". ")),
+        _ => Err(format!("The others were put back. {}", problems.join(". "))),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
