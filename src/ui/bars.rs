@@ -18,6 +18,8 @@ use crate::view::{GroupKey, ViewMode};
 
 pub const TAB_BAR_H: f32 = 32.0;
 pub const NAV_BAR_H: f32 = 40.0;
+/// How far one click of a mouse wheel counts for on a device that reports points, such as a trackpad.
+const WHEEL_NOTCH: f32 = 40.0;
 
 #[derive(Clone, Copy)]
 struct TabDrag {
@@ -394,6 +396,7 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     let p = sh.palette;
     let ctx = ui.ctx().clone();
     let id = gid(("filter", panel.id));
+    let panel_id = panel.id;
     if sh.focus_filter == Some(panel.id) {
         sh.focus_filter = None;
         ctx.memory_mut(|m| m.request_focus(id));
@@ -442,20 +445,28 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     if response.changed() {
         pane.filter_changed(&ctx);
     }
-    let filter_tip = tip_for(sh, "Filter this folder", Action::FocusFilter);
-    let response = response.on_hover_text(filter_tip);
-    if response.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
-        // Enter opens the highlighted match.
-        sh.pending.push(Action::Open);
+    if response.gained_focus() && pane.filter_start.is_none() {
+        pane.filter_start = Some(pane.filter.clone());
     }
+    let filter_tip = format!("{}\nEnter opens the highlighted match, Shift+Enter keeps the filter, Esc undoes the typing", tip_for(sh, "Filter this folder", Action::FocusFilter));
+    let response = response.on_hover_text(filter_tip);
+    // These keys are used up here, or the list would act on them as well once the box lets go.
     if response.lost_focus() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-        if pane.deep {
-            pane.filter.clear();
-            pane.set_deep(false, &ctx);
-        } else if !pane.filter.is_empty() {
-            pane.filter.clear();
-            pane.filter_changed(&ctx);
+        sh.filter_keys_frame = Some(ctx.cumulative_frame_nr());
+        pane.revert_filter(&ctx);
+    }
+    if response.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+        sh.filter_keys_frame = Some(ctx.cumulative_frame_nr());
+        let shift = ctx.input(|i| i.modifiers.shift);
+        pane.filter_start = None;
+        if shift {
+            pane.filter_kept = true;
+        } else {
+            sh.pending.push(Action::Open);
         }
+    }
+    if sh.active_panel == panel_id {
+        sh.filter_box_focused = ctx.memory(|m| m.has_focus(id));
     }
 
 }
@@ -648,7 +659,23 @@ fn zoom_controls(ui: &mut Ui, app: &mut crate::app::App) {
     ui.spacing_mut().slider_width = 90.0;
     let zoom_tip = format!("{}. Or pinch, or Cmd or Ctrl with the scroll wheel", tip_for(&app.sh, "Bigger icons", Action::ZoomIn));
     let slid = ui.add(egui::Slider::new(&mut zoom, 0.0..=1.0).show_value(false)).on_hover_text(zoom_tip);
-    if typed.changed() || slid.changed() {
+    if slid.changed() {
+        zoom = crate::view::snap_zoom(zoom);
+    }
+    // The wheel moves it one zoom step at a time, unless Shift or Alt is held.
+    let (wheel, plain) = ui.input(|i| {
+        let clicks: f32 = i.events.iter().map(|event| match event {
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => delta.y,
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / WHEEL_NOTCH,
+            _ => 0.0,
+        }).sum();
+        (clicks, !i.modifiers.shift && !i.modifiers.alt)
+    });
+    let scrolled = slid.hovered() && plain && wheel != 0.0;
+    if scrolled {
+        zoom = (zoom + wheel * crate::view::ZOOM_STEP).clamp(0.0, 1.0);
+    }
+    if typed.changed() || slid.changed() || scrolled {
         app.sh.requests.push(Request::ContentZoom(zoom));
     }
     ui.add_space(4.0);

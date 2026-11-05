@@ -332,6 +332,32 @@ fn up_from_the_top_of_a_drive_shows_all_drives() {
 
 /// Measures a large folder. Run with: WAYPOINT_BENCH_DIR=<folder> cargo test --release -- --ignored --nocapture
 #[test]
+fn esc_takes_the_filter_back_to_where_typing_began() {
+    let ctx = egui::Context::default();
+    let mut pane = Pane::new(sandbox(), &ctx);
+    pane.filter = "ke".into();
+    pane.filter_start = Some("ke".into());
+    pane.filter.push('p');
+    pane.revert_filter(&ctx);
+    assert_eq!(pane.filter, "ke");
+    assert_eq!(pane.filter_start, None);
+
+    // Nothing to go back to means an empty box.
+    pane.filter.push('p');
+    pane.revert_filter(&ctx);
+    assert_eq!(pane.filter, "");
+}
+
+#[test]
+fn changing_the_filter_ends_keeping_it() {
+    let ctx = egui::Context::default();
+    let mut pane = Pane::new(sandbox(), &ctx);
+    pane.filter_kept = true;
+    pane.filter_changed(&ctx);
+    assert!(!pane.filter_kept);
+}
+
+#[test]
 #[ignore]
 fn speed_on_a_huge_folder() {
     let dir = PathBuf::from(std::env::var_os("WAYPOINT_BENCH_DIR").expect("WAYPOINT_BENCH_DIR"));

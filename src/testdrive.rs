@@ -54,6 +54,7 @@ impl TestDrive {
             "rpress" => raw.events.push(self.button(PointerButton::Secondary, true, modifiers)),
             "rrelease" => raw.events.push(self.button(PointerButton::Secondary, false, modifiers)),
             "unmodified" => raw.events.push(Event::ModifiersChanged(Modifiers::NONE)),
+            "wheelup" => raw.events.push(Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Line, delta: eframe::egui::vec2(0.0, 1.0), phase: eframe::egui::TouchPhase::Move, source: eframe::egui::MouseWheelSource::Unknown, modifiers }),
             "copy" => raw.events.push(Event::Copy),
             "cut" => raw.events.push(Event::Cut),
             "paste" => raw.events.push(Event::Paste("from clipboard".to_owned())),

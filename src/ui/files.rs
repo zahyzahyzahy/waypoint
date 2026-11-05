@@ -27,8 +27,6 @@ const LIST_CELL_W: f32 = 260.0;
 const TREE_INDENT: f32 = 16.0;
 
 /// What happened to an item this frame, applied once drawing no longer borrows it.
-/// How long the pointer rests on an item before it says what it is, in seconds.
-const ITEM_TIP_DELAY: f32 = 1.5;
 
 #[derive(Default)]
 struct RowInput {
@@ -489,8 +487,8 @@ fn item_tooltip(ui: &Ui, response: &Response, entry: &Entry, sh: &Shared) {
         return;
     }
     let still = ui.input(|i| i.pointer.time_since_last_movement());
-    if still < ITEM_TIP_DELAY {
-        ui.ctx().request_repaint_after_secs(ITEM_TIP_DELAY - still + 0.02);
+    if still < crate::theme::TOOLTIP_DELAY {
+        ui.ctx().request_repaint_after_secs(crate::theme::TOOLTIP_DELAY - still + 0.02);
         return;
     }
     let p = sh.palette;
@@ -513,6 +511,17 @@ fn item_tooltip(ui: &Ui, response: &Response, entry: &Entry, sh: &Shared) {
         line(ui, "Created", fsops::format_date(entry.created));
         if let Some(location) = entry.location.as_ref().filter(|location| !location.is_empty()) {
             line(ui, "In", location.clone());
+        }
+        if let Some(original) = &entry.original {
+            line(ui, "Original location", original.clone());
+        }
+        if let Some(drive) = &entry.drive {
+            line(ui, "Free space", fsops::format_size(drive.free));
+        }
+        let keys = sh.keymap.labels_for(Action::OpenInTab);
+        if !keys.is_empty() {
+            ui.add_space(3.0);
+            line(ui, "Open in a new tab", keys.join(" or "));
         }
     });
 }

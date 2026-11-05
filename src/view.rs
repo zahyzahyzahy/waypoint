@@ -16,6 +16,18 @@ pub enum ViewMode {
 
 /// How far one press of zoom moves along the scale.
 pub const ZOOM_STEP: f32 = 0.055;
+/// Up to here the zoom slider only stops at whole views; above it, it moves freely.
+pub const ZOOM_SNAP_BELOW: f32 = 0.3;
+pub const ZOOM_SNAP_STEP: f32 = 0.1;
+
+/// Where a dragged zoom slider lands.
+pub fn snap_zoom(zoom: f32) -> f32 {
+    if zoom <= ZOOM_SNAP_BELOW {
+        (zoom / ZOOM_SNAP_STEP).round() * ZOOM_SNAP_STEP
+    } else {
+        zoom
+    }
+}
 
 impl ViewMode {
     /// Lays items out in a grid rather than as rows with columns.
@@ -467,6 +479,11 @@ mod tests {
             assert_eq!(ViewMode::at_zoom(mode.zoom()), mode);
         }
         assert_eq!(ViewMode::at_zoom(0.3 - ZOOM_STEP), ViewMode::List);
+        assert_eq!(ViewMode::at_zoom(snap_zoom(0.04)), ViewMode::Details);
+        assert_eq!(ViewMode::at_zoom(snap_zoom(0.12)), ViewMode::Tree);
+        assert_eq!(ViewMode::at_zoom(snap_zoom(0.22)), ViewMode::List);
+        assert_eq!(ViewMode::at_zoom(snap_zoom(0.27)), ViewMode::Medium);
+        assert_eq!(snap_zoom(0.5), 0.5);
     }
 
     #[test]

@@ -154,8 +154,10 @@ pub const MAC_TITLE_H: f32 = 28.0;
 
 /// How long things take to ease between states, in seconds.
 pub const ANIMATION_TIME: f32 = 0.14;
-/// How long a button waits before explaining itself, in seconds.
-pub const TOOLTIP_DELAY: f32 = 0.5;
+/// How long anything waits before explaining itself, in seconds.
+pub const TOOLTIP_DELAY: f32 = 0.75;
+/// Moving straight on from one explanation to the next skips the wait, for this long, in seconds.
+pub const TOOLTIP_GRACE: f32 = 0.15;
 
 /// Colours that can be changed one by one in Options.
 pub const CUSTOM_COLORS: &[&str] = &["List", "Sidebar", "Bars", "Text boxes", "Border", "Text", "Secondary text", "Section headings", "Accent", "Selection", "Text on selection", "Hover", "Alternating rows", "Folders", "Warnings"];
@@ -266,6 +268,7 @@ pub fn apply_settings(settings: &Settings, palette: &Palette, ctx: &egui::Contex
         style.spacing.scroll.floating = true;
         // Tooltips can't be switched off outright, so they wait until they'll never show.
         style.interaction.tooltip_delay = if tooltips { TOOLTIP_DELAY } else { f32::MAX };
+        style.interaction.tooltip_grace_time = TOOLTIP_GRACE;
         style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
         style.text_styles.insert(TextStyle::Button, FontId::proportional(13.0));
         style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));

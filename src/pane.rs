@@ -79,6 +79,10 @@ pub struct Pane {
     pub list_took: Duration,
 
     pub filter: String,
+    /// What the filter said when typing began, which Esc goes back to.
+    pub filter_start: Option<String>,
+    /// Shift+Enter left the box on purpose, so Backspace is free to leave the folder.
+    pub filter_kept: bool,
     pub pin_filter: bool,
     pub hidden_types: HashSet<String>,
     pub deep: bool,
@@ -177,6 +181,8 @@ impl Pane {
             view_dirty: false,
             last_rebuild: Instant::now(),
             shown_at: Instant::now(),
+            filter_start: None,
+            filter_kept: false,
         };
         pane.load(dir, ctx);
         pane
@@ -203,6 +209,8 @@ impl Pane {
     fn load(&mut self, dir: PathBuf, ctx: &egui::Context) {
         if self.dir != dir {
             self.shown_at = Instant::now();
+            self.filter_start = None;
+            self.filter_kept = false;
         }
         self.dir = dir.clone();
         self.entries.clear();
@@ -397,8 +405,21 @@ impl Pane {
     }
 
     /// The filter text changed.
+    /// Esc in the filter box: back to what it said before this typing began.
+    pub fn revert_filter(&mut self, ctx: &egui::Context) {
+        let before = self.filter_start.take().unwrap_or_default();
+        if self.deep && before.is_empty() {
+            self.filter.clear();
+            self.set_deep(false, ctx);
+        } else if self.filter != before {
+            self.filter = before;
+            self.filter_changed(ctx);
+        }
+    }
+
     pub fn filter_changed(&mut self, ctx: &egui::Context) {
         self.view_dirty = true;
+        self.filter_kept = false;
         self.cursor = None;
         self.set_scroll = Some(0.0);
         if self.deep {

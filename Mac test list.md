@@ -70,7 +70,8 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] Start typing in a folder: a text cursor appears in the filter box
 - [ ] Press Backspace more times than there are letters: you stay in the same folder
 - [ ] Press Esc, then Backspace: you go up a folder
-- [ ] Rest the pointer on a file for about 1.5 seconds: its details appear
+- [ ] Type a few letters and press Shift+Return: the filter stays and the cursor leaves the box, and Backspace now goes up a folder
+- [ ] Rest the pointer on a file for about 3/4 of a second: its details appear, with the keys for opening it in a tab
 - [ ] Rest the pointer on a button or the filter box: it shows the keys, such as Cmd+F, and they're shown the Mac way
 - [ ] Click the zoom percentage at the bottom right, type 50 and press Return
 

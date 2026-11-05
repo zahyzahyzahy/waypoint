@@ -33,9 +33,9 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Sorting and groups:** by name, date, size, type or item count; folders first, last or mixed.
 - **Filtering:** type to filter, include all subfolders, hide file types, keep a filter between folders. Once you
   start typing, Backspace only edits the text and the arrows move through the matches. Enter opens the highlighted
-  one and Esc clears it, after which Backspace goes up a folder again.
-- **Hints:** rest the pointer on a file or folder for 1.5 seconds to see its details. Buttons and other controls
-  say what they do and which keys do the same.
+  one, Shift+Enter keeps the filter and leaves the box, and Esc undoes the typing, after which Backspace goes up a folder.
+- **Hints:** rest the pointer on a file or folder for three quarters of a second to see its details. Buttons and
+  other controls say what they do and which keys do the same.
 - **Folder sizes:** worked out in the background and usable for sorting.
 - **Inspector:** details and previews of pictures and PDFs (zoom and pan), text (line numbers, wrap, filter) and folders.
 - **Thumbnails:** pictures and the first page of PDFs, using the system's own PDF reader.

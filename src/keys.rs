@@ -31,7 +31,7 @@ impl App {
             self.run(action, ctx);
         }
 
-        if self.sh.modal.is_some() || ctx.egui_wants_keyboard_input() {
+        if self.sh.modal.is_some() || ctx.egui_wants_keyboard_input() || self.sh.filter_keys_frame == Some(ctx.cumulative_frame_nr()) {
             return;
         }
 
@@ -50,7 +50,6 @@ impl App {
         };
         let side_keys_move = columns > 1;
         let is_tree = mode == crate::view::ViewMode::Tree;
-        let filter_empty = self.pane().filter.is_empty();
         let character_keys = self.sh.settings.character_keys;
         let mut dropped: Vec<PathBuf> = Vec::new();
 
@@ -172,32 +171,48 @@ impl App {
         let mut refocus_filter = false;
         let pane = self.pane_mut();
         if erase {
-            if pane.filter.is_empty() {
+            if pane.filter.is_empty() || pane.filter_kept {
                 pane.go_up(ctx);
             } else {
+                pane.filter_start.get_or_insert_with(|| pane.filter.clone());
                 pane.filter.pop();
                 pane.filter_changed(ctx);
                 // The cursor goes back to the box, so more presses can't leave the folder.
                 refocus_filter = true;
             }
         }
-        if escape {
-            if pane.deep {
-                pane.filter.clear();
-                pane.set_deep(false, ctx);
-            } else if !pane.filter.is_empty() {
-                pane.filter.clear();
-                pane.filter_changed(ctx);
+        if escape && std::mem::take(&mut self.sh.filter_box_focused) {
+            self.pane_mut().revert_filter(ctx);
+        } else if escape {
+            // One thing at a time: what's selected, then what's waiting to be cut, then the filter.
+            let selected = self.pane().selected_count > 0;
+            let dir = self.pane().dir.clone();
+            let cut_here = self.sh.clip.cut && self.sh.clip.paths.iter().any(|path| path.parent() == Some(dir.as_path()));
+            if selected {
+                self.pane_mut().select_none();
+            } else if cut_here {
+                self.sh.clip = Default::default();
+                if let Some(clipboard) = self.sh.clipboard.as_mut() {
+                    let _ = clipboard.clear();
+                }
             } else {
-                pane.select_none();
+                let pane = self.pane_mut();
+                pane.filter_start = None;
+                if pane.deep {
+                    pane.filter.clear();
+                    pane.set_deep(false, ctx);
+                } else if !pane.filter.is_empty() {
+                    pane.filter.clear();
+                    pane.filter_changed(ctx);
+                }
             }
         }
         if refocus_filter {
             self.sh.focus_filter = Some(self.sh.active_panel);
         }
         if !typed.is_empty() {
-            // Space on its own is a quick look; anywhere else it's part of a name.
-            if typed == " " && filter_empty {
+            // Space never starts a filter; once the text cursor is in the box it goes there instead.
+            if typed == " " {
                 if character_keys != CharacterKeys::Hotkeys {
                     let quick_look = cfg!(target_os = "macos") && self.sh.settings.space_quick_look;
                     self.run(if quick_look { Action::QuickLook } else { Action::ToggleInspector }, ctx);
@@ -207,6 +222,7 @@ impl App {
             let pane = self.pane_mut();
             match character_keys {
                 CharacterKeys::Filter => {
+                    pane.filter_start.get_or_insert_with(|| pane.filter.clone());
                     pane.filter.push_str(&typed);
                     pane.filter_changed(ctx);
                     // From here the text cursor owns Backspace, until Esc.

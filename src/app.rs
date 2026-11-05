@@ -290,6 +290,12 @@ pub struct Shared {
     pub modal: Option<Modal>,
     pub path_edit: Option<(u64, String)>,
     pub focus_filter: Option<u64>,
+    /// The active panel's filter box had the text cursor last frame. Esc needs this, because the
+    /// window library has already taken the cursor away by the time keys are handled.
+    pub filter_box_focused: bool,
+    /// The frame in which the filter box used Enter or Esc. A frame can run twice over the same
+    /// keys, and the list mustn't act on them a second time.
+    pub filter_keys_frame: Option<u64>,
     pub toast: Option<Toast>,
     pub pending: Vec<Action>,
     pub requests: Vec<Request>,
@@ -460,6 +466,8 @@ impl App {
             modal: None,
             path_edit: None,
             focus_filter: None,
+            filter_box_focused: false,
+            filter_keys_frame: None,
             toast: None,
             pending: Vec::new(),
             requests: Vec::new(),
