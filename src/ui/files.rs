@@ -22,7 +22,9 @@ use crate::view::{self, Column, ColumnKind};
 
 const HEADER_H: f32 = 26.0;
 const ICON_SIZE: f32 = 16.0;
-/// Extra room before the icon when selection boxes are shown, so the box and the icon don't touch.
+/// Extra room before the icon when selection boxes are shown, so the box has a column of its own
+/// as in the original (`0x140129c7d`, "BorderBlock" then "CheckOverlay" before the icon) and never
+/// touches the icon.
 const SELECTION_ROOM: f32 = 10.0;
 const MIN_NAME_W: f32 = 140.0;
 const LIST_CELL_W: f32 = 260.0;
@@ -475,16 +477,20 @@ fn group_row(ui: &Ui, rect: Rect, label: &str, total: usize, collapsed: bool, p:
     response.clicked()
 }
 
+/// The box eases in as the item is hovered or selected and out again after, as the original's
+/// animates in with the selection (`0x1401cb360`, from 0 to 1.0).
 fn selection_box(ui: &Ui, cell: Rect, response: &Response, entry: &Entry, at: usize, sh: &Shared, input: &mut RowInput) {
-    if !response.hovered() && !entry.selected {
+    let shown = ui.ctx().animate_bool(ui.scope_id().with(("box-shown", &entry.path)), response.hovered() || entry.selected);
+    if shown <= 0.0 {
         return;
     }
     let p = sh.palette;
     let boxed = Rect::from_center_size(pos2(cell.left() + 8.0, cell.top() + 13.0), vec2(13.0, 13.0));
     let click = ui.interact(boxed, ui.scope_id().with(("box", at)), Sense::click());
-    ui.painter().rect(boxed, 2.0, if entry.selected { p.accent } else { p.field }, Stroke::new(1.0, p.dim), StrokeKind::Inside);
+    let fill = if entry.selected { p.accent } else { p.field };
+    ui.painter().rect(boxed, 2.0, fill.gamma_multiply(shown), Stroke::new(1.0, p.dim.gamma_multiply(shown)), StrokeKind::Inside);
     if entry.selected {
-        draw_icon(ui.painter(), boxed.shrink(1.5), Icon::Check, p.list);
+        draw_icon(ui.painter(), boxed.shrink(1.5), Icon::Check, p.list.gamma_multiply(shown));
     }
     if click.clicked() {
         input.toggled = Some(at);
