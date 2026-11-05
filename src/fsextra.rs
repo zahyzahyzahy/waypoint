@@ -43,6 +43,9 @@ pub struct DirStats {
     pub folders: u64,
     /// Subfolders that couldn't be read, which makes the totals a lower bound.
     pub unreadable: u64,
+    /// Of those, the ones the system refused access to, as the original tells them apart
+    /// (`0x1401e8720`: error 5 sets a different flag from other errors).
+    pub denied: u64,
     /// How long adding it up took.
     pub took_ms: u64,
 }
@@ -53,6 +56,7 @@ impl DirStats {
         self.files += other.files;
         self.folders += other.folders;
         self.unreadable += other.unreadable;
+        self.denied += other.denied;
         self.took_ms += other.took_ms;
     }
 
@@ -71,34 +75,92 @@ impl DirStats {
 }
 
 /// Adds up everything below a folder. Links aren't followed, so a loop can't trap it.
+/// Folders handed to a thread at a time once a folder turns out to be big, as the original's
+/// walker hands them out (`0x1401e8720`, 16 at a time).
+pub const STATS_BATCH: usize = 16;
+
+/// Reads one folder into `stats`, putting its subfolders on `pending`. A link, whether to a file
+/// or a folder (symbolic link or junction), counts as one item and isn't followed, as in the
+/// original (reparse tags `0xA000000C`, `0xA0000003` and `0x8000001B` are counted, not walked).
+fn scan_one(dir: &Path, depth: usize, stats: &mut DirStats, seen: &Mutex<crate::fsguard::Seen>, pending: &mut Vec<(PathBuf, usize)>) {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) => {
+            stats.unreadable += 1;
+            stats.denied += u64::from(error.kind() == std::io::ErrorKind::PermissionDenied);
+            return;
+        }
+    };
+    for item in read.flatten() {
+        let Ok(meta) = item.metadata() else { continue };
+        if meta.file_type().is_symlink() {
+            stats.files += 1;
+        } else if meta.is_dir() {
+            stats.folders += 1;
+            if depth < crate::fsguard::MOST_DEPTH && seen.lock().unwrap().first_folder(&item.path(), &meta) {
+                pending.push((item.path(), depth + 1));
+            }
+        } else if !crate::fsguard::may_have_other_names(&meta) || seen.lock().unwrap().first_time(&item.path(), &meta) {
+            stats.files += 1;
+            stats.size += meta.len();
+        }
+    }
+}
+
+/// Adds up everything below a folder. Small folders are read on this thread; once there are
+/// more than `STATS_BATCH` folders waiting, the rest is shared between several threads.
 pub fn scan_dir_stats(root: &Path, stop: &AtomicBool) -> DirStats {
     let started = std::time::Instant::now();
     let mut stats = DirStats::default();
-    let mut seen = crate::fsguard::Seen::default();
+    let seen = Mutex::new(crate::fsguard::Seen::default());
     let mut pending = vec![(root.to_path_buf(), 0)];
-    while let Some((dir, depth)) = pending.pop() {
+    while pending.len() <= STATS_BATCH {
+        let Some((dir, depth)) = pending.pop() else { break };
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(read) = fs::read_dir(&dir) else {
-            stats.unreadable += 1;
-            continue;
-        };
-        for item in read.flatten() {
-            let Ok(meta) = item.metadata() else { continue };
-            if meta.file_type().is_symlink() {
-                // A link is an item, but what it points to is counted where it really is.
-                stats.files += 1;
-            } else if meta.is_dir() {
-                stats.folders += 1;
-                if depth < crate::fsguard::MOST_DEPTH && seen.first_folder(&item.path(), &meta) {
-                    pending.push((item.path(), depth + 1));
-                }
-            } else if !crate::fsguard::may_have_other_names(&meta) || seen.first_time(&item.path(), &meta) {
-                stats.files += 1;
-                stats.size += meta.len();
+        scan_one(&dir, depth, &mut stats, &seen, &mut pending);
+    }
+    if !pending.is_empty() && !stop.load(Ordering::Relaxed) {
+        let queue = Mutex::new((pending, 0usize));
+        let more = std::sync::Condvar::new();
+        let total = Mutex::new(DirStats::default());
+        let workers = std::thread::available_parallelism().map_or(4, |count| count.get()).clamp(2, 8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let batch: Vec<(PathBuf, usize)> = {
+                        let mut state = queue.lock().unwrap();
+                        loop {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if !state.0.is_empty() {
+                                let take = state.0.len().min(STATS_BATCH);
+                                let at = state.0.len() - take;
+                                state.1 += 1;
+                                break state.0.split_off(at);
+                            }
+                            if state.1 == 0 {
+                                more.notify_all();
+                                return;
+                            }
+                            state = more.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap().0;
+                        }
+                    };
+                    let (mut local, mut found) = (DirStats::default(), Vec::new());
+                    for (dir, depth) in batch {
+                        scan_one(&dir, depth, &mut local, &seen, &mut found);
+                    }
+                    total.lock().unwrap().add(&local);
+                    let mut state = queue.lock().unwrap();
+                    state.0.extend(found);
+                    state.1 -= 1;
+                    more.notify_all();
+                });
             }
-        }
+        });
+        stats.add(&total.into_inner().unwrap());
     }
     stats.took_ms = started.elapsed().as_millis() as u64;
     stats
@@ -657,8 +719,26 @@ mod tests {
         fs::write(dir.join("one.txt"), "12345").unwrap();
         fs::write(dir.join("a/b/two.txt"), "123").unwrap();
         let stats = scan_dir_stats(&dir, &AtomicBool::new(false));
-        assert_eq!(stats, DirStats { size: 8, files: 2, folders: 2, unreadable: 0, took_ms: stats.took_ms });
+        assert_eq!(stats, DirStats { size: 8, files: 2, folders: 2, unreadable: 0, denied: 0, took_ms: stats.took_ms });
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_big_folder_shared_between_threads_adds_up_the_same() {
+        let root = std::env::temp_dir().join(format!("waypoint-wide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // More folders than one batch, some nested, so the shared walk is used.
+        for outer in 0..40 {
+            for inner in 0..3 {
+                let dir = root.join(format!("f{outer}")).join(format!("g{inner}"));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("a.bin"), vec![1u8; outer + inner]).unwrap();
+            }
+        }
+        let stats = scan_dir_stats(&root, &AtomicBool::new(false));
+        let size: u64 = (0..40).flat_map(|outer| (0..3).map(move |inner| (outer + inner) as u64)).sum();
+        assert_eq!((stats.files, stats.folders, stats.size, stats.unreadable), (120, 160, size, 0));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

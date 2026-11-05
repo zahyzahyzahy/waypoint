@@ -515,7 +515,14 @@ fn item_tooltip(ui: &Ui, response: &Response, entry: &Entry, sh: &Shared) {
         if let Some(stats) = entry.stats {
             line(ui, "Contains", format!("{} folders, {} files", fsops::format_count(stats.folders), fsops::format_count(stats.files)));
             if stats.unreadable > 0 {
-                line(ui, "Note", "some folders couldn't be read, so this may be too low".to_owned());
+                let note = if stats.denied > 0 && cfg!(windows) {
+                    "some folders were closed to Waypoint, so this may be too low. Running it as administrator may let it in"
+                } else if stats.denied > 0 {
+                    "some folders were closed to Waypoint, so this may be too low"
+                } else {
+                    "some folders couldn't be read, so this may be too low"
+                };
+                line(ui, "Note", note.to_owned());
             }
             if stats.took_ms > 0 {
                 line(ui, "Time", stats.time_text());
