@@ -940,12 +940,48 @@ pub enum JobKind {
     Sync,
 }
 
-/// One thing a sync does.
+/// What something looked like when two folders were compared, so a sync can tell whether it has
+/// changed since. For a folder, everything inside it counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Snapshot {
+    pub is_dir: bool,
+    pub size: u64,
+    /// The newest modified time, of the item or anything inside it.
+    pub modified: Option<SystemTime>,
+    pub items: u64,
+}
+
+/// How something looks now, or None if nothing is there. Links aren't followed.
+pub fn snapshot(path: &Path) -> Option<Snapshot> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mut shot = Snapshot { is_dir: meta.is_dir(), size: 0, modified: meta.modified().ok(), items: 1 };
+    if !meta.is_dir() {
+        shot.size = meta.len();
+        return Some(shot);
+    }
+    let mut pending = vec![(path.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(read) = fs::read_dir(&dir) else { continue };
+        for item in read.flatten() {
+            let Ok(meta) = item.metadata() else { continue };
+            shot.items += 1;
+            shot.modified = shot.modified.max(meta.modified().ok());
+            if meta.is_dir() && depth < crate::fsguard::MOST_DEPTH {
+                pending.push((item.path(), depth + 1));
+            } else if !meta.is_dir() {
+                shot.size += meta.len();
+            }
+        }
+    }
+    Some(shot)
+}
+
+/// One thing a sync does, with how what it touches looked when the folders were compared.
 #[derive(Clone, PartialEq, Debug)]
 pub enum SyncStep {
-    /// `replace` means something is there now: it goes to the trash once the new copy is complete.
-    Copy { from: PathBuf, to: PathBuf, replace: bool },
-    Trash(PathBuf),
+    /// If something was at `to` (`to_was`), it goes to the trash once the new copy is complete.
+    Copy { from: PathBuf, to: PathBuf, from_was: Snapshot, to_was: Option<Snapshot> },
+    Trash { path: PathBuf, was: Snapshot },
 }
 
 #[derive(Clone)]
@@ -1262,7 +1298,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             .iter()
             .map(|step| match step {
                 SyncStep::Copy { from, .. } => measure(from, stop),
-                SyncStep::Trash(_) => 1,
+                SyncStep::Trash { .. } => 1,
             })
             .sum(),
     };
@@ -1304,7 +1340,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 left_steps.push(step.clone());
                 let path = match step {
                     SyncStep::Copy { from, .. } => from,
-                    SyncStep::Trash(path) => path,
+                    SyncStep::Trash { path, .. } => path,
                 };
                 let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
                 first_error.get_or_insert(format!("{name}: {message}"));
@@ -1408,42 +1444,55 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     JobResult { message, errors, undo, stopped: cancelled, left, left_steps }
 }
 
-/// Carries out one step of a sync. A replaced item is only discarded once its new copy is whole,
-/// and the new copy only takes its name after that, so a failure at any point loses nothing.
+/// Refuses if `path` doesn't look as it did when the folders were compared.
+fn unchanged(path: &Path, was: Option<&Snapshot>) -> Result<(), String> {
+    let now = snapshot(path);
+    if now.as_ref() == was {
+        return Ok(());
+    }
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    Err(match (was, now) {
+        (None, Some(_)) => format!("Something called \"{name}\" has appeared there since the comparison. Compare again."),
+        (Some(_), None) => format!("\"{name}\" has gone since the comparison. Compare again."),
+        _ => format!("\"{name}\" has changed since the comparison. Compare again."),
+    })
+}
+
+/// Carries out one step of a sync. Both sides are checked against the comparison first, and again
+/// just before anything is replaced, so nothing changed since is ever overwritten or trashed. A
+/// replaced item is only discarded once its new copy is whole, and the new copy only takes the
+/// name after that, never over something new, so a failure at any point loses nothing.
 fn apply_step(step: &SyncStep, run: &mut Run, discard: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
     match step {
-        SyncStep::Trash(path) => {
+        SyncStep::Trash { path, was } => {
+            unchanged(path, Some(was))?;
             discard(path)?;
             run.advance(1, path.file_name().unwrap_or_default());
             Ok(())
         }
-        SyncStep::Copy { from, to, replace } => {
+        SyncStep::Copy { from, to, from_was, to_was } => {
+            unchanged(from, Some(from_was))?;
+            unchanged(to, to_was.as_ref())?;
             let parent = to.parent().ok_or("This can't be copied there.")?;
             let name = to.file_name().ok_or("This can't be copied there.")?;
             fs::create_dir_all(parent).map_err(|e| describe_error(&e))?;
-            let there_now = fs::symlink_metadata(to).is_ok();
-            if !replace {
-                if there_now {
-                    return Err("Something with that name is there now. Compare again.".into());
-                }
-                if let Err(error) = copy_tree(from, to, run) {
+            if to_was.is_none() {
+                // Copying makes the folder or places the file only if nothing is there.
+                let copied = copy_tree(from, to, run).and_then(|()| unchanged(from, Some(from_was)));
+                if let Err(error) = copied {
                     remove_unfinished(to);
                     return Err(error);
                 }
                 return Ok(());
             }
             let staged = unique_path(parent, OsStr::new(&format!(".{}.waypoint-sync", name.to_string_lossy())));
-            if let Err(error) = copy_tree(from, &staged, run) {
+            let _active = Active::new(&staged);
+            let ready = copy_tree(from, &staged, run).and_then(|()| unchanged(from, Some(from_was))).and_then(|()| unchanged(to, to_was.as_ref())).and_then(|()| discard(to));
+            if let Err(error) = ready {
                 remove_unfinished(&staged);
                 return Err(error);
             }
-            if there_now {
-                if let Err(error) = discard(to) {
-                    remove_unfinished(&staged);
-                    return Err(error);
-                }
-            }
-            fs::rename(&staged, to).map_err(|e| format!("{} The new copy is kept as {}.", describe_error(&e), staged.display()))
+            crate::fsguard::place_new(&staged, to).map_err(|e| format!("{} The new copy is kept as {}.", describe_error(&e), staged.display()))
         }
     }
 }
@@ -1511,22 +1560,58 @@ fn remove_unfinished(target: &Path) {
 const PIECEWISE_COPY_BYTES: u64 = 8 << 20;
 const COPY_PIECE: usize = 1 << 20;
 
+static ACTIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Marks a temporary file or folder as belonging to a copy that's running, for as long as this
+/// lives, so a clean-up never touches it.
+pub struct Active(PathBuf);
+
+impl Active {
+    pub fn new(path: &Path) -> Active {
+        ACTIVE.lock().unwrap().push(path.to_path_buf());
+        Active(path.to_path_buf())
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock().unwrap();
+        if let Some(at) = active.iter().position(|path| *path == self.0) {
+            active.swap_remove(at);
+        }
+    }
+}
+
+/// Work in progress left behind by a copy that was cut off, as opposed to one still running.
+pub fn is_abandoned(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| is_leftover_name(&name.to_string_lossy())) && !ACTIVE.lock().unwrap().iter().any(|active| active == path)
+}
+
 /// Names Waypoint gives work in progress: a file being copied, or a sync's new copy waiting to
 /// replace the old one. Found later, they're left over from a copy that was cut off.
 pub fn is_leftover_name(name: &str) -> bool {
     name.ends_with(".waypoint-partial") || name.ends_with(".waypoint-sync")
 }
 
-/// Where a file is written until it's complete.
+/// Where a file is written until it's complete. If one left over from an earlier copy is in the
+/// way, the next free number is used, so it's never overwritten.
 pub fn partial_path(target: &Path) -> PathBuf {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
-    target.with_file_name(format!(".{name}.waypoint-partial"))
+    let first = target.with_file_name(format!(".{name}.waypoint-partial"));
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    (1u32..)
+        .map(|n| target.with_file_name(format!(".{name}.{n}.waypoint-partial")))
+        .find(|path| fs::symlink_metadata(path).is_err())
+        .unwrap_or(first)
 }
 
 /// Copies one file under a temporary name and gives it its real name only once it's whole, so a
 /// stop, a crash or a full disk never leaves a half-written file that looks finished.
 fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<(), String> {
     let partial = partial_path(target);
+    let _active = Active::new(&partial);
     let label = source.file_name().unwrap_or_default();
     let piecewise = len >= PIECEWISE_COPY_BYTES;
     let written = if piecewise {
@@ -1537,7 +1622,7 @@ fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<()
     let outcome = written
         .and_then(|()| if run.durable { flush_to_disk(&partial) } else { Ok(()) })
         .and_then(|()| if run.stopped() { Err(STOPPED.to_owned()) } else { Ok(()) })
-        .and_then(|()| fs::rename(&partial, target).map_err(|e| describe_error(&e)));
+        .and_then(|()| crate::fsguard::place_new(&partial, target).map_err(|e| describe_error(&e)));
     if outcome.is_err() {
         let _ = fs::remove_file(&partial);
     }
@@ -1632,7 +1717,7 @@ fn move_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<Option<Pat
     }
     let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
     let target = copy_path(dest_dir, name, is_dir);
-    match fs::rename(source, &target) {
+    match crate::fsguard::place_new(source, &target) {
         Ok(()) => {
             run.advance(measure(&target, run.stop), name);
             Ok(Some(target))
@@ -2163,17 +2248,81 @@ mod tests {
             kept.lock().unwrap().push(fs::read_to_string(path).unwrap());
             fs::remove_file(path).map_err(|e| e.to_string())
         };
-        apply_step(&SyncStep::Copy { from: from.clone(), to: to.clone(), replace: true }, &mut run, &discard).unwrap();
+        let copy = |from: &Path, to: &Path| SyncStep::Copy { from: from.to_path_buf(), to: to.to_path_buf(), from_was: snapshot(from).unwrap(), to_was: snapshot(to) };
+        apply_step(&copy(&from, &to), &mut run, &discard).unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "new words");
         assert_eq!(*kept.lock().unwrap(), ["old words"], "the old version was handed over to be kept");
         assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 1, "nothing staged is left");
 
         // A new item never lands on something that appeared since the comparison.
         let fresh = sandbox.file("left/fresh.txt", "a");
+        let step = copy(&fresh, &sandbox.0.join("right/fresh.txt"));
         sandbox.file("right/fresh.txt", "b");
-        let step = SyncStep::Copy { from: fresh, to: sandbox.0.join("right/fresh.txt"), replace: false };
-        assert!(apply_step(&step, &mut run, &discard).is_err());
+        assert!(apply_step(&step, &mut run, &discard).unwrap_err().contains("appeared"));
         assert_eq!(fs::read_to_string(sandbox.0.join("right/fresh.txt")).unwrap(), "b");
+    }
+
+    #[test]
+    fn a_sync_refuses_anything_changed_since_the_comparison() {
+        let sandbox = Sandbox::new("sync-changed");
+        let from = sandbox.file("left/a.txt", "left version");
+        let to = sandbox.file("right/a.txt", "right version");
+        let shared = Mutex::new(Progress::default());
+        let (stop, paused, ctx) = (AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
+        let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
+        let discarded = Mutex::new(0);
+        let discard = |path: &Path| {
+            *discarded.lock().unwrap() += 1;
+            fs::remove_file(path).map_err(|e| e.to_string())
+        };
+        let step = SyncStep::Copy { from: from.clone(), to: to.clone(), from_was: snapshot(&from).unwrap(), to_was: snapshot(&to) };
+
+        // The destination was edited after the preview: it's left alone.
+        fs::write(&to, "edited on the right since").unwrap();
+        assert!(apply_step(&step, &mut run, &discard).unwrap_err().contains("changed"));
+        assert_eq!(fs::read_to_string(&to).unwrap(), "edited on the right since");
+
+        // The source was edited: nothing is copied from it.
+        let step = SyncStep::Copy { from: from.clone(), to: to.clone(), from_was: snapshot(&from).unwrap(), to_was: snapshot(&to) };
+        fs::write(&from, "edited on the left").unwrap();
+        assert!(apply_step(&step, &mut run, &discard).is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "edited on the right since");
+
+        // Trashing something that changed, or has gone, is refused too.
+        let trash = SyncStep::Trash { path: to.clone(), was: snapshot(&to).unwrap() };
+        fs::write(&to, "changed again").unwrap();
+        assert!(apply_step(&trash, &mut run, &discard).is_err());
+        let gone = SyncStep::Trash { path: sandbox.0.join("right/missing.txt"), was: snapshot(&to).unwrap() };
+        assert!(apply_step(&gone, &mut run, &discard).unwrap_err().contains("gone"));
+        assert_eq!(*discarded.lock().unwrap(), 0, "nothing was discarded");
+        assert_eq!(fs::read_dir(sandbox.0.join("right")).unwrap().count(), 1, "nothing staged is left");
+    }
+
+    #[test]
+    fn a_folders_snapshot_notices_changes_deep_inside() {
+        let sandbox = Sandbox::new("snapshot");
+        sandbox.file("tree/deep/er/a.txt", "a");
+        let before = snapshot(&sandbox.0.join("tree")).unwrap();
+        fs::write(sandbox.0.join("tree/deep/er/a.txt"), "longer").unwrap();
+        assert_ne!(snapshot(&sandbox.0.join("tree")).unwrap(), before);
+        assert_eq!(snapshot(&sandbox.0.join("nothing")), None);
+    }
+
+    #[test]
+    fn leftovers_from_a_cut_off_copy_are_told_from_running_ones() {
+        let sandbox = Sandbox::new("leftovers");
+        let old = sandbox.file(".report.pdf.waypoint-partial", "half");
+        assert!(is_abandoned(&old));
+        let running = sandbox.file(".video.mp4.waypoint-partial", "copying");
+        let guard = Active::new(&running);
+        assert!(!is_abandoned(&running), "a running copy's file is never offered for clean-up");
+        drop(guard);
+        assert!(is_abandoned(&running));
+        assert!(!is_abandoned(&sandbox.file("report.pdf", "whole")));
+        // A new copy never writes over a leftover.
+        let next = partial_path(&sandbox.0.join("report.pdf"));
+        assert_ne!(next, old);
+        assert_eq!(fs::read_to_string(&old).unwrap(), "half");
     }
 
     #[test]

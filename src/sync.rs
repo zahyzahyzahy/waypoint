@@ -33,6 +33,9 @@ pub struct Item {
     pub is_dir: bool,
     pub difference: Difference,
     pub why: &'static str,
+    /// How each side looked when compared, or None if nothing was there.
+    pub left: Option<crate::fsops::Snapshot>,
+    pub right: Option<crate::fsops::Snapshot>,
 }
 
 /// Two modified times this close count as the same, since FAT and many network drives keep times
@@ -80,7 +83,14 @@ fn compare_dirs(left: &Path, right: &Path, relative: &Path, depth: usize, stop: 
     for name in names {
         counter.items.fetch_add(1, AtomicOrdering::Relaxed);
         let path = relative.join(name);
-        let item = |is_dir: bool, difference: Difference, why: &'static str| Item { relative: path.clone(), is_dir, difference, why };
+        let item = |is_dir: bool, difference: Difference, why: &'static str| Item {
+            relative: path.clone(),
+            is_dir,
+            difference,
+            why,
+            left: crate::fsops::snapshot(&left.join(name)),
+            right: crate::fsops::snapshot(&right.join(name)),
+        };
         match (on_left.get(name), on_right.get(name)) {
             (Some(a), None) => found.push(item(a.is_dir(), Difference::OnlyLeft, "Only on the left")),
             (None, Some(b)) => found.push(item(b.is_dir(), Difference::OnlyRight, "Only on the right")),
@@ -218,12 +228,11 @@ pub fn steps(items: &[(Item, Choice)], left: &Path, right: &Path) -> Vec<SyncSte
         .iter()
         .filter_map(|(item, choice)| {
             let (on_left, on_right) = (left.join(&item.relative), right.join(&item.relative));
-            let both = !matches!(item.difference, Difference::OnlyLeft | Difference::OnlyRight);
             match choice {
-                Choice::ToRight => Some(SyncStep::Copy { from: on_left, to: on_right, replace: both }),
-                Choice::ToLeft => Some(SyncStep::Copy { from: on_right, to: on_left, replace: both }),
-                Choice::TrashLeft => Some(SyncStep::Trash(on_left)),
-                Choice::TrashRight => Some(SyncStep::Trash(on_right)),
+                Choice::ToRight => Some(SyncStep::Copy { from: on_left, to: on_right, from_was: item.left?, to_was: item.right }),
+                Choice::ToLeft => Some(SyncStep::Copy { from: on_right, to: on_left, from_was: item.right?, to_was: item.left }),
+                Choice::TrashLeft => Some(SyncStep::Trash { path: on_left, was: item.left? }),
+                Choice::TrashRight => Some(SyncStep::Trash { path: on_right, was: item.right? }),
                 Choice::Skip => None,
             }
         })
@@ -331,7 +340,7 @@ mod tests {
 
     #[test]
     fn by_default_nothing_newer_is_replaced_and_conflicts_wait() {
-        let item = |difference| Item { relative: PathBuf::from("x"), is_dir: false, difference, why: "" };
+        let item = |difference| Item { relative: PathBuf::from("x"), is_dir: false, difference, why: "", left: None, right: None };
         use Difference::*;
         assert_eq!(default_choice(&item(LeftNewer), Direction::LeftToRight, false), Choice::ToRight);
         assert_eq!(default_choice(&item(RightNewer), Direction::LeftToRight, false), Choice::Skip);
@@ -346,16 +355,20 @@ mod tests {
     fn steps_say_what_is_replaced() {
         let left = Path::new("L");
         let right = Path::new("R");
+        let shot = |size| Some(crate::fsops::Snapshot { is_dir: false, size, modified: None, items: 1 });
+        let item = |name: &str, difference, left, right| Item { relative: name.into(), is_dir: false, difference, why: "", left, right };
         let items = [
-            (Item { relative: "new.txt".into(), is_dir: false, difference: Difference::OnlyLeft, why: "" }, Choice::ToRight),
-            (Item { relative: "old.txt".into(), is_dir: false, difference: Difference::RightNewer, why: "" }, Choice::ToLeft),
-            (Item { relative: "skip.txt".into(), is_dir: false, difference: Difference::Conflict, why: "" }, Choice::Skip),
+            (item("new.txt", Difference::OnlyLeft, shot(1), None), Choice::ToRight),
+            (item("old.txt", Difference::RightNewer, shot(2), shot(3)), Choice::ToLeft),
+            (item("skip.txt", Difference::Conflict, shot(4), shot(5)), Choice::Skip),
+            (item("gone.txt", Difference::OnlyRight, None, shot(6)), Choice::TrashRight),
         ];
         assert_eq!(
             steps(&items, left, right),
             [
-                SyncStep::Copy { from: left.join("new.txt"), to: right.join("new.txt"), replace: false },
-                SyncStep::Copy { from: right.join("old.txt"), to: left.join("old.txt"), replace: true },
+                SyncStep::Copy { from: left.join("new.txt"), to: right.join("new.txt"), from_was: shot(1).unwrap(), to_was: None },
+                SyncStep::Copy { from: right.join("old.txt"), to: left.join("old.txt"), from_was: shot(3).unwrap(), to_was: shot(2) },
+                SyncStep::Trash { path: right.join("gone.txt"), was: shot(6).unwrap() },
             ]
         );
     }
