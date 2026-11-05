@@ -865,6 +865,16 @@ pub enum JobKind {
     Purge,
     /// A resized copy next to each picture.
     Resize,
+    /// Copies and trashing worked out by comparing two folders.
+    Sync,
+}
+
+/// One thing a sync does.
+#[derive(Clone, PartialEq, Debug)]
+pub enum SyncStep {
+    /// `replace` means something is there now: it goes to the trash once the new copy is complete.
+    Copy { from: PathBuf, to: PathBuf, replace: bool },
+    Trash(PathBuf),
 }
 
 #[derive(Clone)]
@@ -875,16 +885,21 @@ pub struct Job {
     /// Items in the trash, for restoring or removing them for good.
     pub items: Vec<crate::fsextra::TrashRef>,
     pub resize: Option<crate::resize::ResizeSpec>,
+    pub steps: Vec<SyncStep>,
 }
 
 impl Job {
     pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
-        Job { kind, sources, dest, items: Vec::new(), resize: None }
+        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new() }
     }
 
     /// Restoring from the trash, or removing from it.
     pub fn for_trash_items(kind: JobKind, items: Vec<crate::fsextra::TrashRef>) -> Job {
-        Job { kind, sources: Vec::new(), dest: None, items, resize: None }
+        Job { kind, sources: Vec::new(), dest: None, items, resize: None, steps: Vec::new() }
+    }
+
+    pub fn sync(steps: Vec<SyncStep>) -> Job {
+        Job { steps, ..Job::new(JobKind::Sync, Vec::new(), None) }
     }
 }
 
@@ -905,6 +920,7 @@ pub struct JobResult {
     pub stopped: bool,
     /// What failed or wasn't reached, so it can be tried again.
     pub left: Vec<PathBuf>,
+    pub left_steps: Vec<SyncStep>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -935,7 +951,7 @@ pub struct Transfer {
 const KEPT_TRANSFERS: usize = 100;
 
 pub fn job_title(job: &Job) -> String {
-    let count = job.sources.len().max(job.items.len());
+    let count = job.sources.len().max(job.items.len()).max(job.steps.len());
     let what = match &job.sources[..] {
         [one] => format!("\"{}\"", one.file_name().unwrap_or(one.as_os_str()).to_string_lossy()),
         _ => format!("{count} {}", plural(count)),
@@ -951,6 +967,7 @@ pub fn job_title(job: &Job) -> String {
         JobKind::Restore => format!("Restoring {what}"),
         JobKind::Purge => format!("Removing {what} for good"),
         JobKind::Resize => format!("Resizing {what}"),
+        JobKind::Sync => format!("Syncing {what}"),
     }
 }
 
@@ -1043,7 +1060,8 @@ impl Worker {
                             TransferState::Done
                         };
                         transfer.message = result.message.clone();
-                        transfer.retry = (!result.left.is_empty()).then(|| Job { sources: result.left.clone(), ..job.clone() });
+                        let anything_left = !result.left.is_empty() || !result.left_steps.is_empty();
+                        transfer.retry = anything_left.then(|| Job { sources: result.left.clone(), steps: result.left_steps.clone(), ..job.clone() });
                         transfer.took = Some(started.elapsed());
                         transfer.bytes = bytes;
                     }
@@ -1168,10 +1186,19 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         JobKind::Copy | JobKind::Move | JobKind::Duplicate => job.sources.iter().map(|s| measure(s, stop)).sum(),
         JobKind::Trash | JobKind::Delete | JobKind::Link | JobKind::Resize => job.sources.len() as u64,
         JobKind::Restore | JobKind::Purge => job.items.len() as u64,
+        JobKind::Sync => job
+            .steps
+            .iter()
+            .map(|step| match step {
+                SyncStep::Copy { from, .. } => measure(from, stop),
+                SyncStep::Trash(_) => 1,
+            })
+            .sum(),
     };
     shared.lock().unwrap().total = total;
     let mut run = Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable: job.kind == JobKind::Move };
     let mut left = Vec::new();
+    let mut left_steps = Vec::new();
 
     let mut errors = 0;
     let mut first_error = None;
@@ -1190,6 +1217,26 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             Err(message) => {
                 errors = 1;
                 first_error = Some(message);
+            }
+        }
+    }
+    for (at, step) in job.steps.iter().enumerate() {
+        if run.stopped() {
+            left_steps.extend(job.steps[at..].iter().cloned());
+            break;
+        }
+        match apply_step(step, &mut run, &|path: &Path| trash::delete(path).map_err(|e| e.to_string())) {
+            Ok(()) => finished += 1,
+            Err(_) if run.stopped() => left_steps.push(step.clone()),
+            Err(message) => {
+                errors += 1;
+                left_steps.push(step.clone());
+                let path = match step {
+                    SyncStep::Copy { from, .. } => from,
+                    SyncStep::Trash(path) => path,
+                };
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+                first_error.get_or_insert(format!("{name}: {message}"));
             }
         }
     }
@@ -1216,7 +1263,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 let target = unique_path(job.dest.as_deref().unwrap(), name);
                 crate::fsextra::make_link(source, &target).map(|()| created.push(target))
             }
-            JobKind::Restore | JobKind::Purge => Ok(()),
+            JobKind::Restore | JobKind::Purge | JobKind::Sync => Ok(()),
             JobKind::Resize => match &job.resize {
                 Some(spec) => crate::resize::resize_one(source, spec).map(|made| {
                     run.advance(1, source.file_name().unwrap_or_default());
@@ -1257,6 +1304,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         JobKind::Restore => "Restored",
         JobKind::Purge => "Removed for good",
         JobKind::Resize => "Made resized copies of",
+        JobKind::Sync => "Synced",
     };
     let cancelled = run.stopped();
     finished -= already_small;
@@ -1277,7 +1325,47 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     } else {
         None
     };
-    JobResult { message, errors, undo, stopped: cancelled, left }
+    JobResult { message, errors, undo, stopped: cancelled, left, left_steps }
+}
+
+/// Carries out one step of a sync. A replaced item is only discarded once its new copy is whole,
+/// and the new copy only takes its name after that, so a failure at any point loses nothing.
+fn apply_step(step: &SyncStep, run: &mut Run, discard: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
+    match step {
+        SyncStep::Trash(path) => {
+            discard(path)?;
+            run.advance(1, path.file_name().unwrap_or_default());
+            Ok(())
+        }
+        SyncStep::Copy { from, to, replace } => {
+            let parent = to.parent().ok_or("This can't be copied there.")?;
+            let name = to.file_name().ok_or("This can't be copied there.")?;
+            fs::create_dir_all(parent).map_err(|e| describe_error(&e))?;
+            let there_now = fs::symlink_metadata(to).is_ok();
+            if !replace {
+                if there_now {
+                    return Err("Something with that name is there now. Compare again.".into());
+                }
+                if let Err(error) = copy_tree(from, to, run) {
+                    remove_unfinished(to);
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            let staged = unique_path(parent, OsStr::new(&format!(".{}.waypoint-sync", name.to_string_lossy())));
+            if let Err(error) = copy_tree(from, &staged, run) {
+                remove_unfinished(&staged);
+                return Err(error);
+            }
+            if there_now {
+                if let Err(error) = discard(to) {
+                    remove_unfinished(&staged);
+                    return Err(error);
+                }
+            }
+            fs::rename(&staged, to).map_err(|e| format!("{} The new copy is kept as {}.", describe_error(&e), staged.display()))
+        }
+    }
 }
 
 fn plural(count: usize) -> &'static str {
@@ -1930,6 +2018,32 @@ mod tests {
         let target = copying.join().unwrap().unwrap();
         assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
         assert!(!partial.exists());
+    }
+
+    #[test]
+    fn a_sync_replaces_only_once_the_new_copy_is_whole() {
+        let sandbox = Sandbox::new("sync-step");
+        let from = sandbox.file("left/notes.txt", "new words");
+        let to = sandbox.file("right/notes.txt", "old words");
+        let shared = Mutex::new(Progress::default());
+        let (stop, paused, ctx) = (AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
+        let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
+        let kept = Mutex::new(Vec::new());
+        let discard = |path: &Path| {
+            kept.lock().unwrap().push(fs::read_to_string(path).unwrap());
+            fs::remove_file(path).map_err(|e| e.to_string())
+        };
+        apply_step(&SyncStep::Copy { from: from.clone(), to: to.clone(), replace: true }, &mut run, &discard).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "new words");
+        assert_eq!(*kept.lock().unwrap(), ["old words"], "the old version was handed over to be kept");
+        assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 1, "nothing staged is left");
+
+        // A new item never lands on something that appeared since the comparison.
+        let fresh = sandbox.file("left/fresh.txt", "a");
+        sandbox.file("right/fresh.txt", "b");
+        let step = SyncStep::Copy { from: fresh, to: sandbox.0.join("right/fresh.txt"), replace: false };
+        assert!(apply_step(&step, &mut run, &discard).is_err());
+        assert_eq!(fs::read_to_string(sandbox.0.join("right/fresh.txt")).unwrap(), "b");
     }
 
     #[test]

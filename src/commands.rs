@@ -23,7 +23,7 @@ pub enum Action {
     SelectAll, SelectNone, InvertSelection, ToggleCursorSelection, CenterCursor,
     CopyPath, CopyPathSmart, Reveal, OpenTerminal,
     ToggleBookmark, ClearBookmarks, ClearRecents, ClearFolderViews, CycleFolderView, SetDefaultView, RestoreView,
-    FocusFilter, ToggleSubfolders, SearchDrives, ShowTransfers, FocusPath, GoTo, Commands, QuickCommands, Options, TypesPopup, FolderDropdown,
+    FocusFilter, ToggleSubfolders, SearchDrives, ShowTransfers, SyncPanels, FocusPath, GoTo, Commands, QuickCommands, Options, TypesPopup, FolderDropdown,
     SaveLayout, LoadLayout, Minimize, Fullscreen, CloseWindow, FontBigger, FontSmaller, FontReset, SpacingMore, SpacingLess,
     SortName, SortModified, SortCreated, SortAccessed, SortType, SortSize, SortItems, SortDeleted, SortOriginal,
     SortFree, SortFileSystem, SortPercent,
@@ -144,6 +144,7 @@ pub const COMMANDS: &[Command] = &[
     c(A::ToggleCursorSelection, "Select", "Select or unselect the highlighted item", "toggle cursor", &["Mod+Space"]),
     c(A::CenterCursor, "Select", "Scroll the highlighted item to the middle", "center camera", &[]),
     c(A::SelectSameType, "Select", "Select everything of the same type", "extension kind", &[]),
+    c(A::SyncPanels, "Select", "Compare and sync with the next panel", "synchronize synchronise mirror backup one-way two-way differences", &["Mod+Shift+Y"]),
     c(A::ComparePanels, "Select", "Select what differs from the next panel", "compare folders sync missing", &[]),
     // Filtering
     g(A::FocusFilter, "Filter", "Filter this folder", "search find", &["Mod+F", "F3"]),

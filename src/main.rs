@@ -20,6 +20,7 @@ mod preview;
 #[cfg(target_os = "macos")]
 mod quicklook;
 mod settings;
+mod sync;
 #[cfg(windows)]
 mod shellmenu;
 mod system;

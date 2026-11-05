@@ -300,6 +300,9 @@ pub struct Shared {
     pub volumes_rx: Option<Receiver<Vec<Volume>>>,
     pub show_sidebar: bool,
     pub show_transfers: bool,
+    pub sync: Option<crate::ui::sync::SyncState>,
+    /// A content comparison for "select what differs": the panel, its folder, and the run.
+    pub compare_select: Option<(u64, PathBuf, crate::sync::CompareRun)>,
     pub sidebar_filter: String,
     pub focus_sidebar_filter: bool,
     pub collapsed_sections: HashSet<String>,
@@ -485,6 +488,8 @@ impl App {
             volumes_rx: Some(volumes_rx),
             show_sidebar: true,
             show_transfers: false,
+            sync: None,
+            compare_select: None,
             sidebar_filter: String::new(),
             focus_sidebar_filter: false,
             collapsed_sections: saved.collapsed_sections.into_iter().collect(),
@@ -714,6 +719,7 @@ impl App {
 
     fn poll_everything(&mut self, ctx: &egui::Context) {
         self.sh.loader.poll(ctx);
+        self.poll_compare();
         self.poll_mac_extras(ctx);
         if let Some(outcome) = self.sh.ejecting.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.sh.ejecting = None;

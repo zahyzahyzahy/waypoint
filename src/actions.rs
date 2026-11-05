@@ -100,7 +100,16 @@ impl App {
                 }).map(|(at, _)| at).collect();
                 pane.select_positions(matching.into_iter(), false);
             }
-            A::ComparePanels => self.compare_panels(),
+            A::ComparePanels => self.compare_panels(ctx),
+            A::SyncPanels => {
+                if let Some((here, there)) = self.panel_pair() {
+                    // Left and right as they are on screen: the panel that comes first is the left.
+                    let order = self.panel_order();
+                    let next_is_first = order.first() != Some(&self.sh.active_panel);
+                    let (left, right) = if next_is_first { (there, here) } else { (here, there) };
+                    self.sh.sync = Some(crate::ui::sync::SyncState::new(left, right, ctx));
+                }
+            }
             A::MakeShortcut => {
                 let sources = self.pane().selected_paths();
                 let dest = self.pane().dir.clone();
@@ -708,23 +717,60 @@ impl App {
     }
 
     /// Selects what's missing from the next panel, or is a different size there.
-    fn compare_panels(&mut self) {
+    /// This panel's folder and the next panel's, if they can be compared.
+    fn panel_pair(&mut self) -> Option<(PathBuf, PathBuf)> {
         let order = self.panel_order();
         if order.len() < 2 {
             self.sh.say("Split the window to have another panel to compare with", false);
-            return;
+            return None;
         }
         let at = order.iter().position(|id| *id == self.sh.active_panel).unwrap_or(0);
         let other_at = self.panel_index(order[(at + 1) % order.len()]);
-        let others: std::collections::HashMap<String, (bool, u64)> = self.panels[other_at].pane().entries.iter().map(|entry| (entry.name.clone(), (entry.is_dir, entry.size))).collect();
-        let pane = self.pane_mut();
-        let differing: Vec<usize> = pane.view.iter().enumerate().filter(|(_, index)| {
-            let entry = &pane.entries[**index as usize];
-            others.get(&entry.name).is_none_or(|(is_dir, size)| *is_dir != entry.is_dir || (!entry.is_dir && *size != entry.size))
-        }).map(|(at, _)| at).collect();
+        let here = self.pane().dir.clone();
+        let there = self.panels[other_at].pane().dir.clone();
+        if fsextra::is_virtual(&here) || fsextra::is_virtual(&there) {
+            self.sh.say("Only real folders can be compared", false);
+            return None;
+        }
+        if here == there {
+            self.sh.say("Both panels show the same folder", false);
+            return None;
+        }
+        Some((here, there))
+    }
+
+    /// Selects what differs from the next panel, by name, kind and contents, worked out in the
+    /// background. A folder is selected if anything inside it differs.
+    fn compare_panels(&mut self, ctx: &egui::Context) {
+        let Some((here, there)) = self.panel_pair() else { return };
+        let run = crate::sync::spawn_compare(here.clone(), there, ctx.clone());
+        self.sh.compare_select = Some((self.sh.active_panel, here, run));
+        self.sh.say("Comparing contents with the next panel…", false);
+    }
+
+    pub fn poll_compare(&mut self) {
+        let Some(outcome) = self.sh.compare_select.as_ref().and_then(|(_, _, run)| run.rx.try_recv().ok()) else { return };
+        let Some((panel_id, dir, _)) = self.sh.compare_select.take() else { return };
+        let items = match outcome {
+            Ok(items) => items,
+            Err(error) => return self.sh.say(error, true),
+        };
+        let top = |item: &crate::sync::Item| item.relative.components().next().map(|part| part.as_os_str().to_string_lossy().into_owned());
+        let here: std::collections::HashSet<String> = items.iter().filter(|item| item.difference != crate::sync::Difference::OnlyRight).filter_map(top).collect();
+        let only_there = items.iter().filter(|item| item.difference == crate::sync::Difference::OnlyRight && item.relative.components().count() == 1).count();
+        let Some(index) = self.panels.iter().position(|panel| panel.id == panel_id) else { return };
+        let pane = self.panels[index].pane_mut();
+        if pane.dir != dir {
+            return;
+        }
+        let differing: Vec<usize> = pane.view.iter().enumerate().filter(|(_, at)| here.contains(&pane.entries[**at as usize].name)).map(|(at, _)| at).collect();
         let count = differing.len();
         pane.select_positions(differing.into_iter(), false);
-        self.sh.say(format!("{count} {} here differ from the next panel", if count == 1 { "item" } else { "items" }), false);
+        let mut message = format!("{count} {} here differ from the next panel, by name or contents", if count == 1 { "item" } else { "items" });
+        if only_there > 0 {
+            message.push_str(&format!(", and {only_there} {} only there", if only_there == 1 { "is" } else { "are" }));
+        }
+        self.sh.say(message, false);
     }
 
     /// Asks the system to do something with the selection, or the folder if nothing's selected.

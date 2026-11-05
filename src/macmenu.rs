@@ -151,6 +151,7 @@ impl MacMenu {
             Some(("Invert Selection", A::InvertSelection)),
             Some(("Select Same Type", A::SelectSameType)),
             Some(("Compare with Next Panel", A::ComparePanels)),
+            Some(("Compare and Sync…", A::SyncPanels)),
             None,
             Some(("Filter", A::FocusFilter)),
             Some(("Search Subfolders", A::ToggleSubfolders)),
