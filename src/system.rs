@@ -203,6 +203,35 @@ pub fn open_with(_paths: &[PathBuf]) -> Result<(), String> {
     Err("This system doesn't offer that".to_owned())
 }
 
+/// Makes a Windows shortcut (.lnk) at `at` that opens `target`, as the original does with the
+/// system's ShellLink object (`0x140110ae0`, "Win_CreateShortcut"): the target, its folder as the
+/// working folder, then saved.
+#[cfg(windows)]
+pub fn create_shortcut(target: &Path, at: &Path) -> Result<(), String> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let full = std::path::absolute(target).map_err(|e| e.to_string())?;
+    // Fails harmlessly on a thread where it's already been started.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let make = || -> windows::core::Result<()> {
+        let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }?;
+        unsafe { link.SetPath(&HSTRING::from(full.as_os_str())) }?;
+        if let Some(folder) = full.parent() {
+            unsafe { link.SetWorkingDirectory(&HSTRING::from(folder.as_os_str())) }?;
+        }
+        let file: IPersistFile = link.cast()?;
+        unsafe { file.Save(&HSTRING::from(at.as_os_str()), true) }
+    };
+    make().map_err(|error| format!("The shortcut couldn't be made: {}", error.message()))
+}
+
+#[cfg(not(windows))]
+pub fn create_shortcut(_target: &Path, _at: &Path) -> Result<(), String> {
+    Err("Shortcuts of this kind are only made on Windows.".to_owned())
+}
+
 /// Draws a PDF's first page, from a background thread. Windows has this built in.
 #[cfg(windows)]
 pub fn pdf_first_page(path: &Path, size: u32) -> Option<image::DynamicImage> {

@@ -58,6 +58,9 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Eject:** an eject button beside removable drives in the sidebar, or right-click the drive.
 - **Files:** copy, cut and paste through the system clipboard, duplicate, shortcuts, new file or folder,
   rename, rename many at once with a pattern, send to the next panel, drag and drop.
+- **Copy names:** a copy that can't keep its name is called "report - Copy.txt", then "report - Copy (1).txt" on
+  Windows, and "report copy.txt", then "report copy 2.txt" on a Mac. Shortcuts on Windows are real shortcuts,
+  "report.txt - Shortcut.lnk", and need no special rights.
 - **Safe copies:** each file is written under a hidden temporary name and only takes its real name once it's whole,
   so a stop, a crash or a full disk never leaves a half-copied file. A copy or a move between drives that fails or is
   stopped takes its unfinished copy away again, and a move removes the original only once the copy is on the disk.

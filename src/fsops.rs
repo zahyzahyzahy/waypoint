@@ -799,6 +799,63 @@ pub fn unique_path(dir: &Path, name: &OsStr) -> PathBuf {
     unreachable!("a free name always exists")
 }
 
+/// What a copy is called when its name is taken. On Windows, as the original names duplicates
+/// (`0x1401f69b0`, with " - Copy" from `0x140110ae0`): "report - Copy.txt", then
+/// "report - Copy (1).txt", "(2)" and on up to 999. On a Mac, as Finder does: "report copy.txt",
+/// then "report copy 2.txt". A folder's whole name is kept, dots and all.
+pub fn copy_name(stem: &str, extension: &str, attempt: u32) -> String {
+    if cfg!(windows) {
+        match attempt {
+            0 => format!("{stem} - Copy{extension}"),
+            n => format!("{stem} - Copy ({n}){extension}"),
+        }
+    } else {
+        match attempt {
+            0 => format!("{stem} copy{extension}"),
+            n => format!("{stem} copy {}{extension}", n + 1),
+        }
+    }
+}
+
+/// The original stops looking for a free copy name after this many.
+pub const MOST_COPY_NAMES: u32 = 999;
+
+/// Where a copy of `name` goes in `dir`: its own name if that's free, or else a copy name.
+pub fn copy_path(dir: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
+    let first = dir.join(name);
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    let as_path = Path::new(name);
+    let (stem, extension) = match (is_dir, as_path.file_stem(), as_path.extension()) {
+        (false, Some(stem), Some(extension)) => (stem.to_string_lossy().into_owned(), format!(".{}", extension.to_string_lossy())),
+        _ => (name.to_string_lossy().into_owned(), String::new()),
+    };
+    for attempt in 0..=MOST_COPY_NAMES {
+        let candidate = dir.join(copy_name(&stem, &extension, attempt));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    // All of those are taken: carry on counting rather than give up.
+    unique_path(dir, name)
+}
+
+/// Where a Windows shortcut to `source` goes in `dir`, named as the original names them
+/// (`0x140110ae0`): "report.pdf - Shortcut.lnk", then "report.pdf - Shortcut (1).lnk" up to (9).
+/// A shortcut to a shortcut is named after it, without " - Shortcut". None once all are taken.
+pub fn shortcut_path(dir: &Path, source: &Path) -> Option<PathBuf> {
+    let name = source.file_name()?.to_string_lossy().into_owned();
+    let base = match name.rsplit_once('.') {
+        Some((stem, extension)) if extension.eq_ignore_ascii_case("lnk") => stem.to_owned(),
+        _ => format!("{name} - Shortcut"),
+    };
+    std::iter::once(format!("{base}.lnk"))
+        .chain((1..=9).map(|n| format!("{base} ({n}).lnk")))
+        .map(|candidate| dir.join(candidate))
+        .find(|candidate| fs::symlink_metadata(candidate).is_err())
+}
+
 pub fn new_folder_path(dir: &Path) -> PathBuf {
     let first = dir.join("New folder");
     if fs::symlink_metadata(&first).is_err() {
@@ -1259,9 +1316,18 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 None => Err("This can't be duplicated.".to_owned()),
             },
             JobKind::Link => {
-                let name = source.file_name().unwrap_or(source.as_os_str());
-                let target = unique_path(job.dest.as_deref().unwrap(), name);
-                crate::fsextra::make_link(source, &target).map(|()| created.push(target))
+                let dest = job.dest.as_deref().unwrap();
+                if cfg!(windows) {
+                    // A real Windows shortcut, as the original makes, which needs no special rights.
+                    match shortcut_path(dest, source) {
+                        Some(target) => crate::system::create_shortcut(source, &target).map(|()| created.push(target)),
+                        None => Err("There are already ten shortcuts to this here.".to_owned()),
+                    }
+                } else {
+                    let name = source.file_name().unwrap_or(source.as_os_str());
+                    let target = unique_path(dest, name);
+                    crate::fsextra::make_link(source, &target).map(|()| created.push(target))
+                }
             }
             JobKind::Restore | JobKind::Purge | JobKind::Sync => Ok(()),
             JobKind::Resize => match &job.resize {
@@ -1410,7 +1476,8 @@ fn check_not_inside_itself(source: &Path, dest_dir: &Path) -> Result<(), String>
 fn copy_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<PathBuf, String> {
     check_not_inside_itself(source, dest_dir)?;
     let name = source.file_name().ok_or("This can't be copied.")?;
-    let target = unique_path(dest_dir, name);
+    let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
+    let target = copy_path(dest_dir, name, is_dir);
     if let Err(error) = copy_tree(source, &target, run) {
         remove_unfinished(&target);
         return Err(error);
@@ -1543,7 +1610,8 @@ fn move_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<Option<Pat
     if source.parent().is_some_and(|parent| resolved(parent) == resolved(dest_dir)) {
         return Ok(None); // Already there.
     }
-    let target = unique_path(dest_dir, name);
+    let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
+    let target = copy_path(dest_dir, name, is_dir);
     match fs::rename(source, &target) {
         Ok(()) => {
             run.advance(measure(&target, run.stop), name);
@@ -1831,8 +1899,8 @@ mod tests {
         assert_eq!(second.errors, 0, "{}", second.message);
 
         assert_eq!(fs::read_to_string(&existing).unwrap(), "keep me");
-        assert_eq!(fs::read_to_string(to.join("report copy.txt")).unwrap(), "new");
-        assert_eq!(fs::read_to_string(to.join("report copy 2.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(to.join(copy_name("report", ".txt", 0))).unwrap(), "new");
+        assert_eq!(fs::read_to_string(to.join(copy_name("report", ".txt", 1))).unwrap(), "new");
         assert_eq!(fs::read_to_string(&source).unwrap(), "new");
     }
 
@@ -1878,7 +1946,49 @@ mod tests {
         assert_eq!(result.errors, 0, "{}", result.message);
         assert!(!source.exists());
         assert_eq!(fs::read_to_string(&existing).unwrap(), "keep me");
-        assert_eq!(fs::read_to_string(to.join("a copy.txt")).unwrap(), "moved");
+        assert_eq!(fs::read_to_string(to.join(copy_name("a", ".txt", 0))).unwrap(), "moved");
+    }
+
+    #[test]
+    fn copies_are_named_as_the_system_names_them() {
+        if cfg!(windows) {
+            assert_eq!(copy_name("report", ".txt", 0), "report - Copy.txt");
+            assert_eq!(copy_name("report", ".txt", 1), "report - Copy (1).txt");
+            assert_eq!(copy_name("photos", "", 2), "photos - Copy (2)");
+        } else {
+            assert_eq!(copy_name("report", ".txt", 0), "report copy.txt");
+            assert_eq!(copy_name("report", ".txt", 1), "report copy 2.txt");
+        }
+        let sandbox = Sandbox::new("copy-names");
+        sandbox.file("v1.2/inside.txt", "x");
+        let folder = copy_path(&sandbox.0, OsStr::new("v1.2"), true);
+        assert_eq!(folder.file_name().unwrap().to_string_lossy(), copy_name("v1.2", "", 0), "a folder keeps its dots");
+    }
+
+    #[test]
+    fn shortcuts_are_named_as_the_original_names_them() {
+        let sandbox = Sandbox::new("shortcut-names");
+        let report = sandbox.file("report.pdf", "x");
+        assert_eq!(shortcut_path(&sandbox.0, &report), Some(sandbox.0.join("report.pdf - Shortcut.lnk")));
+        sandbox.file("report.pdf - Shortcut.lnk", "");
+        assert_eq!(shortcut_path(&sandbox.0, &report), Some(sandbox.0.join("report.pdf - Shortcut (1).lnk")));
+        for n in 1..=9 {
+            sandbox.file(&format!("report.pdf - Shortcut ({n}).lnk"), "");
+        }
+        assert_eq!(shortcut_path(&sandbox.0, &report), None);
+        let existing = sandbox.file("tool.lnk", "");
+        assert_eq!(shortcut_path(&sandbox.0.join("sub"), &existing), Some(sandbox.0.join("sub").join("tool.lnk")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_shortcut_is_a_real_lnk_file() {
+        let sandbox = Sandbox::new("lnk");
+        let target = sandbox.file("notes.txt", "hello");
+        let link = shortcut_path(&sandbox.0, &target).unwrap();
+        crate::system::create_shortcut(&target, &link).unwrap();
+        let bytes = fs::read(&link).unwrap();
+        assert_eq!(&bytes[..4], &[0x4c, 0, 0, 0], "a shell link starts with its header size");
     }
 
     #[test]
