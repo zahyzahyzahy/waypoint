@@ -455,7 +455,39 @@ fn left_out_of_search(path: &Path) -> bool {
     ["/Volumes", "/System/Volumes", "/System/Library", "/dev", "/proc", "/sys", "/private/var/vm"].iter().any(|skip| path == Path::new(skip))
 }
 
+/// Problems that will stop every later item too, so a job ends at the first one instead of trying
+/// the rest; what's left can be retried once the cause is dealt with.
+pub const DISK_FULL: &str = "The disk is full";
+pub const DRIVE_GONE: &str = "The drive or network location went away";
+
+fn problem_for_everything(err: &io::Error) -> Option<String> {
+    let full = || Some(format!("{DISK_FULL}. Make some room there, then retry what's left."));
+    let gone = || Some(format!("{DRIVE_GONE}. It may have been disconnected or gone to sleep; reconnect it, then retry what's left."));
+    if matches!(err.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+        return full();
+    }
+    match (cfg!(windows), err.raw_os_error()) {
+        // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL.
+        (true, Some(39 | 112)) => full(),
+        // Not ready, network path gone, device gone, network name deleted, device not connected.
+        (true, Some(21 | 53 | 55 | 64 | 67 | 1167)) => gone(),
+        // ENOSPC; a full quota is caught by its kind above.
+        (false, Some(28)) => full(),
+        // EIO, ENXIO, ENODEV.
+        (false, Some(5 | 6 | 19)) => gone(),
+        _ => None,
+    }
+}
+
+/// Whether a problem means the whole job should stop here.
+pub fn ends_the_job(message: &str) -> bool {
+    message.contains(DISK_FULL) || message.contains(DRIVE_GONE)
+}
+
 pub fn describe_error(err: &io::Error) -> String {
+    if let Some(problem) = problem_for_everything(err) {
+        return problem;
+    }
     match err.kind() {
         io::ErrorKind::PermissionDenied if cfg!(target_os = "macos") => {
             "The Mac is keeping Waypoint out of here. Allow it under System Settings, Privacy & Security, Files and Folders or Full Disk Access.".into()
@@ -951,14 +983,56 @@ pub struct Snapshot {
     /// The newest modified time, of the item or anything inside it.
     pub modified: Option<SystemTime>,
     pub items: u64,
+    /// For a file, a fingerprint of its bytes, so an edit that keeps its size and time is noticed.
+    pub digest: [u8; 32],
+}
+
+/// Files up to this size are fingerprinted whole; bigger ones by three samples and their size.
+const WHOLE_DIGEST_BYTES: u64 = 1 << 20;
+const DIGEST_SAMPLE: u64 = 256 << 10;
+
+/// A fingerprint of a file's bytes: all of them up to 1 MB, otherwise the first, middle and last
+/// 256 KB with the size. A file that can't be read gets none (all zeros).
+pub fn content_digest(path: &Path, len: u64) -> [u8; 32] {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else { return [0; 32] };
+    let mut hasher = crate::hashing::Sha256::default();
+    hasher.update(&len.to_le_bytes());
+    let spans: Vec<(u64, u64)> = if len <= WHOLE_DIGEST_BYTES {
+        vec![(0, len)]
+    } else {
+        vec![(0, DIGEST_SAMPLE), (len / 2 - DIGEST_SAMPLE / 2, DIGEST_SAMPLE), (len - DIGEST_SAMPLE, DIGEST_SAMPLE)]
+    };
+    let mut piece = vec![0u8; DIGEST_SAMPLE as usize];
+    for (start, size) in spans {
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return [0; 32];
+        }
+        let mut left = size;
+        while left > 0 {
+            let want = piece.len().min(left as usize);
+            match file.read(&mut piece[..want]) {
+                Ok(0) => break,
+                Ok(read) => {
+                    hasher.update(&piece[..read]);
+                    left -= read as u64;
+                }
+                Err(_) => return [0; 32],
+            }
+        }
+    }
+    hasher.finish()
 }
 
 /// How something looks now, or None if nothing is there. Links aren't followed.
 pub fn snapshot(path: &Path) -> Option<Snapshot> {
     let meta = fs::symlink_metadata(path).ok()?;
-    let mut shot = Snapshot { is_dir: meta.is_dir(), size: 0, modified: meta.modified().ok(), items: 1 };
+    let mut shot = Snapshot { is_dir: meta.is_dir(), size: 0, modified: meta.modified().ok(), items: 1, digest: [0; 32] };
     if !meta.is_dir() {
         shot.size = meta.len();
+        if meta.is_file() {
+            shot.digest = content_digest(path, meta.len());
+        }
         return Some(shot);
     }
     let mut pending = vec![(path.to_path_buf(), 0)];
@@ -1362,10 +1436,18 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                     failures.push(line.clone());
                 }
                 first_error.get_or_insert(line);
+                if ends_the_job(&message) {
+                    left_steps.extend(job.steps[at + 1..].iter().cloned());
+                    break;
+                }
             }
         }
     }
     for (at, source) in job.sources.iter().enumerate() {
+        if !left_steps.is_empty() && ends_the_job(first_error.as_deref().unwrap_or_default()) {
+            left.extend(job.sources[at..].iter().cloned());
+            break;
+        }
         if run.stopped() {
             left.extend(job.sources[at..].iter().cloned());
             break;
@@ -1433,6 +1515,10 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                     failures.push(line.clone());
                 }
                 first_error.get_or_insert(line);
+                if ends_the_job(&message) {
+                    left.extend(job.sources[at + 1..].iter().cloned());
+                    break;
+                }
             }
         }
     }
@@ -2422,6 +2508,36 @@ mod tests {
         assert!(apply_step(&gone, &mut run, &discard).unwrap_err().contains("gone"));
         assert_eq!(*discarded.lock().unwrap(), 0, "nothing was discarded");
         assert_eq!(fs::read_dir(sandbox.0.join("right")).unwrap().count(), 1, "nothing staged is left");
+    }
+
+    #[test]
+    fn a_sync_notices_an_edit_that_keeps_size_and_time() {
+        let sandbox = Sandbox::new("same-size-edit");
+        let file = sandbox.file("notes.txt", "version one");
+        let when = fs::metadata(&file).unwrap().modified().unwrap();
+        let before = snapshot(&file).unwrap();
+        fs::write(&file, "version two").unwrap();
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        let after = snapshot(&file).unwrap();
+        assert_eq!((after.size, after.modified), (before.size, before.modified), "same size and time");
+        assert_ne!(after, before, "but the content check tells them apart");
+        let big = big_file(&sandbox, "big.bin", 3);
+        let sample = content_digest(&big, fs::metadata(&big).unwrap().len());
+        let mut bytes = fs::read(&big).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        fs::write(&big, &bytes).unwrap();
+        assert_ne!(content_digest(&big, bytes.len() as u64), sample, "a change in the middle of a big file is seen");
+    }
+
+    #[test]
+    fn problems_that_stop_everything_end_the_job() {
+        let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert!(describe_error(&full).starts_with(DISK_FULL), "{}", describe_error(&full));
+        let gone = io::Error::from_raw_os_error(if cfg!(windows) { 55 } else { 5 });
+        assert!(describe_error(&gone).starts_with(DRIVE_GONE), "{}", describe_error(&gone));
+        assert!(ends_the_job(&format!("report.pdf: {}", describe_error(&full))));
+        assert!(!ends_the_job("report.pdf: You don't have permission to open this."));
     }
 
     #[test]

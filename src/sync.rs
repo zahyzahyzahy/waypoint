@@ -355,7 +355,7 @@ mod tests {
     fn steps_say_what_is_replaced() {
         let left = Path::new("L");
         let right = Path::new("R");
-        let shot = |size| Some(crate::fsops::Snapshot { is_dir: false, size, modified: None, items: 1 });
+        let shot = |size| Some(crate::fsops::Snapshot { is_dir: false, size, modified: None, items: 1, digest: [0; 32] });
         let item = |name: &str, difference, left, right| Item { relative: name.into(), is_dir: false, difference, why: "", left, right };
         let items = [
             (item("new.txt", Difference::OnlyLeft, shot(1), None), Choice::ToRight),

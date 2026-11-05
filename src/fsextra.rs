@@ -310,6 +310,13 @@ pub fn disk_class(path: &Path) -> DiskClass {
     disks.iter().filter(|(mount, _)| path.starts_with(mount)).max_by_key(|(mount, _)| mount.as_os_str().len()).map_or(DiskClass::Other, |(_, class)| *class)
 }
 
+/// Room left on the drive holding `path`, if the system says.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    let full = std::path::absolute(path).ok()?;
+    disks.iter().filter(|disk| full.starts_with(disk.mount_point())).max_by_key(|disk| disk.mount_point().as_os_str().len()).map(|disk| disk.available_space())
+}
+
 /// A disconnected network drive can hang for seconds, so call this on a background thread.
 pub fn find_volumes() -> Vec<Volume> {
     let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else { return Vec::new() };

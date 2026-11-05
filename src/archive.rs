@@ -17,6 +17,30 @@ use crate::fsops::{self, describe_error, Entry};
 
 const STOPPED: &str = "Stopped.";
 
+/// The most items one extraction may make.
+pub const MOST_ITEMS: usize = 200_000;
+/// More than this many times bigger unpacked than packed, and over `BOMB_FLOOR`, is treated as a
+/// "zip bomb" made to fill a disk, and refused.
+pub const MOST_EXPANSION: u64 = 1000;
+pub const BOMB_FLOOR: u64 = 1 << 30;
+
+/// Whether an extraction may go ahead: not too many items, not suspiciously expanding, and not
+/// more than the destination has room for.
+pub fn check_plan(items: usize, unpacked: u64, packed: u64, free: Option<u64>) -> Result<(), String> {
+    if items > MOST_ITEMS {
+        return Err(format!("That would make {items} items, more than the {MOST_ITEMS} Waypoint allows in one extraction."));
+    }
+    if unpacked > BOMB_FLOOR && unpacked / packed.max(1) > MOST_EXPANSION {
+        return Err(format!("It would unpack to {}, over {MOST_EXPANSION} times its own size, which is how archives made to fill a disk look. Nothing was extracted.", fsops::format_size(unpacked)));
+    }
+    if let Some(free) = free {
+        if unpacked > free {
+            return Err(format!("It needs {} and only {} is free there. Nothing was extracted.", fsops::format_size(unpacked), fsops::format_size(free)));
+        }
+    }
+    Ok(())
+}
+
 pub fn is_archive_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     [".zip", ".tar", ".tgz", ".tar.gz"].iter().any(|ending| lower.ends_with(ending) && lower.len() > ending.len())
@@ -368,7 +392,14 @@ fn walk_tar(reader: &mut dyn Read, stop: &AtomicBool, on_entry: &mut dyn FnMut(&
 fn read_tar(path: &Path) -> Result<Vec<Item>, String> {
     let mut reader = open_tar(path)?;
     let mut items = Vec::new();
+    let packed = fs::metadata(path).map_or(1, |meta| meta.len()).max(1);
+    let mut unpacked = 0u64;
     walk_tar(&mut reader, &AtomicBool::new(false), &mut |header, _| {
+        // A gzipped archive is only read through to list it, so a bomb is stopped here too.
+        unpacked = unpacked.saturating_add(header.size);
+        if items.len() >= MOST_ITEMS || (unpacked > BOMB_FLOOR && unpacked / packed > MOST_EXPANSION) {
+            return Err("That archive unpacks to far more than its size, or holds too many items, so it isn't opened.".to_owned());
+        }
         let name = header.name.trim_matches('/').trim_start_matches("./").to_owned();
         if !name.is_empty() {
             items.push(Item { name, is_dir: header.kind == b'5', size: header.size, modified: header.modified, zip: None });
@@ -387,6 +418,9 @@ pub fn safe_target(folder: &Path, name: &str) -> Option<PathBuf> {
     let mut target = folder.to_path_buf();
     let mut any = false;
     for part in name.split(['/', '\\']) {
+        if cfg!(windows) && is_reserved_on_windows(part) {
+            return None;
+        }
         match part {
             "" | "." => continue,
             ".." => return None,
@@ -398,6 +432,14 @@ pub fn safe_target(folder: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     (any && !name.starts_with('/') && !name.starts_with('\\')).then_some(target)
+}
+
+/// Names Windows keeps for devices, or can't keep as written (a trailing dot or space).
+fn is_reserved_on_windows(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    device || (part != "." && part != ".." && (part.ends_with('.') || part.ends_with(' ')))
 }
 
 /// Writes one file under a temporary name and gives it its name only once it's whole.
@@ -435,11 +477,18 @@ struct Checked<'a> {
     inner: Box<dyn Read + 'a>,
     hasher: crc32fast::Hasher,
     expected: u32,
+    /// What the archive says it unpacks to; more than this is refused, however it's packed.
+    size: u64,
+    seen: u64,
 }
 
 impl Read for Checked<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
+        self.seen += read as u64;
+        if self.seen > self.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "a file in the archive unpacks to more than it says"));
+        }
         self.hasher.update(&buf[..read]);
         if read == 0 && !buf.is_empty() && self.hasher.clone().finalize() != self.expected {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a file in the archive is damaged (its checksum doesn't match)"));
@@ -471,6 +520,11 @@ pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done
         let rest = name.strip_prefix(&prefix)?;
         Some(safe_target(&top, rest))
     };
+    // Checked before anything is written.
+    let chosen: Vec<&Item> = catalog.items.iter().filter(|item| place(&item.name).is_some()).collect();
+    let unpacked: u64 = chosen.iter().map(|item| item.size).sum();
+    let packed = fs::metadata(archive).map_or(1, |meta| meta.len());
+    check_plan(chosen.len(), unpacked, packed, crate::fsextra::free_space(dest))?;
     let outcome = (|| -> Result<(), String> {
         if single.is_none() {
             fs::create_dir(&top).map_err(|e| describe_error(&e))?;
@@ -492,7 +546,7 @@ pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done
                     continue;
                 }
                 let crc = item.zip.map_or(0, |zip| zip.3);
-                let mut data = Checked { inner: zip_reader(&mut file, item)?, hasher: crc32fast::Hasher::new(), expected: crc };
+                let mut data = Checked { inner: zip_reader(&mut file, item)?, hasher: crc32fast::Hasher::new(), expected: crc, size: item.size, seen: 0 };
                 write_file(&target, &mut data, item.modified, done).map_err(|error| format!("{}: {error}", item.name))?;
             }
         } else {
@@ -797,6 +851,46 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
         assert!(extract(&dir.join("evil.tar"), "", &out, &AtomicBool::new(false), &mut |_| {}).unwrap_err().contains("outside"));
         assert!(!dir.join("escaped.txt").exists() && !out.parent().unwrap().join("escaped.txt").exists());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "nothing half extracted is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bombs_crowds_and_full_disks_are_refused_before_writing() {
+        assert!(check_plan(10, 1 << 20, 1 << 10, None).is_ok(), "small and expanding is fine");
+        assert!(check_plan(MOST_ITEMS + 1, 1, 1, None).unwrap_err().contains("items"));
+        assert!(check_plan(3, 4 << 30, 1 << 20, None).unwrap_err().contains("fill a disk"));
+        assert!(check_plan(3, 100, 50, Some(10)).unwrap_err().contains("free"));
+        if cfg!(windows) {
+            for bad in ["CON", "nul.txt", "LPT1", "folder.", "name "] {
+                assert_eq!(safe_target(Path::new("out"), bad), None, "{bad}");
+            }
+            assert!(safe_target(Path::new("out"), "console.txt").is_some());
+        }
+    }
+
+    #[test]
+    fn a_file_that_unpacks_bigger_than_it_says_is_stopped() {
+        let mut checked = Checked { inner: Box::new(io::Cursor::new(vec![7u8; 100])), hasher: crc32fast::Hasher::new(), expected: 0, size: 10, seen: 0 };
+        let mut out = Vec::new();
+        assert!(io::copy(&mut checked, &mut out).is_err());
+    }
+
+    #[test]
+    fn a_corrupted_zip_leaves_nothing_behind() {
+        let dir = sandbox("corrupt");
+        fs::create_dir_all(dir.join("folder")).unwrap();
+        fs::write(dir.join("folder/data.txt"), "a long enough line of text to be compressed ".repeat(50)).unwrap();
+        let zip = create_zip(&[dir.join("folder")], &dir, &AtomicBool::new(false)).unwrap();
+        let mut bytes = fs::read(&zip).unwrap();
+        // Damage the packed bytes of the file, just after its header (30 bytes and its name).
+        let data = 37 + 30 + "folder/data.txt".len() + 3;
+        bytes[data] ^= 0xFF;
+        bytes[data + 1] ^= 0xFF;
+        fs::write(&zip, &bytes).unwrap();
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        assert!(extract(&zip, "", &out, &AtomicBool::new(false), &mut |_| {}).is_err());
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "nothing half extracted is left");
         let _ = fs::remove_dir_all(&dir);
     }
