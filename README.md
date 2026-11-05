@@ -48,7 +48,8 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Folder views:** the save button in the path bar saves this folder's view, then switches between it and the
   default view. Right-click it for more. The star just after Refresh bookmarks the folder.
 - **Folder sizes:** where sizes aren't worked out by themselves, such as network and hard drives, click a folder's
-  size or count to work out that folder.
+  size or count to work out that folder. A size that took under half a second updates by itself when its folder
+  changes. Hover a folder to see how long it took.
 - **Right-click menu:** choose what it shows under Settings, Right-click menu, separately for files and for inside
   folders, including commands other programs add. The eye beside a command hides it from the menu itself.
 - **Eject:** an eject button beside removable drives in the sidebar, or right-click the drive.

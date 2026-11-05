@@ -74,6 +74,14 @@ impl MenuChoices {
     }
 }
 
+/// When pictures get thumbnails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoadThumbnails {
+    Never,
+    LocalDisk,
+    Always,
+}
+
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -158,6 +166,19 @@ pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 pub const SPACING_RANGE: std::ops::RangeInclusive<f32> = 1.0..=10.0;
 
 impl Settings {
+    pub fn load_thumbnails(&self) -> LoadThumbnails {
+        match (self.thumbnails, self.thumbnails_network) {
+            (false, _) => LoadThumbnails::Never,
+            (true, false) => LoadThumbnails::LocalDisk,
+            (true, true) => LoadThumbnails::Always,
+        }
+    }
+
+    pub fn set_load_thumbnails(&mut self, choice: LoadThumbnails) {
+        self.thumbnails = choice != LoadThumbnails::Never;
+        self.thumbnails_network = choice == LoadThumbnails::Always;
+    }
+
     /// Gives settings saved by an older version the look newer ones start with.
     pub fn bring_up_to_date(&mut self) {
         if self.defaults_version < 1 && IS_MAC {

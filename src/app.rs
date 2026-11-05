@@ -345,6 +345,7 @@ pub struct Shared {
     pub watcher: Option<notify::RecommendedWatcher>,
     pub watched: Vec<PathBuf>,
     pub changed: Arc<AtomicBool>,
+    pub changed_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     pub reload_due: Option<Instant>,
     pub last_auto_reload: Instant,
 }
@@ -456,10 +457,15 @@ impl App {
 
         let changed = Arc::new(AtomicBool::new(false));
         let flag = changed.clone();
+        let changed_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = Arc::default();
+        let paths = changed_paths.clone();
         let wake = ctx.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
             if !matches!(event.kind, notify::EventKind::Access(_)) {
+                if let Ok(mut paths) = paths.lock() {
+                    paths.extend(event.paths);
+                }
                 flag.store(true, Ordering::Relaxed);
                 wake.request_repaint();
             }
@@ -516,6 +522,7 @@ impl App {
             watcher,
             watched: Vec::new(),
             changed,
+            changed_paths,
             reload_due: None,
             last_auto_reload: Instant::now(),
             settings,
@@ -685,6 +692,10 @@ impl App {
         if self.sh.reload_due.is_some_and(|due| now >= due) {
             self.sh.reload_due = None;
             self.sh.last_auto_reload = now;
+            let changed = self.sh.changed_paths.lock().map(|mut paths| std::mem::take(&mut *paths)).unwrap_or_default();
+            for panel in &mut self.panels {
+                panel.pane_mut().folders_changed(&changed);
+            }
             self.refresh_visible(ctx);
         }
     }

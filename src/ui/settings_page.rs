@@ -10,7 +10,7 @@ use crate::commands::COMMANDS;
 use crate::fsops;
 use crate::network;
 use crate::resize::ResizeFit;
-use crate::settings::{CharacterKeys, MenuChoices, TREE_GAP_RANGE, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
+use crate::settings::{CharacterKeys, LoadThumbnails, MenuChoices, TREE_GAP_RANGE, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
 use crate::theme::{self, ACCENTS, CUSTOM_COLORS, SCHEMES};
 use crate::view::ViewMode;
 
@@ -396,8 +396,10 @@ fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
     cx.toggle(ui, "Show file extensions", "Shows .txt, .png and so on.", &mut s.show_extension);
     fx.relist |= cx.toggle(ui, "Show hidden files", "Files marked hidden, and dot files.", &mut s.show_hidden);
     fx.relist |= cx.toggle(ui, "Show system files", "Files the system marks as its own.", &mut s.show_system);
-    cx.toggle(ui, "Thumbnails", "Small previews of pictures in icon views.", &mut s.thumbnails);
-    cx.toggle(ui, "Thumbnails on network drives", "Slower, because each picture has to be fetched.", &mut s.thumbnails_network);
+    let mut thumbnails = s.load_thumbnails();
+    if cx.choice(ui, "Thumbnails", "Small previews of pictures. On network drives they're slower, because each picture has to be fetched.", &mut thumbnails, &[(LoadThumbnails::Never, "Never"), (LoadThumbnails::LocalDisk, "Local disks only"), (LoadThumbnails::Always, "Always")]) {
+        s.set_load_thumbnails(thumbnails);
+    }
     if cfg!(target_os = "macos") {
         cx.toggle(ui, "System icons", "The Mac's own icons for apps and files.", &mut s.system_icons);
     }

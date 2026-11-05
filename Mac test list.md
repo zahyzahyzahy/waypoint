@@ -113,6 +113,8 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] The same page has separate lists for files and for inside folders
 - [ ] On a network or hard drive, click a folder's size or count (--): it shows … then the size, for that folder only
 - [ ] The star is just after Refresh, and the folder order button is at the bottom right, in words
+- [ ] Settings, Files, Thumbnails has Never, Local disks only and Always, and each does what it says
+- [ ] With sizes showing, add a file to a small folder from Finder: its size changes by itself
 
 **Movement**
 - [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open

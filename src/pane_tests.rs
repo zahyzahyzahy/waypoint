@@ -286,6 +286,100 @@ fn folder_sizes_arrive_and_can_sort_the_list() {
     cleanup(&pane);
 }
 
+fn finish_stats(pane: &mut Pane, options: &ListOptions, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (pane.stats_rx.is_some() || pane.loading) && Instant::now() < deadline {
+        pane.poll(options, ctx, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn stats_of(pane: &Pane, name: &str) -> Option<fsextra::DirStats> {
+    pane.entries.iter().find(|entry| entry.name == name).unwrap().stats
+}
+
+#[test]
+fn refreshing_sizes_follows_what_is_chosen() {
+    let (mut pane, ctx) = pane_with(&["one/a.txt", "two/b.txt", "note.txt"]);
+    let off = opts();
+    pane.rebuild_view(&off);
+    let place = |pane: &Pane, name: &str| pane.view.iter().position(|&i| pane.entries[i as usize].name == name).unwrap();
+
+    // Only files chosen: nothing to do.
+    let note = place(&pane, "note.txt");
+    pane.select_only(note);
+    pane.refresh_chosen_stats(&off, &ctx);
+    finish_stats(&mut pane, &off, &ctx);
+    assert!(stats_of(&pane, "one").is_none() && stats_of(&pane, "two").is_none());
+
+    // One folder chosen: that one alone.
+    let one = place(&pane, "one");
+    pane.select_only(one);
+    pane.refresh_chosen_stats(&off, &ctx);
+    finish_stats(&mut pane, &off, &ctx);
+    assert_eq!(stats_of(&pane, "one").unwrap().files, 1);
+    assert!(stats_of(&pane, "two").is_none());
+
+    // Nothing chosen: the whole folder.
+    pane.select_none();
+    pane.refresh_chosen_stats(&off, &ctx);
+    finish_stats(&mut pane, &off, &ctx);
+    assert_eq!(stats_of(&pane, "two").unwrap().files, 1);
+    cleanup(&pane);
+}
+
+#[test]
+fn a_changed_folder_is_added_up_again_only_if_it_was_quick() {
+    let (mut pane, ctx) = pane_with(&["quick/a.txt", "slow/b.txt"]);
+    let sizes = ListOptions { folder_sizes: true, ..opts() };
+    pane.refresh_stats(None, &sizes, &ctx);
+    finish_stats(&mut pane, &sizes, &ctx);
+    assert_eq!(stats_of(&pane, "quick").unwrap().files, 1);
+
+    let path_of = |pane: &Pane, name: &str| pane.entries.iter().find(|entry| entry.name == name).unwrap().path.clone();
+    let (quick, slow) = (path_of(&pane, "quick"), path_of(&pane, "slow"));
+    std::fs::write(quick.join("new.txt"), "x").unwrap();
+    std::fs::write(slow.join("new.txt"), "x").unwrap();
+    for entry in &mut pane.entries {
+        if entry.path == slow {
+            entry.stats.as_mut().unwrap().took_ms = fsextra::SLOW_SCAN_MS;
+        }
+    }
+
+    pane.folders_changed(&HashSet::from([quick, slow]));
+    pane.refresh(&ctx);
+    finish_stats(&mut pane, &sizes, &ctx);
+    assert_eq!(stats_of(&pane, "quick").unwrap().files, 2);
+    assert_eq!(stats_of(&pane, "slow").unwrap().files, 1);
+    cleanup(&pane);
+}
+
+/// Depends on what the system reports, so it's run by hand.
+#[test]
+#[ignore = "needs the real folder watcher"]
+fn the_watcher_names_the_listed_folder_when_something_is_added_inside_it() {
+    use notify::Watcher;
+    let (mut pane, _ctx) = pane_with(&["child/a.txt"]);
+    pane.rebuild_view(&opts());
+    let child = pane.entries.iter().find(|entry| entry.name == "child").unwrap().path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event {
+            let _ = tx.send(event.paths);
+        }
+    })
+    .unwrap();
+    watcher.watch(&pane.dir, notify::RecursiveMode::NonRecursive).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(child.join("new.txt"), "x").unwrap();
+    let mut seen = HashSet::new();
+    while let Ok(paths) = rx.recv_timeout(Duration::from_secs(2)) {
+        seen.extend(paths);
+    }
+    assert!(seen.contains(&child), "saw {seen:?}");
+    cleanup(&pane);
+}
+
 #[test]
 fn clicking_a_size_works_out_only_that_folder_even_with_sizes_off() {
     let (mut pane, ctx) = pane_with(&["one/a.txt", "two/b.txt"]);

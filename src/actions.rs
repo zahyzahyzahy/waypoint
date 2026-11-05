@@ -831,10 +831,9 @@ impl App {
     }
 
     fn refresh_stats(&mut self, ctx: &egui::Context) {
-        let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
         let index = self.panel_index(self.sh.active_panel);
         let opts = self.sh.list_options();
-        self.panels[index].pane_mut().refresh_stats(Some(&chosen), &opts, ctx);
+        self.panels[index].pane_mut().refresh_chosen_stats(&opts, ctx);
     }
 
     fn refuse_if_computer(&mut self) -> bool {

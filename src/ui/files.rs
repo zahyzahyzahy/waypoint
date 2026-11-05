@@ -510,6 +510,12 @@ fn item_tooltip(ui: &Ui, response: &Response, entry: &Entry, sh: &Shared) {
         }
         if let Some(stats) = entry.stats {
             line(ui, "Contains", format!("{} folders, {} files", fsops::format_count(stats.folders), fsops::format_count(stats.files)));
+            if stats.unreadable > 0 {
+                line(ui, "Note", "some folders couldn't be read, so this may be too low".to_owned());
+            }
+            if stats.took_ms > 0 {
+                line(ui, "Time", stats.time_text());
+            }
         }
         line(ui, "Modified", fsops::format_date(entry.modified));
         line(ui, "Created", fsops::format_date(entry.created));
@@ -704,7 +710,7 @@ fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &It
             }
             _ => {
                 // A folder with no size yet: click to work it out, even on a network or hard drive.
-                let sizable = entry.is_dir && !entry.is_link && entry.stats.is_none() && entry.drive.is_none() && !cx.is_virtual && matches!(kind, ColumnKind::Size | ColumnKind::Folders | ColumnKind::Files | ColumnKind::Items);
+                let sizable = entry.is_dir && entry.stats.is_none() && entry.drive.is_none() && !cx.is_virtual && matches!(kind, ColumnKind::Size | ColumnKind::Folders | ColumnKind::Files | ColumnKind::Items);
                 if sizable {
                     let spot = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
                     let click = ui.interact(spot, ui.scope_id().with(("size-cell", &entry.path, kind.label())), Sense::click()).on_hover_text("Click to work out this folder's size").on_hover_cursor(CursorIcon::PointingHand);

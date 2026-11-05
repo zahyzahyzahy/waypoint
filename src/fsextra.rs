@@ -33,6 +33,9 @@ pub fn is_computer(path: &Path) -> bool {
 // ------------------------------------------------------------------------------------------------
 // Folder sizes
 
+/// A folder that took this long to add up isn't done again by itself when it changes.
+pub const SLOW_SCAN_MS: u64 = 500;
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct DirStats {
     pub size: u64,
@@ -40,6 +43,8 @@ pub struct DirStats {
     pub folders: u64,
     /// Subfolders that couldn't be read, which makes the totals a lower bound.
     pub unreadable: u64,
+    /// How long adding it up took.
+    pub took_ms: u64,
 }
 
 impl DirStats {
@@ -48,11 +53,26 @@ impl DirStats {
         self.files += other.files;
         self.folders += other.folders;
         self.unreadable += other.unreadable;
+        self.took_ms += other.took_ms;
+    }
+
+    pub fn is_slow(&self) -> bool {
+        self.took_ms >= SLOW_SCAN_MS
+    }
+
+    pub fn time_text(&self) -> String {
+        let time = if self.took_ms < 1000 { format!("{} ms", self.took_ms) } else { format!("{:.2} sec", self.took_ms as f64 / 1000.0) };
+        if self.is_slow() {
+            format!("{time} (won't update by itself)")
+        } else {
+            time
+        }
     }
 }
 
 /// Adds up everything below a folder. Links aren't followed, so a loop can't trap it.
 pub fn scan_dir_stats(root: &Path, stop: &AtomicBool) -> DirStats {
+    let started = std::time::Instant::now();
     let mut stats = DirStats::default();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -74,6 +94,7 @@ pub fn scan_dir_stats(root: &Path, stop: &AtomicBool) -> DirStats {
             }
         }
     }
+    stats.took_ms = started.elapsed().as_millis() as u64;
     stats
 }
 
@@ -544,6 +565,16 @@ pub fn run_batch(plan: &[(PathBuf, String)]) -> Result<usize, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn time_taken_reads_as_the_original_writes_it() {
+        let took = |took_ms| DirStats { took_ms, ..DirStats::default() };
+        assert_eq!(took(499).time_text(), "499 ms");
+        assert!(!took(499).is_slow());
+        assert_eq!(took(500).time_text(), "500 ms (won't update by itself)");
+        assert!(took(500).is_slow());
+        assert_eq!(took(1500).time_text(), "1.50 sec (won't update by itself)");
+    }
+
     fn sandbox(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("waypoint-extra-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -562,7 +593,7 @@ mod tests {
         fs::write(dir.join("one.txt"), "12345").unwrap();
         fs::write(dir.join("a/b/two.txt"), "123").unwrap();
         let stats = scan_dir_stats(&dir, &AtomicBool::new(false));
-        assert_eq!(stats, DirStats { size: 8, files: 2, folders: 2, unreadable: 0 });
+        assert_eq!(stats, DirStats { size: 8, files: 2, folders: 2, unreadable: 0, took_ms: stats.took_ms });
         fs::remove_dir_all(&dir).unwrap();
     }
 

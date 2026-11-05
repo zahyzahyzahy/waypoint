@@ -87,6 +87,8 @@ pub struct Pane {
     pub use_default_view: bool,
     /// Folders someone clicked the size of, worked out even where sizes are normally left alone.
     stats_requested: HashSet<PathBuf>,
+    /// Sizes to do again because the folder changed. The old numbers stay until the new ones arrive.
+    stats_stale: HashSet<PathBuf>,
     /// What's listed right now, for the buttons in the status bar.
     pub listed_folders: usize,
     pub listed_files: usize,
@@ -192,6 +194,7 @@ impl Pane {
             filter_kept: false,
             use_default_view: false,
             stats_requested: HashSet::new(),
+            stats_stale: HashSet::new(),
             listed_folders: 0,
             listed_files: 0,
         };
@@ -224,6 +227,7 @@ impl Pane {
             self.filter_kept = false;
             self.use_default_view = false;
             self.stats_requested.clear();
+            self.stats_stale.clear();
         }
         self.dir = dir.clone();
         self.entries.clear();
@@ -346,11 +350,12 @@ impl Pane {
         self.start_listing(dir, ctx);
     }
 
-    /// Forgets folder sizes for what's listed so they're worked out afresh.
+    /// Forgets folder sizes so they're worked out afresh: these folders, or all that are listed.
     pub fn refresh_stats(&mut self, only: Option<&[PathBuf]>, opts: &ListOptions, ctx: &egui::Context) {
         let targets: Vec<PathBuf> = match only {
             Some(paths) if !paths.is_empty() => paths.to_vec(),
-            _ => self.entries.iter().filter(|e| e.is_dir).map(|e| e.path.clone()).collect(),
+            // A link is only followed if it's asked for by name.
+            _ => self.entries.iter().filter(|e| e.is_dir && !e.is_link).map(|e| e.path.clone()).collect(),
         };
         fsextra::forget_stats(&targets);
         for entry in &mut self.entries {
@@ -358,13 +363,34 @@ impl Pane {
                 entry.stats = None;
             }
         }
-        self.start_stats(true, opts, ctx);
+        self.stats_requested.extend(targets);
+        self.start_stats(opts, ctx);
+    }
+
+    /// The chosen folders, or the whole folder if nothing's chosen. With only files chosen there's
+    /// nothing to do.
+    pub fn refresh_chosen_stats(&mut self, opts: &ListOptions, ctx: &egui::Context) {
+        let chosen: Vec<PathBuf> = self.selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+        if chosen.is_empty() && self.selected_entries().next().is_some() {
+            return;
+        }
+        self.refresh_stats(Some(&chosen), opts, ctx);
+    }
+
+    /// The disk says these changed. Folders that were quick to add up are done again when the list
+    /// is next read; slow ones keep their numbers until asked.
+    pub fn folders_changed(&mut self, changed: &HashSet<PathBuf>) {
+        for entry in &self.entries {
+            if entry.is_dir && entry.stats.is_some_and(|stats| !stats.is_slow()) && changed.contains(&entry.path) {
+                self.stats_stale.insert(entry.path.clone());
+            }
+        }
     }
 
     /// Works out one folder's size, wherever it is.
     pub fn calculate_folder(&mut self, path: PathBuf, opts: &ListOptions, ctx: &egui::Context) {
         self.stats_requested.insert(path);
-        self.start_stats(false, opts, ctx);
+        self.start_stats(opts, ctx);
     }
 
     /// Being worked out right now.
@@ -372,29 +398,30 @@ impl Pane {
         self.stats_rx.is_some() && self.stats_index.contains_key(path)
     }
 
-    fn start_stats(&mut self, even_if_off: bool, opts: &ListOptions, ctx: &egui::Context) {
+    fn start_stats(&mut self, opts: &ListOptions, ctx: &egui::Context) {
         let wanted = opts.folder_sizes
             && match fsextra::disk_class(&self.dir) {
                 fsextra::DiskClass::HardDisk => opts.folder_sizes_hard_disk,
                 fsextra::DiskClass::Network => opts.folder_sizes_network,
                 fsextra::DiskClass::Other => true,
             };
-        let everything = wanted || even_if_off;
-        if (!everything && self.stats_requested.is_empty()) || fsextra::is_virtual(&self.dir) {
+        if (!wanted && self.stats_requested.is_empty()) || fsextra::is_virtual(&self.dir) {
             return;
         }
         self.stats_index.clear();
         let mut missing = Vec::new();
         for (index, entry) in self.entries.iter_mut().enumerate() {
-            if !entry.is_dir || entry.is_link || !(everything || self.stats_requested.contains(&entry.path)) {
+            if !entry.is_dir || !(self.stats_requested.contains(&entry.path) || (wanted && !entry.is_link)) {
                 continue;
             }
             if let Some(stats) = fsextra::cached_stats(&entry.path) {
                 entry.stats = Some(stats);
-            } else {
-                self.stats_index.insert(entry.path.clone(), index as u32);
-                missing.push(entry.path.clone());
+                if !self.stats_stale.contains(&entry.path) {
+                    continue;
+                }
             }
+            self.stats_index.insert(entry.path.clone(), index as u32);
+            missing.push(entry.path.clone());
         }
         self.view_dirty = true;
         if missing.is_empty() {
@@ -609,7 +636,7 @@ impl Pane {
                 self.swap_in_refresh(opts, ctx);
             }
             if !self.deep {
-                self.start_stats(false, opts, ctx);
+                self.start_stats(opts, ctx);
             }
         }
 
@@ -644,6 +671,7 @@ impl Pane {
         loop {
             match rx.try_recv() {
                 Ok((path, stats)) => {
+                    self.stats_stale.remove(&path);
                     if let Some(&index) = self.stats_index.get(&path) {
                         if let Some(entry) = self.entries.get_mut(index as usize).filter(|e| e.path == path) {
                             entry.stats = Some(stats);
