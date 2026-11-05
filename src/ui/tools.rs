@@ -486,33 +486,6 @@ pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn duplicates_that_failed_to_move_stay_listed() {
-        let root = std::env::temp_dir().join(format!("waypoint-settle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let file = |name: &str| {
-            let path = root.join(name);
-            std::fs::write(&path, "same").unwrap();
-            hashing::DupFile { path, modified: None }
-        };
-        let (a, b, c) = (file("a"), file("b"), file("c"));
-        let mut state = DuplicateState { root: root.clone(), run: None, groups: vec![Group { size: 4, files: vec![a.clone(), b.clone(), c.clone()] }], ticked: HashSet::new(), error: None, confirming: false, note: None, pending: None };
-        state.ticked.extend([b.path.clone(), c.path.clone()]);
-        // The trash job moved b but not c.
-        std::fs::remove_file(&b.path).unwrap();
-        state.settle(&[b.path.clone(), c.path.clone()], "c: it's in use");
-        assert_eq!(state.groups[0].files.len(), 2, "c is still listed beside a");
-        assert!(state.ticked.contains(&c.path) && !state.ticked.contains(&b.path));
-        let note = state.note.unwrap();
-        assert!(note.starts_with("1 file went") && note.contains("1 couldn't be moved") && note.contains("in use"), "{note}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
 
 // ------------------------------------------------------------------------------------------------
 // GitHub branches
@@ -589,5 +562,33 @@ pub fn branch_window(app: &mut App, ctx: &egui::Context) {
     }
     if !open {
         sh.branches = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_that_failed_to_move_stay_listed() {
+        let root = std::env::temp_dir().join(format!("waypoint-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |name: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, "same").unwrap();
+            hashing::DupFile { path, modified: None }
+        };
+        let (a, b, c) = (file("a"), file("b"), file("c"));
+        let mut state = DuplicateState { root: root.clone(), run: None, groups: vec![Group { size: 4, files: vec![a.clone(), b.clone(), c.clone()] }], ticked: HashSet::new(), error: None, confirming: false, note: None, pending: None };
+        state.ticked.extend([b.path.clone(), c.path.clone()]);
+        // The trash job moved b but not c.
+        std::fs::remove_file(&b.path).unwrap();
+        state.settle(&[b.path.clone(), c.path.clone()], "c: it's in use");
+        assert_eq!(state.groups[0].files.len(), 2, "c is still listed beside a");
+        assert!(state.ticked.contains(&c.path) && !state.ticked.contains(&b.path));
+        let note = state.note.unwrap();
+        assert!(note.starts_with("1 file went") && note.contains("1 couldn't be moved") && note.contains("in use"), "{note}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
