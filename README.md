@@ -69,6 +69,8 @@ because it's signed for your own use rather than through an Apple developer acco
   never touched.
 - **Archives:** open a .zip, .tar, .tar.gz or .tgz to browse it like a folder. Open or preview files inside, copy
   things out, or use Extract in the right-click menu. Names that would land outside the destination are refused.
+  Archives that would unpack to over 1,000 times their size, hold over 200,000 items or need more room than is free are
+  refused before anything is written.
   Compress makes ZIPs on every system. Archives are read only; 7z isn't supported.
 - **Transfers:** every copy, move and delete is listed in Transfers (Cmd/Ctrl+Shift+J, or click the progress in the
   status bar), with progress and speed. Pause, resume or stop the running one, stop waiting ones, and retry what
@@ -77,7 +79,8 @@ because it's signed for your own use rather than through an Apple developer acco
   sizes. Compare and sync (Cmd/Ctrl+Shift+Y) lists every difference between two panels' folders and what it will do:
   left to right, right to left or both ways, optionally moving what's only on the other side to the trash. Nothing
   newer is replaced unless you choose it, conflicts wait for you, and replaced files go to the trash. Just before each
-  change, both sides are checked against the comparison: anything edited, removed or added since is left alone.
+  change, both sides are checked against the comparison: anything edited, removed or added since is left alone. Each
+  file's contents are fingerprinted too, so even an edit that keeps the same size and time is caught.
 - **Links and loops:** folder sizes, the space map, duplicates, comparison and search never follow links, so a folder
   that links back to itself can't trap them, and a file with several names (a hard link) counts once.
 - **Checksums:** SHA-256 of the chosen files, compared with one you paste, saved as a `.sha256` file, or checked

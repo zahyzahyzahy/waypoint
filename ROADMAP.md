@@ -24,8 +24,13 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - Links can't cause loops or double counting; sync checks every change against its comparison; finished copies never
   replace anything; unfinished copies can be cleaned up; duplicates report only what really went.
 - Browsing, previewing and extracting ZIP and TAR archives, and making ZIPs everywhere.
+- Sync catches same-size, same-time edits; extraction refuses bombs, crowds and too-big archives; a full disk or a
+  vanished drive ends a job at once, leaving the rest to retry.
 
 ## Worth some thought
+
+- **Next, in this order:** an optional search index (names first, then contents), a history of operations kept between
+  runs inside Transfers with undo and retry, then richer previews (video, audio, code colours, JSON, CSV and PDF pages).
 
 - **7z archives:** need a 7z library, which would add weight, so they're left out for now.
 - **Making TAR archives:** only ZIPs are made at the moment.
