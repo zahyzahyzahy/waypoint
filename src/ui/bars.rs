@@ -942,7 +942,15 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
         if pane.hidden_count > 0 {
             text.push_str(&format!("   ·   {} hidden", pane.hidden_count));
         }
+        let leftovers = pane.leftovers;
         ui.label(RichText::new(text).size(12.0).color(p.dim));
+        if leftovers > 0 {
+            let label = format!("{leftovers} unfinished {}", if leftovers == 1 { "copy" } else { "copies" });
+            let tip = tip_for(&app.sh, "Left by a copy that was stopped or cut off. Click to clean them up", Action::CleanLeftovers);
+            if ui.add(egui::Button::new(RichText::new(label).size(12.0).color(p.danger)).frame(false)).on_hover_text(tip).clicked() {
+                app.sh.pending.push(Action::CleanLeftovers);
+            }
+        }
 
         let (running, done, total, label) = {
             let state = app.sh.worker.progress.lock().unwrap();

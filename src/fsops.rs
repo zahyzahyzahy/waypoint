@@ -1587,6 +1587,17 @@ pub fn is_abandoned(path: &Path) -> bool {
     path.file_name().is_some_and(|name| is_leftover_name(&name.to_string_lossy())) && !ACTIVE.lock().unwrap().iter().any(|active| active == path)
 }
 
+/// The name a leftover was going to have: ".report.pdf.waypoint-partial" was "report.pdf".
+pub fn leftover_original_name(name: &str) -> String {
+    let inner = name.strip_suffix(".waypoint-partial").or_else(|| name.strip_suffix(".waypoint-sync")).unwrap_or(name);
+    let inner = inner.strip_prefix('.').unwrap_or(inner);
+    // A numbered one, made when an older leftover was in the way: ".report.pdf.2".
+    match inner.rsplit_once('.') {
+        Some((rest, number)) if !rest.is_empty() && number.chars().all(|c| c.is_ascii_digit()) && !number.is_empty() => rest.to_owned(),
+        _ => inner.to_owned(),
+    }
+}
+
 /// Names Waypoint gives work in progress: a file being copied, or a sync's new copy waiting to
 /// replace the old one. Found later, they're left over from a copy that was cut off.
 pub fn is_leftover_name(name: &str) -> bool {
@@ -2319,6 +2330,9 @@ mod tests {
         drop(guard);
         assert!(is_abandoned(&running));
         assert!(!is_abandoned(&sandbox.file("report.pdf", "whole")));
+        assert_eq!(leftover_original_name(".report.pdf.waypoint-partial"), "report.pdf");
+        assert_eq!(leftover_original_name(".report.pdf.2.waypoint-partial"), "report.pdf");
+        assert_eq!(leftover_original_name(".photos.waypoint-sync"), "photos");
         // A new copy never writes over a leftover.
         let next = partial_path(&sandbox.0.join("report.pdf"));
         assert_ne!(next, old);

@@ -516,6 +516,13 @@ impl App {
                     Err(message) => self.sh.say(message, false),
                 }
             }
+            A::CleanLeftovers => {
+                let dir = self.pane().dir.clone();
+                if fsextra::is_virtual(&dir) {
+                    return self.sh.say("Open a real folder to look for unfinished copies", false);
+                }
+                self.sh.leftovers = Some(crate::ui::tools::LeftoverState::new(dir));
+            }
             A::DiskUsage => {
                 let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
                 let dir = match &chosen[..] {

@@ -103,6 +103,8 @@ pub struct Pane {
     pub pin_filter: bool,
     pub hidden_types: HashSet<String>,
     pub deep: bool,
+    /// Unfinished copies left here by a copy that was cut off.
+    pub leftovers: usize,
     /// Searching whole drives rather than below this folder. Only while `deep`.
     pub everywhere: bool,
     pub search_roots: Vec<PathBuf>,
@@ -171,6 +173,7 @@ impl Pane {
             pin_filter: false,
             hidden_types: HashSet::new(),
             deep: false,
+            leftovers: 0,
             everywhere: false,
             search_roots: Vec::new(),
             deep_guard: None,
@@ -684,6 +687,7 @@ impl Pane {
         if done {
             self.list_rx = None;
             self.loading = false;
+            self.leftovers = if self.deep { 0 } else { self.entries.iter().filter(|entry| fsops::is_abandoned(&entry.path)).count() };
             self.deep_guard = None;
             self.list_took = self.list_started.elapsed();
             self.view_dirty = true;

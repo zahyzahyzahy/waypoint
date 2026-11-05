@@ -199,12 +199,30 @@ pub struct DuplicateState {
     error: Option<String>,
     confirming: bool,
     note: Option<String>,
+    /// Files handed to the trash job, by its id, until it reports back.
+    pending: Option<(u64, Vec<PathBuf>)>,
 }
 
 impl DuplicateState {
+    /// Once the trash job is done: what's gone leaves the list, and what failed stays, ticked,
+    /// with the reason.
+    fn settle(&mut self, paths: &[PathBuf], outcome: &str) {
+        let (gone, kept): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|path| std::fs::symlink_metadata(path).is_err());
+        let gone: HashSet<&PathBuf> = gone.into_iter().collect();
+        for group in &mut self.groups {
+            group.files.retain(|file| !gone.contains(&file.path));
+        }
+        self.groups.retain(|group| group.files.len() > 1);
+        self.ticked.retain(|path| !gone.contains(path));
+        let mut note = format!("{} {} went to the {TRASH}.", gone.len(), if gone.len() == 1 { "file" } else { "files" });
+        if !kept.is_empty() {
+            note.push_str(&format!(" {} couldn't be moved and are still listed and ticked: {outcome}", kept.len()));
+        }
+        self.note = Some(note);
+    }
     pub fn new(root: PathBuf, ctx: &egui::Context) -> DuplicateState {
         let run = Some(hashing::spawn_duplicates(vec![root.clone()], ctx.clone()));
-        DuplicateState { root, run, groups: Vec::new(), ticked: HashSet::new(), error: None, confirming: false, note: None }
+        DuplicateState { root, run, groups: Vec::new(), ticked: HashSet::new(), error: None, confirming: false, note: None, pending: None }
     }
 
     fn restart(&mut self, ctx: &egui::Context) {
@@ -237,6 +255,15 @@ pub fn duplicate_window(app: &mut App, ctx: &egui::Context) {
         match outcome {
             Ok(groups) => state.groups = groups,
             Err(error) => state.error = Some(error),
+        }
+    }
+    if let Some((id, paths)) = state.pending.clone() {
+        let ended = sh.worker.transfers.lock().unwrap().iter().find(|t| t.id == id).and_then(|t| (!matches!(t.state, fsops::TransferState::Queued | fsops::TransferState::Running)).then(|| t.message.clone()));
+        if let Some(message) = ended {
+            state.pending = None;
+            state.settle(&paths, &message);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
     let mut open = true;
@@ -330,7 +357,7 @@ pub fn duplicate_window(app: &mut App, ctx: &egui::Context) {
                     state.confirming = false;
                 }
                 if ui.button(RichText::new(format!("Move to the {TRASH}")).strong()).clicked() {
-                    trash = Some(state.ticked.drain().collect::<Vec<_>>());
+                    trash = Some(state.ticked.iter().cloned().collect::<Vec<_>>());
                     state.confirming = false;
                 }
             });
@@ -339,23 +366,151 @@ pub fn duplicate_window(app: &mut App, ctx: &egui::Context) {
                 if ui.button("Look again").clicked() {
                     state.restart(ctx);
                 }
-                if ui.add_enabled(count > 0, egui::Button::new(format!("Move {count} ticked to the {TRASH}"))).clicked() {
+                if state.pending.is_some() {
+                    ui.spinner();
+                    ui.label(format!("Moving them to the {TRASH}…"));
+                } else if ui.add_enabled(count > 0, egui::Button::new(format!("Move {count} ticked to the {TRASH}"))).clicked() {
                     state.confirming = true;
                 }
             });
         }
     });
     if let Some(paths) = trash {
-        let gone: HashSet<PathBuf> = paths.iter().cloned().collect();
-        for group in &mut state.groups {
-            group.files.retain(|file| !gone.contains(&file.path));
-        }
-        state.groups.retain(|group| group.files.len() > 1);
-        state.note = Some(format!("{} files went to the {TRASH}.", paths.len()));
-        sh.worker.submit(Job::new(JobKind::Trash, paths, None));
+        // The list only changes once the trash job says what happened.
+        let id = sh.worker.queue(Job::new(JobKind::Trash, paths.clone(), None));
+        state.pending = Some((id, paths));
+        state.note = None;
     }
     if !open {
         sh.duplicates = None;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unfinished copies left behind
+
+pub struct LeftoverState {
+    dir: PathBuf,
+    found: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    note: Option<String>,
+}
+
+impl LeftoverState {
+    pub fn new(dir: PathBuf) -> LeftoverState {
+        let mut state = LeftoverState { dir, found: Vec::new(), note: None };
+        state.look();
+        state
+    }
+
+    /// Only what no running copy is using.
+    fn look(&mut self) {
+        self.found = std::fs::read_dir(&self.dir)
+            .map(|read| {
+                read.flatten()
+                    .map(|item| item.path())
+                    .filter(|path| fsops::is_abandoned(path))
+                    .map(|path| {
+                        let meta = std::fs::symlink_metadata(&path).ok();
+                        let size = meta.as_ref().map_or(0, |meta| meta.len());
+                        (path, size, meta.and_then(|meta| meta.modified().ok()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+}
+
+pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
+    let p = app.sh.palette;
+    let Some(state) = app.sh.leftovers.as_mut() else { return };
+    let mut open = true;
+    let mut trash = None;
+    let mut changed = false;
+    tool_window("Unfinished copies", "leftovers-window", ctx).default_size([560.0, 320.0]).open(&mut open).show(ctx, |ui| {
+        ui.label(format!("In {}", state.dir.display()));
+        ui.label(RichText::new("These were being copied when a copy was stopped or Waypoint closed. Each holds only part of a file. Copies still running are never listed.").size(12.0).color(p.dim));
+        ui.separator();
+        if let Some(note) = &state.note {
+            ui.label(RichText::new(note).color(p.dim));
+        }
+        if state.found.is_empty() {
+            ui.label("Nothing unfinished is left here.");
+            return;
+        }
+        ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+            for (path, size, modified) in &state.found {
+                ui.horizontal(|ui| {
+                    let original = fsops::leftover_original_name(&path.file_name().unwrap_or_default().to_string_lossy());
+                    ui.label(RichText::new(original).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{}, {}", fsops::format_size(*size), fsops::format_date(*modified))).size(12.0).color(p.dim));
+                    });
+                });
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button(format!("Move them to the {TRASH}")).on_hover_text("They can still be brought back from there").clicked() {
+                // Checked again now, in case a copy has started using one.
+                state.look();
+                trash = Some(state.found.iter().map(|(path, _, _)| path.clone()).collect::<Vec<_>>());
+            }
+            if ui.button("Keep them, renamed").on_hover_text("Gives each a plain name ending in (unfinished), so it's easy to see and open").clicked() {
+                state.look();
+                let mut kept = 0;
+                for (path, _, _) in &state.found {
+                    let name = format!("{} (unfinished)", fsops::leftover_original_name(&path.file_name().unwrap_or_default().to_string_lossy()));
+                    let target = fsops::unique_path(&state.dir, std::ffi::OsStr::new(&name));
+                    if crate::fsguard::place_new(path, &target).is_ok() {
+                        kept += 1;
+                    }
+                }
+                state.note = Some(format!("Renamed {kept}."));
+                changed = true;
+            }
+        });
+    });
+    if let Some(paths) = trash {
+        if !paths.is_empty() {
+            state.note = Some(format!("{} sent to the {TRASH}.", paths.len()));
+            app.sh.worker.submit(Job::new(JobKind::Trash, paths, None));
+        }
+        state.found.clear();
+    }
+    if changed {
+        state.look();
+        app.refresh_visible(ctx);
+    }
+    if !open {
+        app.sh.leftovers = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_that_failed_to_move_stay_listed() {
+        let root = std::env::temp_dir().join(format!("waypoint-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |name: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, "same").unwrap();
+            hashing::DupFile { path, modified: None }
+        };
+        let (a, b, c) = (file("a"), file("b"), file("c"));
+        let mut state = DuplicateState { root: root.clone(), run: None, groups: vec![Group { size: 4, files: vec![a.clone(), b.clone(), c.clone()] }], ticked: HashSet::new(), error: None, confirming: false, note: None, pending: None };
+        state.ticked.extend([b.path.clone(), c.path.clone()]);
+        // The trash job moved b but not c.
+        std::fs::remove_file(&b.path).unwrap();
+        state.settle(&[b.path.clone(), c.path.clone()], "c: it's in use");
+        assert_eq!(state.groups[0].files.len(), 2, "c is still listed beside a");
+        assert!(state.ticked.contains(&c.path) && !state.ticked.contains(&b.path));
+        let note = state.note.unwrap();
+        assert!(note.starts_with("1 file went") && note.contains("1 couldn't be moved") && note.contains("in use"), "{note}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
