@@ -247,7 +247,9 @@ pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
             let pane = panel.pane();
             let deep = pane.deep;
             // Says how much is listed, as the original's button does, and shows a tree once it's everything.
-            let listed = if pane.everywhere {
+            let listed = if pane.indexed && deep {
+                "The search index is being searched."
+            } else if pane.everywhere {
                 "Whole drives are being searched."
             } else if deep {
                 "Everything in this folder and its subfolders is listed."
@@ -411,11 +413,13 @@ fn main_menu(ui: &mut Ui, sh: &mut Shared) {
     menu_item(ui, sh, "Checksums", Action::Checksums);
     menu_item(ui, sh, "Find duplicates", Action::FindDuplicates);
     menu_item(ui, sh, "What's using space", Action::DiskUsage);
+    menu_item(ui, sh, "Search index", Action::IndexSettings);
     ui.separator();
     menu_item(ui, sh, "New folder", Action::NewFolder);
     menu_item(ui, sh, "New file", Action::NewFile);
     menu_item(ui, sh, "Include all subfolders", Action::ToggleSubfolders);
     menu_item(ui, sh, "Search whole drives", Action::SearchDrives);
+    menu_item(ui, sh, "Search the index", Action::SearchIndex);
     menu_item(ui, sh, "Show or hide file types", Action::TypesPopup);
     ui.separator();
     menu_item(ui, sh, "Split right", Action::SplitRight);
@@ -454,6 +458,7 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
         SearchScope::Drives if drives == 0 => "Choose drives to search…".to_owned(),
         SearchScope::Drives => format!("Search {drives} drive{}…", if drives == 1 { "" } else { "s" }),
         SearchScope::Subfolders => "Search below here…".to_owned(),
+        SearchScope::Index => "Search the index…  ext:pdf  size:>10mb".to_owned(),
         SearchScope::Folder => format!("Filter {count} items…"),
     };
     let size = vec2((ui.available_width() * 0.36).clamp(90.0, 230.0), 28.0);
@@ -542,6 +547,7 @@ fn search_scope_button(ui: &mut Ui, field: Rect, panel: &mut Panel, sh: &mut Sha
         SearchScope::Folder => (Icon::Funnel, p.dim, "Filtering this folder. Click to search subfolders or whole drives"),
         SearchScope::Subfolders => (Icon::Layers, p.accent, "Searching this folder and its subfolders. Click to change"),
         SearchScope::Drives => (Icon::Drive, p.accent, "Searching whole drives. Click to change, or to choose the drives"),
+        SearchScope::Index => (Icon::Search, p.accent, "Searching the index. Click to change, or to choose the order"),
     };
     draw_icon(ui.painter(), Rect::from_center_size(spot.center(), vec2(13.0, 13.0)), icon, color);
     let response = response.on_hover_text(tip);
@@ -589,6 +595,50 @@ fn search_scope_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
             }
         }
     });
+    // The index doesn't depend on the folder that's open, so it can be searched from anywhere.
+    if let Some(index) = &sh.index {
+        let keys = sh.keymap.label_for(Action::SearchIndex);
+        let text = if keys.is_empty() { "The search index".to_owned() } else { format!("The search index    {keys}") };
+        let status = index.status().summary();
+        if ui.radio(current == SearchScope::Index, text).on_hover_text(status).clicked() {
+            let handle = index.handle();
+            panel.pane_mut().search_index(handle, sh.settings.index.sort, &ctx);
+            sh.focus_filter = Some(panel.id);
+        }
+        if current == SearchScope::Index {
+            ui.separator();
+            ui.label(RichText::new("Order results by").size(11.5).color(faint));
+            for (sort, label) in crate::index::RESULT_SORTS {
+                if ui.radio(sh.settings.index.sort == *sort, *label).clicked() {
+                    sh.settings.index.sort = *sort;
+                    let handle = index.handle();
+                    panel.pane_mut().search_index(handle, *sort, &ctx);
+                }
+            }
+            ui.add_space(2.0);
+            ui.label(RichText::new("Filters: ext:pdf  type:image  size:>10mb  modified:<7d  in:folder  content:word  -word").size(11.0).color(faint));
+            if ui.button("Index settings…").clicked() {
+                sh.pending.push(Action::IndexSettings);
+                ui.close();
+            }
+        }
+    } else if ui.button("Turn on the search index…").on_hover_text("Finds files by name instantly, across the folders you choose").clicked() {
+        sh.pending.push(Action::IndexSettings);
+        ui.close();
+    }
+    if current != SearchScope::Index {
+        drives_to_search(ui, sh, current, &mut chosen);
+    }
+    if let Some(scope) = chosen {
+        let roots = sh.search_roots();
+        panel.pane_mut().set_search_scope(scope, &roots, &ctx);
+        sh.focus_filter = Some(panel.id);
+    }
+}
+
+/// The drives a search of whole drives covers, each with a tick box.
+fn drives_to_search(ui: &mut Ui, sh: &mut Shared, current: SearchScope, chosen: &mut Option<SearchScope>) {
+    let faint = sh.palette.faint;
     ui.separator();
     ui.label(RichText::new("Drives to search").size(11.5).color(faint));
     if sh.volumes.is_empty() {
@@ -615,12 +665,7 @@ fn search_scope_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
         changed = true;
     }
     if changed && current == SearchScope::Drives {
-        chosen = Some(SearchScope::Drives);
-    }
-    if let Some(scope) = chosen {
-        let roots = sh.search_roots();
-        panel.pane_mut().set_search_scope(scope, &roots, &ctx);
-        sh.focus_filter = Some(panel.id);
+        *chosen = Some(SearchScope::Drives);
     }
 }
 
@@ -927,6 +972,8 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
         let pane = app.pane();
         let mut text = if pane.loading && pane.deep {
             format!("Searching… {} found", pane.view.len())
+        } else if let Some(note) = pane.search_note.as_ref().filter(|_| pane.deep) {
+            note.clone()
         } else if pane.loading {
             format!("Loading… {}", pane.view.len())
         } else {

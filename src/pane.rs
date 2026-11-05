@@ -55,6 +55,8 @@ pub enum SearchScope {
     Folder,
     Subfolders,
     Drives,
+    /// The search index, when it's turned on.
+    Index,
 }
 
 pub struct Pane {
@@ -108,6 +110,12 @@ pub struct Pane {
     /// Searching whole drives rather than below this folder. Only while `deep`.
     pub everywhere: bool,
     pub search_roots: Vec<PathBuf>,
+    /// Searching the index rather than the disk. Only while `deep`.
+    pub indexed: bool,
+    index: Option<crate::index::IndexHandle>,
+    pub index_sort: crate::index::ResultSort,
+    /// What the search had to say about its results, such as how many there were.
+    pub search_note: Option<String>,
     deep_guard: Option<CancelOnDrop>,
     deep_start_at: Option<Instant>,
 
@@ -176,6 +184,10 @@ impl Pane {
             leftovers: 0,
             everywhere: false,
             search_roots: Vec::new(),
+            indexed: false,
+            index: None,
+            index_sort: crate::index::ResultSort::Relevance,
+            search_note: None,
             deep_guard: None,
             deep_start_at: None,
             expanded: HashSet::new(),
@@ -255,6 +267,7 @@ impl Pane {
         self.incoming.clear();
         self.refreshing = false;
         self.error = None;
+        self.search_note = None;
         self.cursor = None;
         self.anchor = None;
         self.selected_count = 0;
@@ -303,6 +316,7 @@ impl Pane {
         }
         self.deep = false;
         self.everywhere = false;
+        self.indexed = false;
         self.pending_select = select;
         self.note_trail(&dir);
         self.load(dir, ctx);
@@ -466,6 +480,8 @@ impl Pane {
         self.deep = on;
         if !on {
             self.everywhere = false;
+            self.indexed = false;
+            self.search_note = None;
         }
         if on {
             self.deep_start_at = Some(Instant::now());
@@ -479,24 +495,41 @@ impl Pane {
     }
 
     pub fn search_scope(&self) -> SearchScope {
-        match (self.deep, self.everywhere) {
-            (false, _) => SearchScope::Folder,
-            (true, false) => SearchScope::Subfolders,
-            (true, true) => SearchScope::Drives,
+        match (self.deep, self.everywhere, self.indexed) {
+            (false, ..) => SearchScope::Folder,
+            (true, _, true) => SearchScope::Index,
+            (true, false, false) => SearchScope::Subfolders,
+            (true, true, false) => SearchScope::Drives,
+        }
+    }
+
+    /// Searches the index from now on, in this order. Searching again if the order changed.
+    pub fn search_index(&mut self, index: crate::index::IndexHandle, sort: crate::index::ResultSort, ctx: &egui::Context) {
+        self.index = Some(index);
+        let resort = self.indexed && self.deep && self.index_sort != sort;
+        self.index_sort = sort;
+        if resort {
+            self.deep_start_at = Some(Instant::now());
+            ctx.request_repaint();
+        } else {
+            self.set_search_scope(SearchScope::Index, &[], ctx);
         }
     }
 
     /// Switches where the filter box looks. `roots` are the drives, for a search of whole drives.
+    /// The index can only be chosen once `search_index` has said which.
     pub fn set_search_scope(&mut self, scope: SearchScope, roots: &[PathBuf], ctx: &egui::Context) {
-        if scope == SearchScope::Folder {
+        if scope == SearchScope::Folder || (scope == SearchScope::Index && self.index.is_none()) {
             self.set_deep(false, ctx);
             return;
         }
         let everywhere = scope == SearchScope::Drives;
-        if self.deep && self.everywhere == everywhere && (!everywhere || self.search_roots == roots) {
+        let indexed = scope == SearchScope::Index;
+        if self.deep && self.everywhere == everywhere && self.indexed == indexed && (!everywhere || self.search_roots == roots) {
             return;
         }
         self.everywhere = everywhere;
+        self.indexed = indexed;
         if everywhere {
             self.search_roots = roots.to_vec();
         }
@@ -531,6 +564,12 @@ impl Pane {
             self.deep_start_at = Some(Instant::now() + Duration::from_millis(200));
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+    }
+
+    /// A search is waiting for a pause in typing before it starts.
+    #[cfg(test)]
+    pub fn search_waiting(&self) -> bool {
+        self.deep_start_at.is_some()
     }
 
     pub fn mark_view_dirty(&mut self) {
@@ -616,6 +655,7 @@ impl Pane {
             while let Ok(message) = rx.try_recv() {
                 match message {
                     ListMsg::Batch(batch) => buffer.extend(batch),
+                    ListMsg::Note(_) => {}
                     ListMsg::Done(_) => done = true,
                 }
             }
@@ -648,12 +688,20 @@ impl Pane {
                 let query = self.filter.trim().to_owned();
                 self.refreshing = false;
                 self.list_started = Instant::now();
-                if self.everywhere && (query.is_empty() || self.search_roots.is_empty()) {
-                    // A whole drive is only walked for something typed.
+                self.search_note = None;
+                self.error = None;
+                let index = self.index.clone().filter(|_| self.indexed);
+                if (self.everywhere || self.indexed) && (query.is_empty() || (self.everywhere && self.search_roots.is_empty())) {
+                    // A whole drive, or the index, is only searched for something typed.
                     self.list_rx = None;
                     self.deep_guard = None;
                     self.loading = false;
                     self.view_dirty = true;
+                } else if let Some(index) = index {
+                    let (rx, guard) = index.search(query, self.index_sort, ctx.clone());
+                    self.list_rx = Some(rx);
+                    self.deep_guard = Some(guard);
+                    self.loading = true;
                 } else {
                     let (roots, relative_to) = if self.everywhere { (self.search_roots.clone(), None) } else { (vec![self.dir.clone()], Some(self.dir.clone())) };
                     let (rx, guard) = fsops::spawn_deep_search(roots, relative_to, query, ctx.clone());
@@ -679,6 +727,7 @@ impl Pane {
                             self.view_dirty = true;
                         }
                     }
+                    ListMsg::Note(note) => self.search_note = Some(note),
                     ListMsg::Done(error) => {
                         self.error = error;
                         done = true;
@@ -811,7 +860,9 @@ impl Pane {
         self.last_rebuild = Instant::now();
         self.view_generation += 1;
         let cursor_entry = self.cursor.and_then(|at| self.view.get(at).copied());
-        let needle = self.filter.trim().to_lowercase();
+        // The index has already matched and ordered its results; they're shown as they came.
+        let index_order = self.deep && self.indexed;
+        let needle = if index_order { String::new() } else { self.filter.trim().to_lowercase() };
 
         for entry in &mut self.entries {
             entry.recent = opts.recents.contains_key(&entry.path);
@@ -860,6 +911,8 @@ impl Pane {
             let mut scored: Vec<(i32, u32)> = scores.into_iter().zip(shown.iter().copied()).collect();
             scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| compare(&entries[a.1 as usize], &entries[b.1 as usize])));
             self.view = scored.into_iter().map(|(_, index)| index).collect();
+        } else if index_order {
+            self.view = shown;
         } else if tree_mode {
             self.view = self.tree_order(shown, opts, &compare);
         } else if settings.group != GroupKey::None {
@@ -871,7 +924,7 @@ impl Pane {
 
         self.cursor = cursor_entry.and_then(|entry| self.view.iter().position(|&i| i == entry));
         self.anchor = self.cursor.or(self.anchor.filter(|a| *a < self.view.len()));
-        if self.cursor.is_none() && !needle.is_empty() && !self.view.is_empty() {
+        if self.cursor.is_none() && (!needle.is_empty() || index_order) && !self.view.is_empty() {
             // While filtering, the best match is ready for Enter.
             self.cursor = Some(0);
             self.anchor = Some(0);

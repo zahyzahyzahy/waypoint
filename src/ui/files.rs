@@ -224,6 +224,10 @@ fn request_menu(ui: &Ui, sh: &mut Shared, target: MenuTarget) {
 fn empty_message(ui: &Ui, body: Rect, pane: &Pane, p: &Palette) {
     let message = if let Some(error) = &pane.error {
         error.clone()
+    } else if pane.indexed && pane.deep && pane.filter.trim().is_empty() {
+        "Type what to look for in the index. Every word has to be in the name or the folders above it. Narrow it down with ext:pdf, type:image, size:>10mb, modified:<7d, in:folder or content:word.".to_owned()
+    } else if pane.indexed && pane.deep {
+        "Nothing in the index matches.".to_owned()
     } else if pane.everywhere && pane.search_roots.is_empty() {
         "No drives are chosen. Choose them with the button at the end of the search box.".to_owned()
     } else if pane.everywhere && pane.filter.trim().is_empty() {

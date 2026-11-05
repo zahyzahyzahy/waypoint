@@ -153,6 +153,49 @@ pub struct Settings {
     pub return_renames: bool,
     pub startup: Startup,
     pub new_tab: NewTabPlace,
+    pub index: IndexSettings,
+}
+
+/// The optional search index.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct IndexSettings {
+    pub enabled: bool,
+    /// The folders and drives indexed. Empty means the home folder.
+    pub roots: Vec<PathBuf>,
+    /// Folder names, or full paths, that are left out.
+    pub exclude_folders: Vec<String>,
+    /// File endings that are left out, without the dot.
+    pub exclude_extensions: Vec<String>,
+    /// Also keeps the words inside small text files, for `content:` searches.
+    pub contents: bool,
+    pub paused: bool,
+    pub sort: crate::index::ResultSort,
+}
+
+impl Default for IndexSettings {
+    fn default() -> Self {
+        IndexSettings {
+            enabled: false,
+            roots: Vec::new(),
+            exclude_folders: crate::index::default_exclusions(),
+            exclude_extensions: Vec::new(),
+            contents: false,
+            paused: false,
+            sort: crate::index::ResultSort::Relevance,
+        }
+    }
+}
+
+impl IndexSettings {
+    /// The folders indexed: those chosen, or else the home folder.
+    pub fn chosen_roots(&self) -> Vec<PathBuf> {
+        if self.roots.is_empty() {
+            dirs::home_dir().into_iter().collect()
+        } else {
+            self.roots.clone()
+        }
+    }
 }
 
 const IS_MAC: bool = cfg!(target_os = "macos");
@@ -257,6 +300,7 @@ impl Default for Settings {
             return_renames: false,
             startup: Startup::LastSession,
             new_tab: NewTabPlace::Current,
+            index: IndexSettings::default(),
         }
     }
 }

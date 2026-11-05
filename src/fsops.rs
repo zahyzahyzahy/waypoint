@@ -172,7 +172,7 @@ impl Entry {
 
 /// The text after the last dot, as long as the dot isn't the first character and only ASCII
 /// letters and digits follow it.
-fn extension_of(name: &str) -> Option<&str> {
+pub(crate) fn extension_of(name: &str) -> Option<&str> {
     let (stem, ext) = name.rsplit_once('.')?;
     (!stem.is_empty() && !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(ext)
 }
@@ -210,31 +210,31 @@ pub fn is_package(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn is_hidden(_name: &str, meta: &fs::Metadata) -> bool {
+pub(crate) fn is_hidden(_name: &str, meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & 0x2 != 0
 }
 
 #[cfg(target_os = "macos")]
-fn is_hidden(name: &str, meta: &fs::Metadata) -> bool {
+pub(crate) fn is_hidden(name: &str, meta: &fs::Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
     const UF_HIDDEN: u32 = 0x8000;
     name.starts_with('.') || meta.st_flags() & UF_HIDDEN != 0
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn is_hidden(name: &str, _meta: &fs::Metadata) -> bool {
+pub(crate) fn is_hidden(name: &str, _meta: &fs::Metadata) -> bool {
     name.starts_with('.')
 }
 
 #[cfg(windows)]
-fn is_system(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_system(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & 0x4 != 0
 }
 
 #[cfg(not(windows))]
-fn is_system(_meta: &fs::Metadata) -> bool {
+pub(crate) fn is_system(_meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -243,6 +243,8 @@ fn is_system(_meta: &fs::Metadata) -> bool {
 
 pub enum ListMsg {
     Batch(Vec<Entry>),
+    /// Something to say about the results that isn't a problem, such as how many there were.
+    Note(String),
     Done(Option<String>),
 }
 
@@ -447,7 +449,7 @@ fn has_all_words(words: &[String], name: &str) -> bool {
 
 /// What a search skips: the system's own stores, and on a Mac the other drives and the system's
 /// second view of the main one, which would list everything twice.
-fn left_out_of_search(path: &Path) -> bool {
+pub(crate) fn left_out_of_search(path: &Path) -> bool {
     let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
     if cfg!(windows) {
         return ["$Recycle.Bin", "System Volume Information", "WinSxS"].iter().any(|skip| name.eq_ignore_ascii_case(skip));
@@ -2370,6 +2372,7 @@ mod tests {
         loop {
             match rx.recv().unwrap() {
                 ListMsg::Batch(batch) => count += batch.len(),
+                ListMsg::Note(_) => {}
                 ListMsg::Done(error) => {
                     assert!(error.is_none());
                     break;

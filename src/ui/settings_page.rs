@@ -25,6 +25,7 @@ pub enum Page {
     Mouse,
     Panels,
     Shortcuts,
+    Index,
     Network,
     GitHub,
     Data,
@@ -40,6 +41,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Mouse, "Mouse and keyboard"),
     (Page::Panels, "Panels and startup"),
     (Page::Shortcuts, "Keyboard shortcuts"),
+    (Page::Index, "Search index"),
     (Page::Network, "Shared folders"),
     (Page::GitHub, "GitHub"),
     (Page::Data, "Data"),
@@ -55,6 +57,9 @@ pub struct SettingsState {
     github_token: String,
     github_status: Option<&'static str>,
     github_rx: Option<Receiver<&'static str>>,
+    /// What's typed for the index's exclusions, applied with a button so typing doesn't rebuild it.
+    index_folders: Option<String>,
+    index_extensions: Option<String>,
 }
 
 impl SettingsState {
@@ -76,6 +81,8 @@ impl SettingsState {
             github_token: String::new(),
             github_status: None,
             github_rx: Some(check_github(ctx)),
+            index_folders: None,
+            index_extensions: None,
         }
     }
 }
@@ -494,6 +501,159 @@ fn shortcuts_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     }
 }
 
+/// Splits a list typed with commas.
+fn listed(text: &str) -> Vec<String> {
+    text.split([',', ';']).map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect()
+}
+
+const INDEX_HELP: &[&str] = &[
+    "Every word has to be in the name, or in a folder above it: report 2024",
+    "ext:pdf  or  ext:jpg,png    file endings",
+    "type:image, video, audio, document, code, archive, app, folder or file",
+    "size:>10mb  size:<500kb  size:1mb..5mb",
+    "modified:<7d  (in the last week)  modified:>1y  modified:today  modified:2024-03",
+    "in:C:\\Work  for one folder, or in:photos for any folder with that in its name",
+    "content:word  for words inside small text files, when that's turned on",
+    "-word  leaves out anything with that word, and sort:name, sort:date, sort:size or sort:location picks the order",
+];
+
+fn index_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState) {
+    heading(ui, "Search index", cx.accent);
+    if !visible(cx.query, "Search index instant names folders drives exclude rebuild pause contents") {
+        return;
+    }
+    ui.label(RichText::new("Keeps the names of everything in the folders you choose, so searching them is instant. It reads the disk gently in the background, follows changes as they happen, and stays on this computer.").size(11.5).color(cx.dim));
+    ui.add_space(4.0);
+    let here = Some(app.pane().dir.clone()).filter(|dir| !app.pane().is_virtual() && dir.is_dir());
+    let s = &mut app.sh.settings.index;
+    let mut on = s.enabled;
+    if cx.toggle(ui, "Keep a search index", "Search it from the button at the end of the search box.", &mut on) {
+        s.enabled = on;
+        if on && s.roots.is_empty() {
+            s.roots.extend(dirs::home_dir());
+        }
+    }
+    index_status(app, ui, cx);
+
+    heading(ui, "Folders and drives to index", cx.accent);
+    let s = &mut app.sh.settings.index;
+    if s.roots.is_empty() {
+        ui.label(RichText::new("Your home folder, until you choose others.").size(11.5).color(cx.dim));
+    }
+    let mut remove = None;
+    for (at, root) in s.roots.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(root.display().to_string());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(at);
+                }
+            });
+        });
+    }
+    if let Some(at) = remove {
+        s.roots.remove(at);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(home) = dirs::home_dir().filter(|home| !s.roots.contains(home)) {
+            if ui.button("Add the home folder").clicked() {
+                s.roots.push(home);
+            }
+        }
+        if let Some(dir) = here.filter(|dir| !s.roots.contains(dir)) {
+            if ui.button("Add this panel's folder").on_hover_text(dir.display().to_string()).clicked() {
+                s.roots.push(dir);
+            }
+        }
+        ComboBox::from_id_salt("index-add-drive").selected_text("Add a drive").width(150.0).show_ui(ui, |ui| {
+            for volume in &app.sh.volumes {
+                let path = &volume.place.path;
+                if !s.roots.contains(path) && ui.selectable_label(false, format!("{}   ·   {}", volume.place.label, volume.kind_label())).clicked() {
+                    s.roots.push(path.clone());
+                }
+            }
+        });
+    });
+
+    heading(ui, "Left out", cx.accent);
+    let folders = state.index_folders.get_or_insert_with(|| s.exclude_folders.join(", "));
+    row(ui, cx.query, "Folders", "Names such as node_modules, or full paths, with commas between.", cx.dim, |ui| ui.add(TextEdit::singleline(folders).desired_width(240.0)).changed());
+    let extensions = state.index_extensions.get_or_insert_with(|| s.exclude_extensions.join(", "));
+    row(ui, cx.query, "File endings", "Such as tmp, bak.", cx.dim, |ui| ui.add(TextEdit::singleline(extensions).desired_width(240.0)).changed());
+    let (new_folders, new_extensions) = (listed(folders), listed(extensions));
+    ui.horizontal(|ui| {
+        let differs = new_folders != s.exclude_folders || new_extensions != s.exclude_extensions;
+        if ui.add_enabled(differs, Button::new("Apply")).on_hover_text("The index is built again to match").clicked() {
+            s.exclude_folders = new_folders;
+            s.exclude_extensions = new_extensions;
+        }
+        if ui.button("Back to the usual folders").clicked() {
+            s.exclude_folders = crate::index::default_exclusions();
+            state.index_folders = Some(s.exclude_folders.join(", "));
+        }
+    });
+
+    heading(ui, "Inside files", cx.accent);
+    let tip = format!("Text, Markdown, CSV, JSON and code files up to {} each, for content:word. Uses more memory and takes longer.", fsops::format_size(crate::index::scan::LARGEST_TEXT_FILE));
+    cx.toggle(ui, "Index the words inside small text files", &tip, &mut s.contents);
+
+    heading(ui, "How to search", cx.accent);
+    for line in INDEX_HELP {
+        ui.label(RichText::new(*line).size(11.5).color(cx.dim));
+    }
+    if !s.enabled {
+        if let Some(file) = crate::index::default_file().filter(|file| file.exists()) {
+            ui.add_space(6.0);
+            if ui.button("Delete the saved index").on_hover_text(file.display().to_string()).clicked() {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => app.sh.say("Deleted the saved index", false),
+                    Err(error) => app.sh.say(format!("Couldn't delete the saved index: {}", fsops::describe_error(&error)), true),
+                }
+            }
+        }
+    }
+}
+
+/// How the index is doing, with buttons to pause it or start over.
+fn index_status(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    let Some(index) = &app.sh.index else { return };
+    let status = index.status();
+    ui.horizontal(|ui| {
+        if status.state == crate::index::State::Working {
+            ui.spinner();
+        }
+        ui.label(RichText::new(status.summary()).strong());
+    });
+    let mut details = Vec::new();
+    if let Some(when) = status.last_change {
+        details.push(format!("Last change {}", fsops::format_date(Some(when))));
+    }
+    if let Some(when) = status.saved {
+        details.push(format!("saved {}", fsops::format_date(Some(when))));
+    }
+    details.push(if status.watching { "changes are followed as they happen".to_owned() } else { "changes are picked up when Waypoint next starts".to_owned() });
+    if status.text_bytes > 0 {
+        details.push(format!("{} of text", fsops::format_size(status.text_bytes as u64)));
+    }
+    ui.label(RichText::new(details.join(", ")).size(11.5).color(cx.dim));
+    for path in &status.offline {
+        ui.label(RichText::new(format!("Not connected: {}. What was found there is kept.", path.display())).size(11.5).color(cx.dim));
+    }
+    if let Some(note) = &status.note {
+        ui.label(RichText::new(note).size(11.5).color(cx.dim));
+    }
+    ui.horizontal(|ui| {
+        let paused = app.sh.settings.index.paused;
+        if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+            app.sh.settings.index.paused = !paused;
+        }
+        if ui.button("Rebuild").on_hover_text("Throws the index away and reads everything again").clicked() {
+            index.rebuild();
+        }
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+}
+
 fn network_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     heading(ui, "Shared folders", cx.accent);
     if visible(cx.query, "Connect to a shared folder") && ui.button("Connect to a shared folder…").clicked() {
@@ -611,6 +771,7 @@ fn draw_page(page: Page, app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut Settin
         Page::Mouse => mouse_page(app, ui, cx),
         Page::Panels => panels_page(app, ui, cx),
         Page::Shortcuts => shortcuts_page(app, ui, cx),
+        Page::Index => index_page(app, ui, cx, state),
         Page::Network => network_page(app, ui, cx),
         Page::GitHub => github_page(app, ui, cx, state),
         Page::Data => data_page(app, ui, cx, state, fx),

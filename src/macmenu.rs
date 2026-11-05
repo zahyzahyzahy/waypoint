@@ -136,6 +136,7 @@ impl MacMenu {
             Some(("Checksums…", A::Checksums)),
             Some(("Find Duplicates…", A::FindDuplicates)),
             Some(("What's Using Space…", A::DiskUsage)),
+            Some(("Search Index…", A::IndexSettings)),
             None,
             Some(("Close Tab", A::CloseTab)),
         ]);
@@ -159,6 +160,7 @@ impl MacMenu {
             Some(("Filter", A::FocusFilter)),
             Some(("Search Subfolders", A::ToggleSubfolders)),
             Some(("Search Whole Drives", A::SearchDrives)),
+            Some(("Search the Index", A::SearchIndex)),
         ]);
         let view = build.submenu("View", &[
             Some(("Details", A::ViewDetails)),

@@ -570,6 +570,24 @@ impl App {
                     self.sh.focus_filter = Some(self.sh.active_panel);
                 }
             }
+            A::SearchIndex => {
+                let Some(handle) = self.sh.index.as_ref().map(crate::index::IndexService::handle) else {
+                    self.sh.say("Turn on the search index first, in Settings", false);
+                    return self.run(A::IndexSettings, ctx);
+                };
+                if self.pane().indexed {
+                    self.pane_mut().set_search_scope(crate::pane::SearchScope::Folder, &[], ctx);
+                } else {
+                    let sort = self.sh.settings.index.sort;
+                    self.pane_mut().search_index(handle, sort, ctx);
+                }
+                self.sh.focus_filter = Some(self.sh.active_panel);
+            }
+            A::IndexSettings => {
+                let mut state = SettingsState::new(ctx);
+                state.page = crate::ui::settings_page::Page::Index;
+                self.sh.modal = Some(Modal::Options(Box::new(state)));
+            }
             A::FocusPath => {
                 let text = self.pane().dir.to_string_lossy().into_owned();
                 let text = if self.pane().is_virtual() { String::new() } else { text };

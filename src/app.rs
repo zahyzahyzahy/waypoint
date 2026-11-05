@@ -365,6 +365,10 @@ pub struct Shared {
     pub changed_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     pub reload_due: Option<Instant>,
     pub last_auto_reload: Instant,
+    /// The search index, while it's turned on.
+    pub index: Option<crate::index::IndexService>,
+    /// What the index was last told to do, so it's only told again when that changes.
+    index_told: Option<(crate::index::Config, bool)>,
 }
 
 impl Shared {
@@ -482,6 +486,12 @@ impl App {
             cc.storage.and_then(|s| eframe::get_value(s, SAVE_KEY)).unwrap_or_default()
         };
         let mut settings = saved.settings.unwrap_or_default();
+        // Development only: pictures of the search index, kept in memory so nothing is saved.
+        #[cfg(debug_assertions)]
+        if let Some(root) = std::env::var_os("WAYPOINT_INDEX") {
+            settings.index.enabled = true;
+            settings.index.roots = vec![PathBuf::from(root)];
+        }
         // Older saves have the default columns from before they were corrected.
         let old_columns = settings.defaults_version < 2;
         settings.bring_up_to_date();
@@ -576,6 +586,8 @@ impl App {
             changed_paths,
             reload_due: None,
             last_auto_reload: Instant::now(),
+            index: None,
+            index_told: None,
             settings,
         };
 
@@ -789,6 +801,17 @@ impl App {
             theme::apply_settings(&self.sh.settings, &self.sh.palette, ctx);
         }
         self.resolve_views();
+        self.sh.sync_index();
+        if self.sh.index.is_none() {
+            // The index was turned off: panels searching it go back to their own folder.
+            for panel in &mut self.panels {
+                for pane in &mut panel.tabs {
+                    if pane.indexed {
+                        pane.set_search_scope(crate::pane::SearchScope::Folder, &[], ctx);
+                    }
+                }
+            }
+        }
 
         let check_fonts = !self.sh.extra_fonts_requested;
         let mut needs_fonts = false;
@@ -947,6 +970,34 @@ fn default_quick_commands() -> Vec<String> {
 }
 
 impl Shared {
+    /// Starts, stops or updates the search index to match the settings.
+    fn sync_index(&mut self) {
+        let settings = &self.settings.index;
+        if !settings.enabled {
+            self.index = None;
+            self.index_told = None;
+            return;
+        }
+        let wanted = (crate::index::config_for(settings), settings.paused);
+        match &self.index {
+            None => {
+                let file = if cfg!(debug_assertions) && std::env::var_os("WAYPOINT_INDEX").is_some() { None } else { crate::index::default_file() };
+                self.index = Some(crate::index::IndexService::start(wanted.0.clone(), file, wanted.1));
+            }
+            Some(index) if self.index_told.as_ref() != Some(&wanted) => {
+                let told = self.index_told.as_ref();
+                if told.is_none_or(|(config, _)| *config != wanted.0) {
+                    index.configure(wanted.0.clone());
+                }
+                if told.is_none_or(|(_, paused)| *paused != wanted.1) {
+                    index.set_paused(wanted.1);
+                }
+            }
+            Some(_) => {}
+        }
+        self.index_told = Some(wanted);
+    }
+
     /// The drives a search of whole drives covers: those chosen, or else every SSD.
     pub fn search_roots(&self) -> Vec<PathBuf> {
         self.volumes
