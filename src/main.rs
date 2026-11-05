@@ -6,6 +6,7 @@ mod commands;
 mod diskuse;
 mod dsstore;
 mod fsextra;
+mod fsguard;
 mod fsops;
 mod github;
 mod hashing;

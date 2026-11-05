@@ -216,19 +216,22 @@ const QUICK_BYTES: u64 = 64 << 10;
 /// whole. Empty files and links are left out. Biggest savings first.
 pub fn find_duplicates(roots: &[PathBuf], stop: &AtomicBool, counter: &Counter) -> Result<Vec<Group>, String> {
     let mut by_size: HashMap<u64, Vec<DupFile>> = HashMap::new();
-    let mut pending: Vec<PathBuf> = roots.to_vec();
-    while let Some(dir) = pending.pop() {
+    let mut folders = crate::fsguard::Seen::default();
+    let mut pending: Vec<(PathBuf, usize)> = roots.iter().map(|root| (root.clone(), 0)).collect();
+    while let Some((dir, depth)) = pending.pop() {
         if stop.load(AtomicOrdering::Relaxed) {
             return Err(STOPPED.into());
         }
         let Ok(read) = fs::read_dir(&dir) else { continue };
         for item in read.flatten() {
             let Ok(meta) = item.metadata() else { continue };
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || crate::fsops::is_leftover_name(&item.file_name().to_string_lossy()) {
                 continue;
             }
             if meta.is_dir() {
-                pending.push(item.path());
+                if depth < crate::fsguard::MOST_DEPTH && folders.first_folder(&item.path(), &meta) {
+                    pending.push((item.path(), depth + 1));
+                }
             } else if meta.len() > 0 {
                 counter.files.fetch_add(1, AtomicOrdering::Relaxed);
                 by_size.entry(meta.len()).or_default().push(DupFile { path: item.path(), modified: meta.modified().ok() });
@@ -237,6 +240,12 @@ pub fn find_duplicates(roots: &[PathBuf], stop: &AtomicBool, counter: &Counter) 
     }
     let mut groups = Vec::new();
     for (size, files) in by_size.into_iter().filter(|(_, files)| files.len() > 1) {
+        // Two names for one file (a hard link) aren't two copies: deleting one frees nothing.
+        let mut seen = crate::fsguard::Seen::default();
+        let files: Vec<DupFile> = files.into_iter().filter(|file| fs::metadata(&file.path).is_ok_and(|meta| seen.first_time(&file.path, &meta))).collect();
+        if files.len() < 2 {
+            continue;
+        }
         for quick in split_by_hash(files, Some(QUICK_BYTES), stop, counter)? {
             let whole = if size <= QUICK_BYTES { vec![quick] } else { split_by_hash(quick, None, stop, counter)? };
             groups.extend(whole.into_iter().map(|files| Group { size, files }));

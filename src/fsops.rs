@@ -310,8 +310,19 @@ pub fn spawn_deep_search(roots: Vec<PathBuf>, relative_to: Option<PathBuf>, quer
         // On whole drives, the home folder is looked through first, since that's where people's
         // own files are. It's then skipped when the walk reaches it.
         let home = dirs::home_dir().filter(|home| relative_to.is_none() && roots.iter().any(|root| home.starts_with(root) && home != root));
-        let queue: VecDeque<PathBuf> = home.iter().cloned().chain(roots).collect();
-        let walk = Walk { queue: Mutex::new((queue, 0)), more: Condvar::new(), found: AtomicUsize::new(0), full: AtomicBool::new(false), stop, query, words, relative_to, home };
+        let queue: VecDeque<(PathBuf, usize)> = home.iter().cloned().chain(roots).map(|root| (root, 0)).collect();
+        let walk = Walk {
+            queue: Mutex::new((queue, 0)),
+            more: Condvar::new(),
+            found: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
+            seen: Mutex::default(),
+            stop,
+            query,
+            words,
+            relative_to,
+            home,
+        };
         let workers = std::thread::available_parallelism().map_or(4, |count| count.get()).clamp(2, 8);
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -329,8 +340,10 @@ pub fn spawn_deep_search(roots: Vec<PathBuf>, relative_to: Option<PathBuf>, quer
 
 /// One search shared by its threads.
 struct Walk {
-    /// Folders still to read, and how many are being read right now.
-    queue: Mutex<(VecDeque<PathBuf>, usize)>,
+    /// Folders still to read with their depth, and how many are being read right now.
+    queue: Mutex<(VecDeque<(PathBuf, usize)>, usize)>,
+    /// Folders already walked, so a folder mounted inside itself isn't walked forever.
+    seen: Mutex<crate::fsguard::Seen>,
     more: Condvar,
     found: AtomicUsize,
     full: AtomicBool,
@@ -347,7 +360,7 @@ impl Walk {
     }
 
     /// The next folder to read, or None once nothing's left and no other thread can add more.
-    fn next(&self) -> Option<PathBuf> {
+    fn next(&self) -> Option<(PathBuf, usize)> {
         let mut state = self.queue.lock().unwrap();
         loop {
             if self.halted() {
@@ -365,7 +378,7 @@ impl Walk {
         }
     }
 
-    fn finished(&self, folders: Vec<PathBuf>) {
+    fn finished(&self, folders: Vec<(PathBuf, usize)>) {
         let mut state = self.queue.lock().unwrap();
         state.0.extend(folders);
         state.1 -= 1;
@@ -375,7 +388,7 @@ impl Walk {
     fn work(&self, tx: &Sender<ListMsg>, ctx: &egui::Context) {
         let mut batch = Vec::new();
         let mut last_send = Instant::now();
-        while let Some(dir) = self.next() {
+        while let Some((dir, depth)) = self.next() {
             let mut folders = Vec::new();
             if let Ok(read) = fs::read_dir(&dir) {
                 for item in read.flatten() {
@@ -384,8 +397,9 @@ impl Walk {
                     }
                     let Ok(meta) = item.metadata() else { continue };
                     let path = item.path();
-                    if meta.is_dir() && !left_out_of_search(&path) && self.home.as_deref() != Some(path.as_path()) {
-                        folders.push(path.clone());
+                    let walk_into = meta.is_dir() && depth < crate::fsguard::MOST_DEPTH && !left_out_of_search(&path) && self.home.as_deref() != Some(path.as_path());
+                    if walk_into && self.seen.lock().unwrap().first_folder(&path, &meta) {
+                        folders.push((path.clone(), depth + 1));
                     }
                     let name = item.file_name().to_string_lossy().into_owned();
                     let matched = match self.relative_to {
@@ -1496,6 +1510,12 @@ fn remove_unfinished(target: &Path) {
 /// Files this big or more are copied in pieces, so progress moves and Stop and Pause act within them.
 const PIECEWISE_COPY_BYTES: u64 = 8 << 20;
 const COPY_PIECE: usize = 1 << 20;
+
+/// Names Waypoint gives work in progress: a file being copied, or a sync's new copy waiting to
+/// replace the old one. Found later, they're left over from a copy that was cut off.
+pub fn is_leftover_name(name: &str) -> bool {
+    name.ends_with(".waypoint-partial") || name.ends_with(".waypoint-sync")
+}
 
 /// Where a file is written until it's complete.
 pub fn partial_path(target: &Path) -> PathBuf {

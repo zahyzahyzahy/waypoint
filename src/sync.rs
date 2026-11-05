@@ -52,7 +52,7 @@ const STOPPED: &str = "Stopped.";
 /// that match aren't listed. A folder on only one side is listed once, not item by item.
 pub fn compare(left: &Path, right: &Path, stop: &AtomicBool, counter: &Counter) -> Result<Vec<Item>, String> {
     let mut found = Vec::new();
-    compare_dirs(left, right, Path::new(""), stop, counter, &mut found)?;
+    compare_dirs(left, right, Path::new(""), 0, stop, counter, &mut found)?;
     Ok(found)
 }
 
@@ -61,14 +61,19 @@ fn listing(dir: &Path) -> Result<BTreeMap<OsString, fs::Metadata>, String> {
     Ok(read
         .flatten()
         // A copy still being written isn't part of either side yet.
-        .filter(|item| !item.file_name().to_string_lossy().ends_with(".waypoint-partial"))
+        .filter(|item| !crate::fsops::is_leftover_name(&item.file_name().to_string_lossy()))
         .filter_map(|item| Some((item.file_name(), item.metadata().ok()?)))
         .collect())
 }
 
-fn compare_dirs(left: &Path, right: &Path, relative: &Path, stop: &AtomicBool, counter: &Counter, found: &mut Vec<Item>) -> Result<(), String> {
+fn compare_dirs(left: &Path, right: &Path, relative: &Path, depth: usize, stop: &AtomicBool, counter: &Counter, found: &mut Vec<Item>) -> Result<(), String> {
     if stop.load(AtomicOrdering::Relaxed) {
         return Err(STOPPED.into());
+    }
+    // Links are compared as links, never followed, so only a folder mounted inside itself could
+    // loop; this stops that.
+    if depth > crate::fsguard::MOST_DEPTH {
+        return Err(format!("{} goes deeper than {} folders, which usually means a loop.", relative.display(), crate::fsguard::MOST_DEPTH));
     }
     let (on_left, on_right) = (listing(left)?, listing(right)?);
     let names: BTreeSet<&OsString> = on_left.keys().chain(on_right.keys()).collect();
@@ -79,7 +84,7 @@ fn compare_dirs(left: &Path, right: &Path, relative: &Path, stop: &AtomicBool, c
         match (on_left.get(name), on_right.get(name)) {
             (Some(a), None) => found.push(item(a.is_dir(), Difference::OnlyLeft, "Only on the left")),
             (None, Some(b)) => found.push(item(b.is_dir(), Difference::OnlyRight, "Only on the right")),
-            (Some(a), Some(b)) if a.is_dir() && b.is_dir() => compare_dirs(&left.join(name), &right.join(name), &path, stop, counter, found)?,
+            (Some(a), Some(b)) if a.is_dir() && b.is_dir() => compare_dirs(&left.join(name), &right.join(name), &path, depth + 1, stop, counter, found)?,
             (Some(a), Some(b)) if a.is_dir() != b.is_dir() => found.push(item(a.is_dir(), Difference::Conflict, "A folder on one side and a file on the other")),
             (Some(a), Some(b)) => {
                 if !same_file(&left.join(name), &right.join(name), a, b, stop, counter)? {

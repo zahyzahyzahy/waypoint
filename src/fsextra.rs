@@ -74,8 +74,9 @@ impl DirStats {
 pub fn scan_dir_stats(root: &Path, stop: &AtomicBool) -> DirStats {
     let started = std::time::Instant::now();
     let mut stats = DirStats::default();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    let mut seen = crate::fsguard::Seen::default();
+    let mut pending = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -85,10 +86,15 @@ pub fn scan_dir_stats(root: &Path, stop: &AtomicBool) -> DirStats {
         };
         for item in read.flatten() {
             let Ok(meta) = item.metadata() else { continue };
-            if meta.is_dir() {
+            if meta.file_type().is_symlink() {
+                // A link is an item, but what it points to is counted where it really is.
+                stats.files += 1;
+            } else if meta.is_dir() {
                 stats.folders += 1;
-                pending.push(item.path());
-            } else {
+                if depth < crate::fsguard::MOST_DEPTH && seen.first_folder(&item.path(), &meta) {
+                    pending.push((item.path(), depth + 1));
+                }
+            } else if !crate::fsguard::may_have_other_names(&meta) || seen.first_time(&item.path(), &meta) {
                 stats.files += 1;
                 stats.size += meta.len();
             }

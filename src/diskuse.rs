@@ -62,6 +62,9 @@ pub fn measure(dir: &Path, stop: &AtomicBool, counter: &Counter) -> Result<Usage
         counter.files.fetch_add(1, AtomicOrdering::Relaxed);
         counter.bytes.fetch_add(size, AtomicOrdering::Relaxed);
     };
+    // A file with several names takes its space once; a folder reached twice is walked once.
+    let mut seen = crate::fsguard::Seen::default();
+    let counts = |path: &Path, meta: &fs::Metadata, seen: &mut crate::fsguard::Seen| !crate::fsguard::may_have_other_names(meta) || seen.first_time(path, meta);
     for item in read.flatten() {
         if stop.load(AtomicOrdering::Relaxed) {
             return Err(STOPPED.into());
@@ -73,13 +76,16 @@ pub fn measure(dir: &Path, stop: &AtomicBool, counter: &Counter) -> Result<Usage
             continue;
         }
         if !meta.is_dir() {
+            if !counts(&path, &meta, &mut seen) {
+                continue;
+            }
             count_file(&path, meta.len(), &mut types);
             usage.parts.push(Part { name, path, size: meta.len(), is_dir: false });
             continue;
         }
         let mut size = 0;
-        let mut pending = vec![path.clone()];
-        while let Some(folder) = pending.pop() {
+        let mut pending = vec![(path.clone(), 0)];
+        while let Some((folder, depth)) = pending.pop() {
             if stop.load(AtomicOrdering::Relaxed) {
                 return Err(STOPPED.into());
             }
@@ -93,8 +99,10 @@ pub fn measure(dir: &Path, stop: &AtomicBool, counter: &Counter) -> Result<Usage
                     continue;
                 }
                 if meta.is_dir() {
-                    pending.push(inner.path());
-                } else {
+                    if depth < crate::fsguard::MOST_DEPTH && seen.first_folder(&inner.path(), &meta) {
+                        pending.push((inner.path(), depth + 1));
+                    }
+                } else if counts(&inner.path(), &meta, &mut seen) {
                     size += meta.len();
                     count_file(&inner.path(), meta.len(), &mut types);
                 }
