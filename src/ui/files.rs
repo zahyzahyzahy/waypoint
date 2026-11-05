@@ -220,6 +220,10 @@ fn request_menu(ui: &Ui, sh: &mut Shared, target: MenuTarget) {
 fn empty_message(ui: &Ui, body: Rect, pane: &Pane, p: &Palette) {
     let message = if let Some(error) = &pane.error {
         error.clone()
+    } else if pane.everywhere && pane.search_roots.is_empty() {
+        "No drives are chosen. Choose them with the button at the end of the search box.".to_owned()
+    } else if pane.everywhere && pane.filter.trim().is_empty() {
+        "Type what to look for on the chosen drives.".to_owned()
     } else if pane.deep {
         "Nothing found.".to_owned()
     } else if !pane.filter.is_empty() {

@@ -153,6 +153,7 @@ impl MacMenu {
             None,
             Some(("Filter", A::FocusFilter)),
             Some(("Search Subfolders", A::ToggleSubfolders)),
+            Some(("Search Whole Drives", A::SearchDrives)),
         ]);
         let view = build.submenu("View", &[
             Some(("Details", A::ViewDetails)),

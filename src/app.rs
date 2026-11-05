@@ -894,6 +894,18 @@ fn default_quick_commands() -> Vec<String> {
 }
 
 impl Shared {
+    /// The drives a search of whole drives covers: those chosen, or else every SSD.
+    pub fn search_roots(&self) -> Vec<PathBuf> {
+        self.volumes
+            .iter()
+            .filter(|volume| match &self.settings.search_drives {
+                Some(chosen) => chosen.contains(&volume.place.path),
+                None => volume.is_ssd(),
+            })
+            .map(|volume| volume.place.path.clone())
+            .collect()
+    }
+
     pub fn take_panel_id(&mut self) -> u64 {
         let id = self.next_panel_id;
         self.next_panel_id += 1;

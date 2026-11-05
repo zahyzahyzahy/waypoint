@@ -23,7 +23,7 @@ pub enum Action {
     SelectAll, SelectNone, InvertSelection, ToggleCursorSelection, CenterCursor,
     CopyPath, CopyPathSmart, Reveal, OpenTerminal,
     ToggleBookmark, ClearBookmarks, ClearRecents, ClearFolderViews, CycleFolderView, SetDefaultView, RestoreView,
-    FocusFilter, ToggleSubfolders, FocusPath, GoTo, Commands, QuickCommands, Options, TypesPopup, FolderDropdown,
+    FocusFilter, ToggleSubfolders, SearchDrives, FocusPath, GoTo, Commands, QuickCommands, Options, TypesPopup, FolderDropdown,
     SaveLayout, LoadLayout, Minimize, Fullscreen, CloseWindow, FontBigger, FontSmaller, FontReset, SpacingMore, SpacingLess,
     SortName, SortModified, SortCreated, SortAccessed, SortType, SortSize, SortItems, SortDeleted, SortOriginal,
     SortFree, SortFileSystem, SortPercent,
@@ -147,6 +147,7 @@ pub const COMMANDS: &[Command] = &[
     // Filtering
     g(A::FocusFilter, "Filter", "Filter this folder", "search find", &["Mod+F", "F3"]),
     g(A::ToggleSubfolders, "Filter", "Include all subfolders", "search recursive deep flatten expand", &["Mod+Shift+F"]),
+    g(A::SearchDrives, "Filter", "Search whole drives", "universal everywhere global all drives computer find", &["Mod+Alt+F"]),
     c(A::TogglePinFilter, "Filter", "Keep the filter when changing folder", "pin retain", &[]),
     c(A::TypesPopup, "Filter", "Show or hide file types", "extension filter dropdown", &["Alt+T"]),
     c(A::ToggleHidden, "Filter", "Show hidden files", "dot", &["Mod+H"]),

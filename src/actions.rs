@@ -488,6 +488,14 @@ impl App {
                     self.sh.focus_filter = Some(self.sh.active_panel);
                 }
             }
+            A::SearchDrives => {
+                if !self.pane().is_virtual() {
+                    let scope = if self.pane().everywhere { crate::pane::SearchScope::Folder } else { crate::pane::SearchScope::Drives };
+                    let roots = self.sh.search_roots();
+                    self.pane_mut().set_search_scope(scope, &roots, ctx);
+                    self.sh.focus_filter = Some(self.sh.active_panel);
+                }
+            }
             A::FocusPath => {
                 let text = self.pane().dir.to_string_lossy().into_owned();
                 let text = if self.pane().is_virtual() { String::new() } else { text };

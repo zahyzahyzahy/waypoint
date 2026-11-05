@@ -163,6 +163,24 @@ pub struct Volume {
     pub info: DriveInfo,
 }
 
+impl Volume {
+    /// An SSD inside the computer, as far as the system says. These are searched unless others are chosen.
+    pub fn is_ssd(&self) -> bool {
+        !self.info.removable && !self.info.ejectable && disk_class(&self.place.path) == DiskClass::Other
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        if self.info.removable || self.info.ejectable {
+            return "removable";
+        }
+        match disk_class(&self.place.path) {
+            DiskClass::Network => "network",
+            DiskClass::HardDisk => "hard disk",
+            DiskClass::Other => "SSD",
+        }
+    }
+}
+
 fn is_user_volume(mount: &Path) -> bool {
     if cfg!(target_os = "macos") {
         // A Mac mounts many system helpers; people only think of the main disk and /Volumes.

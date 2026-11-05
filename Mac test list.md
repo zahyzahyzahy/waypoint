@@ -115,6 +115,8 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] The star is just after Refresh, and the folder order button is at the bottom right, in words
 - [ ] Settings, Files, Thumbnails has Never, Local disks only and Always, and each does what it says
 - [ ] With sizes showing, add a file to a small folder from Finder: its size changes by itself
+- [ ] Type in the search box, click the button at its end, choose Whole drives: Macintosh HD is ticked, and a name you know is found, with where it is in full
+- [ ] Tick a USB stick in the same menu: it's searched as well, and nothing on it shows up twice
 
 **Movement**
 - [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open

@@ -49,6 +49,14 @@ pub struct Row {
 
 static NEXT_PANE: AtomicU64 = AtomicU64::new(1);
 
+/// Where the filter box looks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchScope {
+    Folder,
+    Subfolders,
+    Drives,
+}
+
 pub struct Pane {
     /// When this folder was opened, for easing it in.
     pub shown_at: Instant,
@@ -95,6 +103,9 @@ pub struct Pane {
     pub pin_filter: bool,
     pub hidden_types: HashSet<String>,
     pub deep: bool,
+    /// Searching whole drives rather than below this folder. Only while `deep`.
+    pub everywhere: bool,
+    pub search_roots: Vec<PathBuf>,
     deep_guard: Option<CancelOnDrop>,
     deep_start_at: Option<Instant>,
 
@@ -160,6 +171,8 @@ impl Pane {
             pin_filter: false,
             hidden_types: HashSet::new(),
             deep: false,
+            everywhere: false,
+            search_roots: Vec::new(),
             deep_guard: None,
             deep_start_at: None,
             expanded: HashSet::new(),
@@ -284,6 +297,7 @@ impl Pane {
             self.filter.clear();
         }
         self.deep = false;
+        self.everywhere = false;
         self.pending_select = select;
         self.note_trail(&dir);
         self.load(dir, ctx);
@@ -445,6 +459,9 @@ impl Pane {
             return;
         }
         self.deep = on;
+        if !on {
+            self.everywhere = false;
+        }
         if on {
             self.deep_start_at = Some(Instant::now());
             ctx.request_repaint();
@@ -453,6 +470,36 @@ impl Pane {
             self.load(dir, ctx);
             self.needs_view = false;
             self.view_dirty = true;
+        }
+    }
+
+    pub fn search_scope(&self) -> SearchScope {
+        match (self.deep, self.everywhere) {
+            (false, _) => SearchScope::Folder,
+            (true, false) => SearchScope::Subfolders,
+            (true, true) => SearchScope::Drives,
+        }
+    }
+
+    /// Switches where the filter box looks. `roots` are the drives, for a search of whole drives.
+    pub fn set_search_scope(&mut self, scope: SearchScope, roots: &[PathBuf], ctx: &egui::Context) {
+        if scope == SearchScope::Folder {
+            self.set_deep(false, ctx);
+            return;
+        }
+        let everywhere = scope == SearchScope::Drives;
+        if self.deep && self.everywhere == everywhere && (!everywhere || self.search_roots == roots) {
+            return;
+        }
+        self.everywhere = everywhere;
+        if everywhere {
+            self.search_roots = roots.to_vec();
+        }
+        if self.deep {
+            self.deep_start_at = Some(Instant::now());
+            ctx.request_repaint();
+        } else {
+            self.set_deep(true, ctx);
         }
     }
 
@@ -594,12 +641,21 @@ impl Pane {
                 self.stats_rx = None;
                 self.stats_guard = None;
                 let query = self.filter.trim().to_owned();
-                let (rx, guard) = fsops::spawn_deep_search(self.dir.clone(), query, ctx.clone());
-                self.list_rx = Some(rx);
-                self.deep_guard = Some(guard);
-                self.loading = true;
                 self.refreshing = false;
                 self.list_started = Instant::now();
+                if self.everywhere && (query.is_empty() || self.search_roots.is_empty()) {
+                    // A whole drive is only walked for something typed.
+                    self.list_rx = None;
+                    self.deep_guard = None;
+                    self.loading = false;
+                    self.view_dirty = true;
+                } else {
+                    let (roots, relative_to) = if self.everywhere { (self.search_roots.clone(), None) } else { (vec![self.dir.clone()], Some(self.dir.clone())) };
+                    let (rx, guard) = fsops::spawn_deep_search(roots, relative_to, query, ctx.clone());
+                    self.list_rx = Some(rx);
+                    self.deep_guard = Some(guard);
+                    self.loading = true;
+                }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }

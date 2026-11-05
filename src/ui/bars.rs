@@ -12,6 +12,7 @@ use super::{check_item, drop_target, gid, icon_button, menu_item, paint_centered
 use crate::app::{Action, Modal, Panel, Request, Shared};
 use crate::fsextra;
 use crate::fsops::{self, FolderOrder, SortKey};
+use crate::pane::SearchScope;
 use crate::settings;
 use crate::theme::{draw_file, draw_folder, draw_icon, Icon};
 use crate::view::{GroupKey, ViewMode};
@@ -388,6 +389,7 @@ fn main_menu(ui: &mut Ui, sh: &mut Shared) {
     menu_item(ui, sh, "New folder", Action::NewFolder);
     menu_item(ui, sh, "New file", Action::NewFile);
     menu_item(ui, sh, "Include all subfolders", Action::ToggleSubfolders);
+    menu_item(ui, sh, "Search whole drives", Action::SearchDrives);
     menu_item(ui, sh, "Show or hide file types", Action::TypesPopup);
     ui.separator();
     menu_item(ui, sh, "Split right", Action::SplitRight);
@@ -421,7 +423,13 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     }
     let pane = panel.pane_mut();
     let count = pane.view.len();
-    let hint = if pane.deep { "Search below here…".to_owned() } else { format!("Filter {count} items…") };
+    let drives = pane.search_roots.len();
+    let hint = match pane.search_scope() {
+        SearchScope::Drives if drives == 0 => "Choose drives to search…".to_owned(),
+        SearchScope::Drives => format!("Search {drives} drive{}…", if drives == 1 { "" } else { "s" }),
+        SearchScope::Subfolders => "Search below here…".to_owned(),
+        SearchScope::Folder => format!("Filter {count} items…"),
+    };
     let size = vec2((ui.available_width() * 0.36).clamp(90.0, 230.0), 28.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
@@ -430,7 +438,11 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     child.painter().rect(rect, p.radius, p.field, Stroke::new(1.0, stroke), StrokeKind::Inside);
     let icon = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
     draw_icon(child.painter(), icon, Icon::Search, p.dim);
-    let edit_rect = Rect::from_min_max(pos2(rect.left() + 25.0, rect.top() + 4.0), pos2(rect.right() - 6.0, rect.bottom() - 4.0));
+    // Once searching has begun, a button at the end chooses where.
+    let scope_popup = gid(("search-scope", panel_id));
+    let scoped = active || Popup::is_id_open(&ctx, scope_popup);
+    let edit_right = rect.right() - if scoped { 30.0 } else { 6.0 };
+    let edit_rect = Rect::from_min_max(pos2(rect.left() + 25.0, rect.top() + 4.0), pos2(edit_right, rect.bottom() - 4.0));
     // The arrows move through the matches while the cursor stays in the box. They're taken before
     // the box sees them, or it would move its own cursor as well.
     if ctx.memory(|m| m.has_focus(id)) {
@@ -481,7 +493,86 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     if sh.active_panel == panel_id {
         sh.filter_box_focused = ctx.memory(|m| m.has_focus(id));
     }
+    if scoped {
+        search_scope_button(&mut child, rect, panel, sh, scope_popup);
+    }
 
+}
+
+fn search_scope_button(ui: &mut Ui, field: Rect, panel: &mut Panel, sh: &mut Shared, popup: egui::Id) {
+    let p = sh.palette;
+    let spot = Rect::from_center_size(pos2(field.right() - 15.0, field.center().y), vec2(24.0, 22.0));
+    let response = ui.interact(spot, popup.with("button"), Sense::click());
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered() || Popup::is_id_open(ui.ctx(), popup));
+    if lit > 0.0 {
+        ui.painter().rect_filled(spot.shrink(1.0), p.radius, p.hover.gamma_multiply(lit));
+    }
+    let (icon, color, tip) = match panel.pane().search_scope() {
+        SearchScope::Folder => (Icon::Funnel, p.dim, "Filtering this folder. Click to search subfolders or whole drives"),
+        SearchScope::Subfolders => (Icon::Layers, p.accent, "Searching this folder and its subfolders. Click to change"),
+        SearchScope::Drives => (Icon::Drive, p.accent, "Searching whole drives. Click to change, or to choose the drives"),
+    };
+    draw_icon(ui.painter(), Rect::from_center_size(spot.center(), vec2(13.0, 13.0)), icon, color);
+    let response = response.on_hover_text(tip);
+    Popup::menu(&response)
+        .id(popup)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| search_scope_menu(ui, panel, sh));
+}
+
+fn search_scope_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
+    ui.set_min_width(260.0);
+    let ctx = ui.ctx().clone();
+    let faint = sh.palette.faint;
+    let current = panel.pane().search_scope();
+    let mut chosen = None;
+    ui.label(RichText::new("Search in").size(11.5).color(faint));
+    ui.add_enabled_ui(!panel.pane().is_virtual(), |ui| {
+        for (scope, label, action) in [
+            (SearchScope::Folder, "This folder only", Action::FocusFilter),
+            (SearchScope::Subfolders, "This folder and subfolders", Action::ToggleSubfolders),
+            (SearchScope::Drives, "Whole drives", Action::SearchDrives),
+        ] {
+            let keys = sh.keymap.label_for(action);
+            let text = if keys.is_empty() { label.to_owned() } else { format!("{label}    {keys}") };
+            if ui.radio(current == scope, text).clicked() {
+                chosen = Some(scope);
+            }
+        }
+    });
+    ui.separator();
+    ui.label(RichText::new("Drives to search").size(11.5).color(faint));
+    if sh.volumes.is_empty() {
+        ui.label("No drives found yet.");
+    }
+    let mut picked = sh.search_roots();
+    let mut changed = false;
+    for volume in &sh.volumes {
+        let mut on = picked.contains(&volume.place.path);
+        if ui.checkbox(&mut on, format!("{}   ·   {}", volume.place.label, volume.kind_label())).changed() {
+            if on {
+                picked.push(volume.place.path.clone());
+            } else {
+                picked.retain(|path| *path != volume.place.path);
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        sh.settings.search_drives = Some(picked);
+    }
+    if sh.settings.search_drives.is_some() && ui.button("Back to SSDs only").clicked() {
+        sh.settings.search_drives = None;
+        changed = true;
+    }
+    if changed && current == SearchScope::Drives {
+        chosen = Some(SearchScope::Drives);
+    }
+    if let Some(scope) = chosen {
+        let roots = sh.search_roots();
+        panel.pane_mut().set_search_scope(scope, &roots, &ctx);
+        sh.focus_filter = Some(panel.id);
+    }
 }
 
 /// `C:\Users\me` becomes clickable pieces `C:`, `Users`, `me`.

@@ -137,6 +137,8 @@ pub struct Settings {
     pub inspector_font: f32,
     /// Between a tree's arrows and the checkboxes beside them.
     pub tree_gap: f32,
+    /// The drives a search of whole drives covers. None means every SSD.
+    pub search_drives: Option<Vec<PathBuf>>,
     pub resize_presets: Vec<ResizePreset>,
     pub resize_fit: ResizeFit,
     /// Leaves pictures alone that are already smaller than the size chosen.
@@ -244,6 +246,7 @@ impl Default for Settings {
             inspector_side: InspectorSide::Auto,
             inspector_font: 10.0,
             tree_gap: DEFAULT_TREE_GAP,
+            search_drives: None,
             resize_presets: crate::resize::standard_presets(),
             resize_fit: ResizeFit::Fit,
             resize_shrink_only: true,

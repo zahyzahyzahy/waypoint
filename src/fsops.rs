@@ -6,9 +6,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
@@ -295,57 +295,150 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Walks everything below `root` for names matching `query`. Links are not followed,
-/// which keeps a looping link from trapping the search.
-pub fn spawn_deep_search(root: PathBuf, query: String, ctx: egui::Context) -> (Receiver<ListMsg>, CancelOnDrop) {
+/// Walks below each root for names that match, on several threads at once. Links aren't followed,
+/// which keeps a looping link from trapping the search. Given `relative_to`, where a match is shown
+/// from there and the matching is the filter's own. Without it, as when searching whole drives,
+/// where's shown in full and every word typed has to be in the name, or loose matches would bury
+/// the rest.
+pub fn spawn_deep_search(roots: Vec<PathBuf>, relative_to: Option<PathBuf>, query: String, ctx: egui::Context) -> (Receiver<ListMsg>, CancelOnDrop) {
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     std::thread::spawn(move || {
         let query = query.to_lowercase();
-        let mut queue = VecDeque::from([root.clone()]);
+        let words = search_words(&query);
+        // On whole drives, the home folder is looked through first, since that's where people's
+        // own files are. It's then skipped when the walk reaches it.
+        let home = dirs::home_dir().filter(|home| relative_to.is_none() && roots.iter().any(|root| home.starts_with(root) && home != root));
+        let queue: VecDeque<PathBuf> = home.iter().cloned().chain(roots).collect();
+        let walk = Walk { queue: Mutex::new((queue, 0)), more: Condvar::new(), found: AtomicUsize::new(0), full: AtomicBool::new(false), stop, query, words, relative_to, home };
+        let workers = std::thread::available_parallelism().map_or(4, |count| count.get()).clamp(2, 8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (tx, ctx, walk) = (tx.clone(), ctx.clone(), &walk);
+                scope.spawn(move || walk.work(&tx, &ctx));
+            }
+        });
+        if !walk.stop.load(AtomicOrdering::Relaxed) {
+            let _ = tx.send(ListMsg::Done(None));
+            ctx.request_repaint();
+        }
+    });
+    (rx, CancelOnDrop(cancel))
+}
+
+/// One search shared by its threads.
+struct Walk {
+    /// Folders still to read, and how many are being read right now.
+    queue: Mutex<(VecDeque<PathBuf>, usize)>,
+    more: Condvar,
+    found: AtomicUsize,
+    full: AtomicBool,
+    stop: Arc<AtomicBool>,
+    query: String,
+    words: Vec<String>,
+    relative_to: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+impl Walk {
+    fn halted(&self) -> bool {
+        self.stop.load(AtomicOrdering::Relaxed) || self.full.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The next folder to read, or None once nothing's left and no other thread can add more.
+    fn next(&self) -> Option<PathBuf> {
+        let mut state = self.queue.lock().unwrap();
+        loop {
+            if self.halted() {
+                return None;
+            }
+            if let Some(dir) = state.0.pop_front() {
+                state.1 += 1;
+                return Some(dir);
+            }
+            if state.1 == 0 {
+                self.more.notify_all();
+                return None;
+            }
+            state = self.more.wait_timeout(state, Duration::from_millis(50)).unwrap().0;
+        }
+    }
+
+    fn finished(&self, folders: Vec<PathBuf>) {
+        let mut state = self.queue.lock().unwrap();
+        state.0.extend(folders);
+        state.1 -= 1;
+        self.more.notify_all();
+    }
+
+    fn work(&self, tx: &Sender<ListMsg>, ctx: &egui::Context) {
         let mut batch = Vec::new();
-        let mut found = 0usize;
         let mut last_send = Instant::now();
-        while let Some(dir) = queue.pop_front() {
-            let Ok(read) = fs::read_dir(&dir) else { continue };
-            for item in read.flatten() {
-                if stop.load(AtomicOrdering::Relaxed) {
-                    return;
-                }
-                let Ok(meta) = item.metadata() else { continue };
-                if meta.is_dir() {
-                    queue.push_back(item.path());
-                }
-                let name = item.file_name().to_string_lossy().into_owned();
-                if fuzzy_score(&query, &name.to_lowercase()).is_none() {
-                    continue;
-                }
-                let mut entry = Entry::build(name, item.path(), &meta);
-                let parent = dir.strip_prefix(&root).unwrap_or(&dir);
-                entry.location = Some(parent.to_string_lossy().into_owned());
-                batch.push(entry);
-                found += 1;
-                if found >= DEEP_SEARCH_LIMIT {
-                    let _ = tx.send(ListMsg::Batch(batch));
-                    let _ = tx.send(ListMsg::Done(None));
-                    ctx.request_repaint();
-                    return;
+        while let Some(dir) = self.next() {
+            let mut folders = Vec::new();
+            if let Ok(read) = fs::read_dir(&dir) {
+                for item in read.flatten() {
+                    if self.halted() {
+                        break;
+                    }
+                    let Ok(meta) = item.metadata() else { continue };
+                    let path = item.path();
+                    if meta.is_dir() && !left_out_of_search(&path) && self.home.as_deref() != Some(path.as_path()) {
+                        folders.push(path.clone());
+                    }
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    let matched = match self.relative_to {
+                        Some(_) => fuzzy_score(&self.query, &name.to_lowercase()).is_some(),
+                        None => has_all_words(&self.words, &name),
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if self.found.fetch_add(1, AtomicOrdering::Relaxed) >= DEEP_SEARCH_LIMIT {
+                        self.full.store(true, AtomicOrdering::Relaxed);
+                        break;
+                    }
+                    let mut entry = Entry::build(name, path, &meta);
+                    let parent = self.relative_to.as_deref().map_or(dir.as_path(), |root| dir.strip_prefix(root).unwrap_or(&dir));
+                    entry.location = Some(parent.to_string_lossy().into_owned());
+                    batch.push(entry);
                 }
             }
+            self.finished(folders);
             if !batch.is_empty() && last_send.elapsed() >= Duration::from_millis(50) {
                 if tx.send(ListMsg::Batch(std::mem::take(&mut batch))).is_err() {
+                    self.stop.store(true, AtomicOrdering::Relaxed);
                     return;
                 }
                 ctx.request_repaint();
                 last_send = Instant::now();
             }
         }
-        let _ = tx.send(ListMsg::Batch(batch));
-        let _ = tx.send(ListMsg::Done(None));
-        ctx.request_repaint();
-    });
-    (rx, CancelOnDrop(cancel))
+        if !batch.is_empty() {
+            let _ = tx.send(ListMsg::Batch(batch));
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn search_words(query: &str) -> Vec<String> {
+    query.split_whitespace().map(|word| word.chars().map(fold_char).collect()).collect()
+}
+
+fn has_all_words(words: &[String], name: &str) -> bool {
+    let name: String = name.chars().map(fold_char).collect();
+    !words.is_empty() && words.iter().all(|word| name.contains(word.as_str()))
+}
+
+/// What a search skips: the system's own stores, and on a Mac the other drives and the system's
+/// second view of the main one, which would list everything twice.
+fn left_out_of_search(path: &Path) -> bool {
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    if cfg!(windows) {
+        return ["$Recycle.Bin", "System Volume Information", "WinSxS"].iter().any(|skip| name.eq_ignore_ascii_case(skip));
+    }
+    ["/Volumes", "/System/Volumes", "/System/Library", "/dev", "/proc", "/sys", "/private/var/vm"].iter().any(|skip| path == Path::new(skip))
 }
 
 pub fn describe_error(err: &io::Error) -> String {
@@ -1529,7 +1622,7 @@ mod tests {
         let sandbox = Sandbox::new("deep");
         sandbox.file("one/two/budget-2026.xlsx", "");
         sandbox.file("one/other.txt", "");
-        let (rx, _guard) = spawn_deep_search(sandbox.0.clone(), "budget".into(), egui::Context::default());
+        let (rx, _guard) = spawn_deep_search(vec![sandbox.0.clone()], Some(sandbox.0.clone()), "budget".into(), egui::Context::default());
         let mut names = Vec::new();
         while let ListMsg::Batch(batch) = rx.recv().unwrap() {
             names.extend(batch.into_iter().map(|e| (e.name, e.location)));
@@ -1537,5 +1630,62 @@ mod tests {
         assert_eq!(names.len(), 1);
         assert_eq!(names[0].0, "budget-2026.xlsx");
         assert!(names[0].1.as_deref().unwrap().ends_with("two"));
+    }
+
+    #[test]
+    fn a_search_of_whole_drives_covers_each_and_shows_where_in_full() {
+        let one = Sandbox::new("drive-one");
+        let two = Sandbox::new("drive-two");
+        one.file("deep/Report 2026.txt", "");
+        two.file("report.md", "");
+        two.file("r-e-p-o-r-t.txt", "");
+        let (rx, _guard) = spawn_deep_search(vec![one.0.clone(), two.0.clone()], None, "REPORT".into(), egui::Context::default());
+        let mut found = Vec::new();
+        while let ListMsg::Batch(batch) = rx.recv().unwrap() {
+            found.extend(batch.into_iter().map(|e| (e.name, e.location.unwrap_or_default())));
+        }
+        found.sort();
+        let place = |path: PathBuf| path.to_string_lossy().into_owned();
+        assert_eq!(found, [("Report 2026.txt".to_owned(), place(one.0.join("deep"))), ("report.md".to_owned(), place(two.0.clone()))]);
+    }
+
+    /// How long a search of this computer's main drive takes. Run by hand.
+    #[test]
+    #[ignore = "walks a whole drive"]
+    fn speed_of_a_whole_drive_search() {
+        let root = std::env::var_os("WAYPOINT_SEARCH_ROOT").map_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }), PathBuf::from);
+        let query = std::env::var("WAYPOINT_SEARCH_FOR").unwrap_or_else(|_| "quarterly review".into());
+        let started = Instant::now();
+        let (rx, _guard) = spawn_deep_search(vec![root], None, query, egui::Context::default());
+        let mut first = None;
+        let mut found = 0;
+        while let ListMsg::Batch(batch) = rx.recv().unwrap() {
+            if !batch.is_empty() && first.is_none() {
+                first = Some(started.elapsed());
+                println!("first: {} in {}", batch[0].name, batch[0].location.as_deref().unwrap_or_default());
+            }
+            found += batch.len();
+        }
+        println!("first match after {first:?}, {found} found in {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn every_word_has_to_be_in_the_name() {
+        let words = search_words("tax 2026");
+        assert!(has_all_words(&words, "Tax return 2026.pdf"));
+        assert!(!has_all_words(&words, "Tax return 2025.pdf"));
+        assert!(!has_all_words(&search_words("  "), "anything"));
+    }
+
+    #[test]
+    fn system_stores_are_left_out() {
+        if cfg!(windows) {
+            assert!(left_out_of_search(Path::new(r"C:\$Recycle.Bin")));
+            assert!(left_out_of_search(Path::new(r"D:\System Volume Information")));
+        } else {
+            assert!(left_out_of_search(Path::new("/Volumes")));
+            assert!(!left_out_of_search(Path::new("/Volumes/Backup")));
+        }
+        assert!(!left_out_of_search(Path::new("Documents")));
     }
 }

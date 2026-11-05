@@ -380,6 +380,40 @@ fn the_watcher_names_the_listed_folder_when_something_is_added_inside_it() {
     cleanup(&pane);
 }
 
+fn finish_search(pane: &mut Pane, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (pane.deep_start_at.is_some() || pane.loading) && Instant::now() < deadline {
+        pane.poll(&opts(), ctx, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pane.rebuild_view(&opts());
+}
+
+#[test]
+fn searching_whole_drives_walks_only_the_chosen_ones_and_only_for_something_typed() {
+    let (mut pane, ctx) = pane_with(&["here/apple.txt"]);
+    let (far, _far_ctx) = pane_with(&["far/apple pie.txt", "far/pear.txt"]);
+
+    pane.set_search_scope(SearchScope::Drives, std::slice::from_ref(&far.dir), &ctx);
+    assert_eq!(pane.search_scope(), SearchScope::Drives);
+    finish_search(&mut pane, &ctx);
+    assert!(pane.entries.is_empty(), "nothing is walked before something is typed");
+
+    pane.filter = "apple".into();
+    pane.filter_changed(&ctx);
+    finish_search(&mut pane, &ctx);
+    assert_eq!(visible(&pane), ["apple pie.txt"]);
+
+    // Below here again, then back to the folder itself.
+    pane.set_search_scope(SearchScope::Subfolders, &[], &ctx);
+    finish_search(&mut pane, &ctx);
+    assert_eq!(visible(&pane), ["apple.txt"]);
+    pane.set_search_scope(SearchScope::Folder, &[], &ctx);
+    assert!(!pane.deep && !pane.everywhere);
+    cleanup(&pane);
+    cleanup(&far);
+}
+
 #[test]
 fn clicking_a_size_works_out_only_that_folder_even_with_sizes_off() {
     let (mut pane, ctx) = pane_with(&["one/a.txt", "two/b.txt"]);
