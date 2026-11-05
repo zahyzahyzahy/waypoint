@@ -117,6 +117,7 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] With sizes showing, add a file to a small folder from Finder: its size changes by itself
 - [ ] Type in the search box, click the button at its end, choose Whole drives: Macintosh HD is ticked, and a name you know is found, with where it is in full
 - [ ] Tick a USB stick in the same menu: it's searched as well, and nothing on it shows up twice
+- [ ] The pin at the end of the search box keeps what's typed when you open another folder; click it again and it's cleared
 
 **Movement**
 - [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open

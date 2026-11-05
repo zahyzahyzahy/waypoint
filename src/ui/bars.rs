@@ -235,9 +235,21 @@ pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
                 sh.active_panel = panel.id;
                 sh.pending.push(Action::TypesPopup);
             }
-            let deep = panel.pane().deep;
-            let tip = tip_for(sh, "Include all subfolders", Action::ToggleSubfolders);
-            if icon_button(bar, &p, Icon::Layers, &tip, !panel.pane().is_virtual(), deep).clicked() {
+            let pane = panel.pane();
+            let deep = pane.deep;
+            // Says how much is listed, as the original's button does, and shows a tree once it's everything.
+            let listed = if pane.everywhere {
+                "Whole drives are being searched."
+            } else if deep {
+                "Everything in this folder and its subfolders is listed."
+            } else if pane.view_settings.mode == ViewMode::Tree && !pane.expanded.is_empty() {
+                "This folder and the subfolders opened in the tree are listed."
+            } else {
+                "Only this folder is listed."
+            };
+            let tip = format!("{}\n{listed}", tip_for(sh, "Include all subfolders", Action::ToggleSubfolders));
+            let icon = if deep { Icon::Tree } else { Icon::Layers };
+            if icon_button(bar, &p, icon, &tip, !pane.is_virtual(), deep).clicked() {
                 sh.active_panel = panel.id;
                 sh.pending.push(Action::ToggleSubfolders);
             }
@@ -441,7 +453,7 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     // Once searching has begun, a button at the end chooses where.
     let scope_popup = gid(("search-scope", panel_id));
     let scoped = active || Popup::is_id_open(&ctx, scope_popup);
-    let edit_right = rect.right() - if scoped { 30.0 } else { 6.0 };
+    let edit_right = rect.right() - if scoped { 56.0 } else { 6.0 };
     let edit_rect = Rect::from_min_max(pos2(rect.left() + 25.0, rect.top() + 4.0), pos2(edit_right, rect.bottom() - 4.0));
     // The arrows move through the matches while the cursor stays in the box. They're taken before
     // the box sees them, or it would move its own cursor as well.
@@ -473,7 +485,11 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     if response.gained_focus() && pane.filter_start.is_none() {
         pane.filter_start = Some(pane.filter.clone());
     }
-    let filter_tip = format!("{}\nEnter opens the highlighted match, Shift+Enter keeps the filter, Esc undoes the typing", tip_for(sh, "Filter this folder", Action::FocusFilter));
+    let filter_tip = format!(
+        "{}\n{}\nEnter opens the highlighted match, Shift+Enter keeps the filter, Esc undoes the typing",
+        tip_for(sh, "Filter this folder", Action::FocusFilter),
+        tip_for(sh, "Search in subfolders", Action::ToggleSubfolders)
+    );
     let response = response.on_hover_text(filter_tip);
     // These keys are used up here, or the list would act on them as well once the box lets go.
     if response.lost_focus() && ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -495,13 +511,14 @@ fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     }
     if scoped {
         search_scope_button(&mut child, rect, panel, sh, scope_popup);
+        pin_filter_button(&mut child, rect, panel, sh);
     }
 
 }
 
 fn search_scope_button(ui: &mut Ui, field: Rect, panel: &mut Panel, sh: &mut Shared, popup: egui::Id) {
     let p = sh.palette;
-    let spot = Rect::from_center_size(pos2(field.right() - 15.0, field.center().y), vec2(24.0, 22.0));
+    let spot = Rect::from_center_size(pos2(field.right() - 41.0, field.center().y), vec2(24.0, 22.0));
     let response = ui.interact(spot, popup.with("button"), Sense::click());
     let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered() || Popup::is_id_open(ui.ctx(), popup));
     if lit > 0.0 {
@@ -518,6 +535,24 @@ fn search_scope_button(ui: &mut Ui, field: Rect, panel: &mut Panel, sh: &mut Sha
         .id(popup)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| search_scope_menu(ui, panel, sh));
+}
+
+/// Keeps the filter when changing folder, as the original's pin beside its filter does.
+fn pin_filter_button(ui: &mut Ui, field: Rect, panel: &mut Panel, sh: &mut Shared) {
+    let p = sh.palette;
+    let spot = Rect::from_center_size(pos2(field.right() - 15.0, field.center().y), vec2(24.0, 22.0));
+    let response = ui.interact(spot, gid(("pin-filter", panel.id)), Sense::click());
+    let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
+    if lit > 0.0 {
+        ui.painter().rect_filled(spot.shrink(1.0), p.radius, p.hover.gamma_multiply(lit));
+    }
+    let pinned = panel.pane().pin_filter;
+    draw_icon(ui.painter(), Rect::from_center_size(spot.center(), vec2(13.0, 13.0)), Icon::Pin, if pinned { p.accent } else { p.dim });
+    let label = if pinned { "The filter stays when you change folder. Click to clear it instead" } else { "The filter is cleared when you change folder. Click to keep it" };
+    if response.on_hover_text(tip_for(sh, label, Action::TogglePinFilter)).clicked() {
+        sh.active_panel = panel.id;
+        sh.pending.push(Action::TogglePinFilter);
+    }
 }
 
 fn search_scope_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {

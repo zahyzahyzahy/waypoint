@@ -460,6 +460,7 @@ pub enum Icon {
     Gear,
     Repo,
     Eject,
+    Pin,
 }
 
 fn scaled(rect: Rect, x: f32, y: f32) -> egui::Pos2 {
@@ -644,6 +645,11 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Check => line(&[(0.18, 0.54), (0.42, 0.78), (0.84, 0.26)]),
         Icon::Expand => line(&[(0.34, 0.2), (0.68, 0.5), (0.34, 0.8)]),
         Icon::Collapse => line(&[(0.2, 0.34), (0.5, 0.68), (0.8, 0.34)]),
+        Icon::Pin => {
+            line(&[(0.32, 0.14), (0.68, 0.14)]);
+            line(&[(0.4, 0.14), (0.4, 0.4), (0.24, 0.6), (0.76, 0.6), (0.6, 0.4), (0.6, 0.14)]);
+            line(&[(0.5, 0.6), (0.5, 0.9)]);
+        }
         Icon::Eject => {
             line(&[(0.5, 0.18), (0.84, 0.58), (0.16, 0.58), (0.5, 0.18)]);
             line(&[(0.16, 0.8), (0.84, 0.8)]);
