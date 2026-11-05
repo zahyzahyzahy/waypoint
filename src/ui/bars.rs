@@ -397,6 +397,7 @@ fn main_menu(ui: &mut Ui, sh: &mut Shared) {
     menu_item(ui, sh, "Go to a folder", Action::GoTo);
     menu_item(ui, sh, "Settings", Action::Options);
     menu_item(ui, sh, "Connect to a shared folder", Action::ConnectShare);
+    menu_item(ui, sh, "Transfers", Action::ShowTransfers);
     ui.separator();
     menu_item(ui, sh, "New folder", Action::NewFolder);
     menu_item(ui, sh, "New file", Action::NewFile);
@@ -936,8 +937,21 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
         };
         if running {
             let fraction = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
-            ui.add(egui::ProgressBar::new(fraction).desired_width(140.0).desired_height(6.0));
-            ui.label(RichText::new(label).size(12.0).color(p.dim));
+            let bar = ui.add(egui::ProgressBar::new(fraction).desired_width(140.0).desired_height(6.0)).interact(Sense::click());
+            let paused = app.sh.worker.is_paused();
+            let waiting = app.sh.worker.transfers.lock().unwrap().iter().filter(|t| t.state == fsops::TransferState::Queued).count();
+            let mut text = if paused { format!("Paused · {label}") } else { label };
+            if waiting > 0 {
+                text.push_str(&format!("   ·   {waiting} waiting"));
+            }
+            let words = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.dim)).sense(Sense::click()));
+            let tip = tip_for(&app.sh, "Show the transfers", Action::ShowTransfers);
+            if bar.on_hover_text(&tip).clicked() || words.on_hover_text(&tip).clicked() {
+                app.sh.show_transfers = true;
+            }
+            if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
+                app.sh.worker.set_paused(!paused);
+            }
             if ui.small_button("Stop").clicked() {
                 app.sh.worker.cancel.store(true, Ordering::Relaxed);
             }

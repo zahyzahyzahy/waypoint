@@ -920,6 +920,8 @@ pub enum TransferState {
 pub struct Transfer {
     pub id: u64,
     pub title: String,
+    pub kind: JobKind,
+    pub started: Option<Instant>,
     pub state: TransferState,
     pub message: String,
     /// What's left after a failure or a stop, ready to run again.
@@ -1013,6 +1015,7 @@ impl Worker {
                         }
                         Some(transfer) => {
                             transfer.state = TransferState::Running;
+                            transfer.started = Some(Instant::now());
                             false
                         }
                         None => false,
@@ -1075,6 +1078,8 @@ impl Worker {
         self.transfers.lock().unwrap().push(Transfer {
             id,
             title,
+            kind: job.kind,
+            started: None,
             state: TransferState::Queued,
             message: String::new(),
             retry: None,

@@ -132,6 +132,7 @@ impl MacMenu {
             Some(("Eject", A::EjectDrive)),
             None,
             Some(("Connect to Shared Folder…", A::ConnectShare)),
+            Some(("Transfers", A::ShowTransfers)),
             None,
             Some(("Close Tab", A::CloseTab)),
         ]);

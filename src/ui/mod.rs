@@ -9,6 +9,7 @@ mod inspector;
 mod options;
 mod overlays;
 mod sidebar;
+mod transfers;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,6 +92,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     });
 
     overlays::drag_ghost(app, ui);
+    transfers::window(app, &ui.ctx().clone());
     overlays::modal(app, ui);
 }
 

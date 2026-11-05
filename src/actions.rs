@@ -488,6 +488,7 @@ impl App {
                     self.sh.focus_filter = Some(self.sh.active_panel);
                 }
             }
+            A::ShowTransfers => self.sh.show_transfers = !self.sh.show_transfers,
             A::SearchDrives => {
                 if !self.pane().is_virtual() {
                     let scope = if self.pane().everywhere { crate::pane::SearchScope::Folder } else { crate::pane::SearchScope::Drives };
