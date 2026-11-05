@@ -758,8 +758,8 @@ impl App {
             theme::load_extra_fonts(ctx.clone());
         }
 
-        let finished = self.sh.worker.progress.lock().unwrap().finished.take();
-        if let Some(result) = finished {
+        let finished = std::mem::take(&mut self.sh.worker.progress.lock().unwrap().finished);
+        for result in finished {
             if let Some(step) = result.undo.clone() {
                 self.sh.undo.push(step);
             }

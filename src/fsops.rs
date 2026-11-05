@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -867,6 +867,7 @@ pub enum JobKind {
     Resize,
 }
 
+#[derive(Clone)]
 pub struct Job {
     pub kind: JobKind,
     pub sources: Vec<PathBuf>,
@@ -893,13 +894,62 @@ pub struct Progress {
     pub done: u64,
     pub total: u64,
     pub running: bool,
-    pub finished: Option<JobResult>,
+    /// Every job that's ended since this was last looked at, oldest first.
+    pub finished: Vec<JobResult>,
 }
 
 pub struct JobResult {
     pub message: String,
     pub errors: usize,
     pub undo: Option<UndoStep>,
+    pub stopped: bool,
+    /// What failed or wasn't reached, so it can be tried again.
+    pub left: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TransferState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// One job as the transfer list shows it.
+pub struct Transfer {
+    pub id: u64,
+    pub title: String,
+    pub state: TransferState,
+    pub message: String,
+    /// What's left after a failure or a stop, ready to run again.
+    pub retry: Option<Job>,
+    pub took: Option<Duration>,
+    pub bytes: u64,
+    stop_before_start: bool,
+}
+
+/// The most finished jobs the list keeps.
+const KEPT_TRANSFERS: usize = 100;
+
+pub fn job_title(job: &Job) -> String {
+    let count = job.sources.len().max(job.items.len());
+    let what = match &job.sources[..] {
+        [one] => format!("\"{}\"", one.file_name().unwrap_or(one.as_os_str()).to_string_lossy()),
+        _ => format!("{count} {}", plural(count)),
+    };
+    let to = job.dest.as_deref().and_then(Path::file_name).map(|name| format!(" to {}", name.to_string_lossy())).unwrap_or_default();
+    match job.kind {
+        JobKind::Copy => format!("Copying {what}{to}"),
+        JobKind::Move => format!("Moving {what}{to}"),
+        JobKind::Trash => format!("Moving {what} to the {}", if cfg!(windows) { "Recycle Bin" } else { "Trash" }),
+        JobKind::Delete => format!("Deleting {what}"),
+        JobKind::Duplicate => format!("Duplicating {what}"),
+        JobKind::Link => format!("Making shortcuts to {what}{to}"),
+        JobKind::Restore => format!("Restoring {what}"),
+        JobKind::Purge => format!("Removing {what} for good"),
+        JobKind::Resize => format!("Resizing {what}"),
+    }
 }
 
 /// How to take back something that was done to files.
@@ -927,49 +977,163 @@ impl UndoStep {
     }
 }
 
+/// Runs jobs one after another on its own thread, keeping a list of them for the transfer window.
 pub struct Worker {
-    tx: Sender<Job>,
+    tx: Sender<(u64, Job)>,
     pub progress: Arc<Mutex<Progress>>,
+    /// Stops the job that's running.
     pub cancel: Arc<AtomicBool>,
+    /// Holds the job that's running where it is, until cleared.
+    pub paused: Arc<AtomicBool>,
+    pub transfers: Arc<Mutex<Vec<Transfer>>>,
+    /// The job that's running, or 0.
+    pub running_id: Arc<AtomicU64>,
+    next_id: AtomicU64,
 }
 
 impl Worker {
     pub fn new(ctx: egui::Context) -> Worker {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Job)>();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
-        let shared = progress.clone();
-        let stop = cancel.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let transfers: Arc<Mutex<Vec<Transfer>>> = Arc::default();
+        let running_id = Arc::new(AtomicU64::new(0));
+        let (shared, stop, hold, list, running) = (progress.clone(), cancel.clone(), paused.clone(), transfers.clone(), running_id.clone());
         std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
+            while let Ok((id, job)) = rx.recv() {
+                let skip = {
+                    let mut list = list.lock().unwrap();
+                    match list.iter_mut().find(|transfer| transfer.id == id) {
+                        Some(transfer) if transfer.stop_before_start => {
+                            transfer.state = TransferState::Stopped;
+                            transfer.message = "Stopped before it started".into();
+                            transfer.retry = Some(job.clone());
+                            true
+                        }
+                        Some(transfer) => {
+                            transfer.state = TransferState::Running;
+                            false
+                        }
+                        None => false,
+                    }
+                };
+                if skip {
+                    ctx.request_repaint();
+                    continue;
+                }
                 stop.store(false, AtomicOrdering::Relaxed);
-                let result = run_job(&job, &shared, &stop, &ctx);
+                hold.store(false, AtomicOrdering::Relaxed);
+                running.store(id, AtomicOrdering::Relaxed);
+                let started = Instant::now();
+                let result = run_job(&job, &shared, &stop, &hold, &ctx);
+                running.store(0, AtomicOrdering::Relaxed);
+                {
+                    let bytes = shared.lock().unwrap().total;
+                    let mut list = list.lock().unwrap();
+                    if let Some(transfer) = list.iter_mut().find(|transfer| transfer.id == id) {
+                        transfer.state = if result.stopped {
+                            TransferState::Stopped
+                        } else if result.errors > 0 {
+                            TransferState::Failed
+                        } else {
+                            TransferState::Done
+                        };
+                        transfer.message = result.message.clone();
+                        transfer.retry = (!result.left.is_empty()).then(|| Job { sources: result.left.clone(), ..job.clone() });
+                        transfer.took = Some(started.elapsed());
+                        transfer.bytes = bytes;
+                    }
+                    let finished = list.iter().filter(|transfer| !matches!(transfer.state, TransferState::Queued | TransferState::Running)).count();
+                    if finished > KEPT_TRANSFERS {
+                        let mut extra = finished - KEPT_TRANSFERS;
+                        list.retain(|transfer| {
+                            let drop_it = extra > 0 && !matches!(transfer.state, TransferState::Queued | TransferState::Running);
+                            extra -= usize::from(drop_it);
+                            !drop_it
+                        });
+                    }
+                }
                 let mut state = shared.lock().unwrap();
                 state.running = false;
-                state.finished = Some(result);
+                state.finished.push(result);
                 drop(state);
                 ctx.request_repaint();
             }
         });
-        Worker { tx, progress, cancel }
+        Worker { tx, progress, cancel, paused, transfers, running_id, next_id: AtomicU64::new(1) }
     }
 
     pub fn submit(&self, job: Job) {
+        self.queue(job);
+    }
+
+    /// Queues a job; returns its id in the transfer list.
+    pub fn queue(&self, job: Job) -> u64 {
+        let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+        let title = job_title(&job);
+        self.transfers.lock().unwrap().push(Transfer {
+            id,
+            title,
+            state: TransferState::Queued,
+            message: String::new(),
+            retry: None,
+            took: None,
+            bytes: 0,
+            stop_before_start: false,
+        });
         self.progress.lock().unwrap().running = true;
-        let _ = self.tx.send(job);
+        let _ = self.tx.send((id, job));
+        id
+    }
+
+    /// Stops a job, whether it's running or still waiting its turn.
+    pub fn stop(&self, id: u64) {
+        if self.running_id.load(AtomicOrdering::Relaxed) == id {
+            self.cancel.store(true, AtomicOrdering::Relaxed);
+        } else if let Some(transfer) = self.transfers.lock().unwrap().iter_mut().find(|transfer| transfer.id == id && transfer.state == TransferState::Queued) {
+            transfer.stop_before_start = true;
+        }
+    }
+
+    /// Runs again what a failed or stopped job didn't finish.
+    pub fn retry(&self, id: u64) -> Option<u64> {
+        let job = self.transfers.lock().unwrap().iter_mut().find(|transfer| transfer.id == id)?.retry.take()?;
+        Some(self.queue(job))
+    }
+
+    pub fn clear_finished(&self) {
+        self.transfers.lock().unwrap().retain(|transfer| matches!(transfer.state, TransferState::Queued | TransferState::Running));
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, AtomicOrdering::Relaxed);
     }
 }
+
+const STOPPED: &str = "Stopped.";
 
 struct Run<'a> {
     shared: &'a Mutex<Progress>,
     stop: &'a AtomicBool,
+    paused: &'a AtomicBool,
     ctx: &'a egui::Context,
     last_update: Instant,
     done: u64,
+    /// Each copied file is flushed to the disk before it counts, as a move removes the original after.
+    durable: bool,
 }
 
 impl Run<'_> {
+    /// Also where a paused job waits.
     fn stopped(&self) -> bool {
+        while self.paused.load(AtomicOrdering::Relaxed) && !self.stop.load(AtomicOrdering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         self.stop.load(AtomicOrdering::Relaxed)
     }
 
@@ -986,7 +1150,7 @@ impl Run<'_> {
     }
 }
 
-fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::Context) -> JobResult {
+fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &AtomicBool, ctx: &egui::Context) -> JobResult {
     {
         let mut state = shared.lock().unwrap();
         state.running = true;
@@ -1001,7 +1165,8 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
         JobKind::Restore | JobKind::Purge => job.items.len() as u64,
     };
     shared.lock().unwrap().total = total;
-    let mut run = Run { shared, stop, ctx, last_update: Instant::now(), done: 0 };
+    let mut run = Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable: job.kind == JobKind::Move };
+    let mut left = Vec::new();
 
     let mut errors = 0;
     let mut first_error = None;
@@ -1023,8 +1188,9 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
             }
         }
     }
-    for source in &job.sources {
+    for (at, source) in job.sources.iter().enumerate() {
         if run.stopped() {
+            left.extend(job.sources[at..].iter().cloned());
             break;
         }
         let outcome = match job.kind {
@@ -1059,8 +1225,11 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
         };
         match outcome {
             Ok(()) => finished += 1,
+            // Stopped part way: not a failure, but still to do.
+            Err(_) if run.stopped() => left.push(source.clone()),
             Err(message) => {
                 errors += 1;
+                left.push(source.clone());
                 let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
                 first_error.get_or_insert(format!("{name}: {message}"));
             }
@@ -1103,7 +1272,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::C
     } else {
         None
     };
-    JobResult { message, errors, undo }
+    JobResult { message, errors, undo, stopped: cancelled, left }
 }
 
 fn plural(count: usize) -> &'static str {
@@ -1149,13 +1318,89 @@ fn copy_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<PathBuf, S
     check_not_inside_itself(source, dest_dir)?;
     let name = source.file_name().ok_or("This can't be copied.")?;
     let target = unique_path(dest_dir, name);
-    copy_tree(source, &target, run)?;
+    if let Err(error) = copy_tree(source, &target, run) {
+        remove_unfinished(&target);
+        return Err(error);
+    }
     Ok(target)
+}
+
+/// After a copy fails or is stopped, nothing half-copied is left behind. The original is untouched,
+/// so the whole item can simply be tried again. Only ever called on a path the copy itself created.
+fn remove_unfinished(target: &Path) {
+    if fs::symlink_metadata(target).is_ok() {
+        let _ = remove_path(target);
+    }
+}
+
+/// Files this big or more are copied in pieces, so progress moves and Stop and Pause act within them.
+const PIECEWISE_COPY_BYTES: u64 = 8 << 20;
+const COPY_PIECE: usize = 1 << 20;
+
+/// Where a file is written until it's complete.
+pub fn partial_path(target: &Path) -> PathBuf {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    target.with_file_name(format!(".{name}.waypoint-partial"))
+}
+
+/// Copies one file under a temporary name and gives it its real name only once it's whole, so a
+/// stop, a crash or a full disk never leaves a half-written file that looks finished.
+fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<(), String> {
+    let partial = partial_path(target);
+    let label = source.file_name().unwrap_or_default();
+    let piecewise = len >= PIECEWISE_COPY_BYTES;
+    let written = if piecewise {
+        copy_in_pieces(source, &partial, run, label)
+    } else {
+        fs::copy(source, &partial).map(|_| ()).map_err(|e| describe_error(&e))
+    };
+    let outcome = written
+        .and_then(|()| if run.durable { flush_to_disk(&partial) } else { Ok(()) })
+        .and_then(|()| if run.stopped() { Err(STOPPED.to_owned()) } else { Ok(()) })
+        .and_then(|()| fs::rename(&partial, target).map_err(|e| describe_error(&e)));
+    if outcome.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    outcome?;
+    run.advance(if piecewise { 1 } else { len + 1 }, label);
+    Ok(())
+}
+
+fn copy_in_pieces(source: &Path, partial: &Path, run: &mut Run, label: &OsStr) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let mut from = fs::File::open(source).map_err(|e| describe_error(&e))?;
+    let meta = from.metadata().map_err(|e| describe_error(&e))?;
+    let mut to = fs::OpenOptions::new().write(true).create_new(true).open(partial).map_err(|e| describe_error(&e))?;
+    let mut piece = vec![0u8; COPY_PIECE];
+    loop {
+        if run.stopped() {
+            return Err(STOPPED.to_owned());
+        }
+        let read = match from.read(&mut piece) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(describe_error(&error)),
+        };
+        to.write_all(&piece[..read]).map_err(|e| describe_error(&e))?;
+        run.advance(read as u64, label);
+    }
+    to.flush().map_err(|e| describe_error(&e))?;
+    if let Ok(modified) = meta.modified() {
+        let _ = to.set_modified(modified);
+    }
+    drop(to);
+    let _ = fs::set_permissions(partial, meta.permissions());
+    Ok(())
+}
+
+fn flush_to_disk(path: &Path) -> Result<(), String> {
+    fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()).map_err(|e| describe_error(&e))
 }
 
 fn copy_tree(source: &Path, target: &Path, run: &mut Run) -> Result<(), String> {
     if run.stopped() {
-        return Err("Stopped.".into());
+        return Err(STOPPED.into());
     }
     let meta = fs::symlink_metadata(source).map_err(|e| describe_error(&e))?;
     let label = source.file_name().unwrap_or(source.as_os_str());
@@ -1179,11 +1424,7 @@ fn copy_tree(source: &Path, target: &Path, run: &mut Run) -> Result<(), String> 
             return Err(error);
         }
     } else {
-        if let Err(error) = fs::copy(source, target) {
-            let _ = fs::remove_file(target);
-            return Err(describe_error(&error));
-        }
-        run.advance(meta.len() + 1, label);
+        copy_file(source, target, meta.len(), run)?;
     }
     Ok(())
 }
@@ -1216,8 +1457,12 @@ fn move_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<Option<Pat
             Ok(Some(target))
         }
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            // Different disks: copy first, and remove the original only once the copy is complete.
-            copy_tree(source, &target, run)?;
+            // Different disks: copy first, and remove the original only once the copy is complete
+            // and on the disk. A copy that fails or is stopped is taken away again.
+            if let Err(error) = copy_tree(source, &target, run) {
+                remove_unfinished(&target);
+                return Err(error);
+            }
             remove_path(source).map_err(|e| describe_error(&e))?;
             Ok(Some(target))
         }
@@ -1317,7 +1562,7 @@ mod tests {
     fn run_and_wait(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> JobResult {
         let shared = Mutex::new(Progress::default());
         let stop = AtomicBool::new(false);
-        run_job(&Job::new(kind, sources, dest), &shared, &stop, &egui::Context::default())
+        run_job(&Job::new(kind, sources, dest), &shared, &stop, &AtomicBool::new(false), &egui::Context::default())
     }
 
     #[test]
@@ -1615,6 +1860,96 @@ mod tests {
 
         let missing = spawn_list(sandbox.0.join("missing"), egui::Context::default());
         assert!(matches!(missing.recv().unwrap(), ListMsg::Done(Some(_))));
+    }
+
+    fn big_file(sandbox: &Sandbox, relative: &str, megabytes: usize) -> PathBuf {
+        let path = sandbox.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let piece: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+        let mut file = fs::File::create(&path).unwrap();
+        for _ in 0..megabytes {
+            io::Write::write_all(&mut file, &piece).unwrap();
+        }
+        path
+    }
+
+    fn copy_in_thread(source: PathBuf, dest: PathBuf, stop: Arc<AtomicBool>, paused: Arc<AtomicBool>) -> std::thread::JoinHandle<Result<PathBuf, String>> {
+        std::thread::spawn(move || {
+            let shared = Mutex::new(Progress::default());
+            let ctx = egui::Context::default();
+            let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
+            copy_into(&source, &dest, &mut run)
+        })
+    }
+
+    fn wait_for(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(path.exists(), "{} never appeared", path.display());
+    }
+
+    #[test]
+    fn a_stopped_copy_leaves_nothing_half_done() {
+        let sandbox = Sandbox::new("stopped-copy");
+        sandbox.file("source/small.txt", "hello");
+        big_file(&sandbox, "source/big.bin", 96);
+        let dest = sandbox.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let (stop, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let copying = copy_in_thread(sandbox.0.join("source"), dest.clone(), stop.clone(), paused);
+        wait_for(&partial_path(&dest.join("source").join("big.bin")));
+        stop.store(true, AtomicOrdering::Relaxed);
+        assert_eq!(copying.join().unwrap(), Err(STOPPED.to_owned()));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "the half-made copy is taken away");
+    }
+
+    #[test]
+    fn a_paused_copy_waits_and_then_finishes_whole() {
+        let sandbox = Sandbox::new("paused-copy");
+        let source = big_file(&sandbox, "big.bin", 64);
+        let dest = sandbox.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let (stop, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let copying = copy_in_thread(source.clone(), dest.clone(), stop, paused.clone());
+        let partial = partial_path(&dest.join("big.bin"));
+        wait_for(&partial);
+        paused.store(true, AtomicOrdering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        let held = fs::metadata(&partial).unwrap().len();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(fs::metadata(&partial).unwrap().len(), held, "nothing is written while paused");
+        assert!(!dest.join("big.bin").exists());
+        paused.store(false, AtomicOrdering::Relaxed);
+        let target = copying.join().unwrap().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn what_fails_can_be_tried_again() {
+        let sandbox = Sandbox::new("retry");
+        let good = sandbox.file("good.txt", "fine");
+        let missing = sandbox.0.join("missing.txt");
+        let dest = sandbox.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let worker = Worker::new(egui::Context::default());
+        let id = worker.queue(Job::new(JobKind::Copy, vec![good, missing.clone()], Some(dest.clone())));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let state = loop {
+            let state = worker.transfers.lock().unwrap().iter().find(|t| t.id == id).map(|t| t.state);
+            if !matches!(state, Some(TransferState::Queued | TransferState::Running)) || Instant::now() > deadline {
+                break state;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(state, Some(TransferState::Failed));
+        assert!(dest.join("good.txt").exists());
+        let list = worker.transfers.lock().unwrap();
+        let retry = list.iter().find(|t| t.id == id).unwrap().retry.as_ref().unwrap();
+        assert_eq!(retry.sources, [missing]);
+        assert_eq!(retry.dest.as_deref(), Some(dest.as_path()));
     }
 
     #[test]
