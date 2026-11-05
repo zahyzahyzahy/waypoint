@@ -1,0 +1,264 @@
+//! The Quick Access sidebar: bookmarks, drives, standard places, recent paths and open tabs.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{pos2, vec2, Rect, Response, ScrollArea, Sense, TextEdit, Ui};
+
+use super::{drop_target, gid, menu_item, paint_centered_y, text_galley};
+use crate::app::{Action, App, Request, Shared};
+use crate::fsextra;
+use crate::fsops;
+use crate::menu::{MenuTarget, PlaceKind};
+use crate::network;
+use crate::theme::{draw_folder, draw_icon, Icon};
+
+const RECENTS_SHOWN: usize = 8;
+
+pub fn sidebar(app: &mut App, ui: &mut Ui) {
+    let p = app.sh.palette;
+    ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+    let current = app.pane().dir.clone();
+    let tabs: Vec<(u64, usize, String, PathBuf)> = app
+        .panels
+        .iter()
+        .flat_map(|panel| panel.tabs.iter().enumerate().map(move |(index, tab)| (panel.id, index, tab.title(), tab.dir.clone())))
+        .collect();
+    let many_panels = app.panels.len() > 1;
+    let sh = &mut app.sh;
+
+    if crate::theme::mac_window() {
+        // The Mac's window buttons sit here. The space around them moves the window.
+        let height = crate::theme::MAC_TITLE_H / ui.ctx().zoom_factor();
+        let (_, response) = ui.allocate_exact_size(vec2(ui.available_width(), height - 6.0), Sense::click_and_drag());
+        super::window_drag_area(ui, &response);
+    }
+    let id = gid("sidebar-filter");
+    if sh.focus_sidebar_filter {
+        sh.focus_sidebar_filter = false;
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    let width = ui.available_width();
+    ui.add(TextEdit::singleline(&mut sh.sidebar_filter).id(id).hint_text("Filter this list…").desired_width(width).margin(vec2(6.0, 3.0)));
+    ui.add_space(4.0);
+    let needle = sh.sidebar_filter.trim().to_lowercase();
+
+    ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink(false).show(ui, |ui| {
+        let matches = |label: &str, keywords: &str| {
+            needle.is_empty() || fsops::fuzzy_score(&needle, &label.to_lowercase()).is_some() || keywords.contains(&needle)
+        };
+
+        if section(ui, sh, "Bookmarks") {
+            if sh.bookmarks.is_empty() && needle.is_empty() {
+                let hint = text_galley(ui, "Right-click a folder to bookmark it", 12.0, p.faint, ui.available_width() - 16.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                paint_centered_y(ui, rect, rect.left() + 8.0, hint);
+            }
+            for path in sh.bookmarks.clone() {
+                let label = name_of(&path);
+                if !matches(&label, "") {
+                    continue;
+                }
+                let response = place_row(ui, sh, &label, &path, Some(Icon::Star), path == current);
+                place_menu(ui, &response, sh, &path, PlaceKind::Bookmark);
+            }
+        }
+
+        ui.add_space(6.0);
+        if section(ui, sh, "Storage") {
+            let computer = PathBuf::from(fsextra::COMPUTER);
+            if matches("Computer", "root drives this pc") {
+                let response = place_row(ui, sh, "Computer", &computer, Some(Icon::Computer), computer == current);
+                place_menu(ui, &response, sh, &computer, PlaceKind::Plain);
+            }
+            for volume in sh.volumes.clone() {
+                if !matches(&volume.place.label, "drive disk") {
+                    continue;
+                }
+                let path = volume.place.path.clone();
+                let response = place_row(ui, sh, &volume.place.label, &path, Some(Icon::Drive), path == current);
+                let used = volume.info.percent_full() as f32 / 100.0;
+                let bar = Rect::from_min_size(pos2(response.rect.left() + 30.0, response.rect.bottom() - 4.0), vec2((response.rect.width() - 38.0).max(1.0), 2.5));
+                ui.painter().rect_filled(bar, 1.0, p.border);
+                let color = if used > 0.9 { p.danger } else { p.accent };
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * used, bar.height())), 1.0, color);
+                let free = format!("{} free of {}", fsops::format_size(volume.info.free), fsops::format_size(volume.info.total));
+                let response = response.on_hover_text(format!("{free}\n{}", volume.info.file_system));
+                place_menu(ui, &response, sh, &path, PlaceKind::Plain);
+            }
+        }
+
+        ui.add_space(6.0);
+        if section(ui, sh, "Network") {
+            for share in sh.shares.clone() {
+                let key = share.address.to_lowercase();
+                let label = network::parse_address(&share.address).map_or_else(|_| share.address.clone(), |address| address.label());
+                if !matches(&label, "smb network share") {
+                    continue;
+                }
+                let mounted = sh.mounted.get(&key).cloned();
+                let response = command_row(ui, sh, &key, &label, Icon::Network, mounted.is_some()).on_hover_text(if mounted.is_some() { "Connected" } else { "Click to connect" });
+                if response.clicked() {
+                    sh.requests.push(match &mounted {
+                        Some(path) => Request::Open(path.clone()),
+                        None => Request::ConnectShare(share.address.clone(), share.user.clone()),
+                    });
+                }
+                response.context_menu(|ui| {
+                    if let Some(path) = &mounted {
+                        if ui.button("Open in new tab").clicked() {
+                            sh.requests.push(Request::OpenTab(path.clone()));
+                        }
+                        if ui.button("Disconnect").clicked() {
+                            sh.requests.push(Request::DisconnectShare(share.address.clone()));
+                        }
+                    }
+                    if ui.button("Remove from this list").clicked() {
+                        sh.requests.push(Request::ForgetShare(share.address.clone()));
+                    }
+                });
+            }
+            if matches("Connect to a shared folder", "smb network server share mount") {
+                let response = command_row(ui, sh, "connect", "Connect to a shared folder…", Icon::Plus, false);
+                if response.clicked() {
+                    sh.pending.push(Action::ConnectShare);
+                }
+            }
+        }
+
+        ui.add_space(6.0);
+        if section(ui, sh, "Places") {
+            for place in sh.places.clone() {
+                if !matches(&place.label, "") {
+                    continue;
+                }
+                let icon = (place.label == "Home").then_some(Icon::Home);
+                let response = place_row(ui, sh, &place.label, &place.path, icon, place.path == current);
+                place_menu(ui, &response, sh, &place.path, PlaceKind::Plain);
+            }
+            let trash = PathBuf::from(fsextra::TRASH);
+            let trash_name = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+            if matches(trash_name, "deleted") {
+                let response = place_row(ui, sh, trash_name, &trash, Some(Icon::Trash), trash == current);
+                response.context_menu(|ui| {
+                    menu_item(ui, sh, "Open", Action::OpenTrash);
+                    menu_item(ui, sh, "Restore everything", Action::RestoreAll);
+                    menu_item(ui, sh, "Empty the trash…", Action::EmptyTrash);
+                });
+            }
+        }
+
+        ui.add_space(6.0);
+        if section(ui, sh, "Recent") {
+            let limit = if needle.is_empty() { RECENTS_SHOWN } else { usize::MAX };
+            let recents: Vec<PathBuf> = sh.recents.iter().filter(|path| matches(&name_of(path), "")).take(limit).cloned().collect();
+            for path in recents {
+                let label = name_of(&path);
+                let response = place_row(ui, sh, &label, &path, Some(Icon::Clock), path == current);
+                let response = response.on_hover_text(path.to_string_lossy());
+                place_menu(ui, &response, sh, &path, PlaceKind::Recent);
+            }
+        }
+
+        if tabs.len() > 1 || many_panels {
+            ui.add_space(6.0);
+            if section(ui, sh, "Open tabs") {
+                for (panel, index, title, _) in &tabs {
+                    if !matches(title, "") {
+                        continue;
+                    }
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                    let response = ui.interact(rect, gid(("sidebar-tab", *panel, *index)), Sense::click());
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, p.radius, p.hover);
+                    }
+                    let icon = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(14.0, 14.0));
+                    draw_icon(ui.painter(), icon, Icon::Layers, p.dim);
+                    let galley = text_galley(ui, title, 12.5, p.dim, rect.width() - 38.0);
+                    paint_centered_y(ui, rect, rect.left() + 30.0, galley);
+                    if response.clicked() {
+                        sh.requests.push(Request::ActivateTab(*panel, *index));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+fn place_menu(ui: &Ui, response: &Response, sh: &mut Shared, path: &Path, kind: PlaceKind) {
+    if super::menu_click(ui, response) {
+        let (at, extended) = ui.input(|i| (i.pointer.latest_pos().unwrap_or_default(), i.modifiers.shift));
+        sh.requests.push(Request::ContextMenu { target: MenuTarget::Place(path.to_path_buf(), kind), at, extended });
+    }
+}
+
+/// A sidebar row that does something other than opening a folder.
+fn command_row(ui: &mut Ui, sh: &Shared, salt: &str, label: &str, icon: Icon, lit: bool) -> Response {
+    let p = sh.palette;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let response = ui.interact(rect, gid(("command-row", salt)), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, p.radius, p.hover);
+    }
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(15.0, 15.0));
+    draw_icon(ui.painter(), icon_rect, icon, if lit { p.accent } else { p.dim });
+    let galley = text_galley(ui, label, 13.0, p.text, rect.width() - 38.0);
+    paint_centered_y(ui, rect, rect.left() + 30.0, galley);
+    response
+}
+
+/// A heading that opens and closes its section. Returns whether it's open.
+fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
+    if sh.settings.hidden_sections.iter().any(|name| name == title) {
+        return false;
+    }
+    let p = sh.palette;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let response = ui.interact(rect, gid(("section", title)), Sense::click());
+    let open = !sh.collapsed_sections.contains(title);
+    let arrow = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), vec2(9.0, 9.0));
+    draw_icon(ui.painter(), arrow, if open { Icon::Collapse } else { Icon::Expand }, p.faint);
+    let color = if response.hovered() { p.dim } else { p.faint };
+    let galley = text_galley(ui, title, 11.5, color, rect.width() - 18.0);
+    paint_centered_y(ui, rect, rect.left() + 16.0, galley);
+    if response.clicked() {
+        if open {
+            sh.collapsed_sections.insert(title.to_owned());
+        } else {
+            sh.collapsed_sections.remove(title);
+        }
+    }
+    open
+}
+
+/// One sidebar row. With no icon given, it shows a folder.
+fn place_row(ui: &mut Ui, sh: &mut Shared, label: &str, path: &Path, icon: Option<Icon>, current: bool) -> Response {
+    let p = sh.palette;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let response = ui.interact(rect, gid(("place", path, label)), Sense::click());
+    if current {
+        ui.painter().rect_filled(rect, p.radius, p.selected);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, p.radius, p.hover);
+    }
+    if !fsextra::is_virtual(path) {
+        drop_target(ui, &response, path, sh, rect);
+    }
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(15.0, 15.0));
+    match icon {
+        Some(icon) => draw_icon(ui.painter(), icon_rect, icon, if current { p.accent } else { p.dim }),
+        None => draw_folder(ui.painter(), icon_rect, p.folder),
+    }
+    let galley = text_galley(ui, label, 13.0, p.text, rect.width() - 38.0);
+    paint_centered_y(ui, rect, rect.left() + 30.0, galley);
+    if response.clicked() {
+        sh.requests.push(Request::Open(path.to_path_buf()));
+    }
+    if response.middle_clicked() {
+        sh.requests.push(Request::OpenTab(path.to_path_buf()));
+    }
+    response
+}

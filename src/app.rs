@@ -1,0 +1,976 @@
+//! The application's state and what happens between frames.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Rect, Vec2};
+use notify::Watcher;
+
+pub use crate::commands::Action;
+use crate::commands::Keymap;
+use crate::fsextra::{self, Volume};
+use crate::fsops::{self, Place, Worker};
+use crate::pane::{ListOptions, Pane};
+use crate::preview::Loader;
+use crate::settings::{InspectorSide, Saved, SavedLayout, SavedNode, SavedPanel, SavedShare, SavedView, Settings, Startup, StoreRecents};
+use crate::theme::{self, Palette};
+use crate::ui;
+use crate::view::{self, ViewSettings};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ImageScale {
+    Fit,
+    Actual,
+    Custom(f32),
+}
+
+/// The details pane attached to a panel.
+pub struct Inspector {
+    pub open: bool,
+    pub side: Option<InspectorSide>,
+    pub details: bool,
+    pub wrap: bool,
+    pub line_numbers: bool,
+    pub whitespace: bool,
+    pub filter: String,
+    pub filter_open: bool,
+    pub font_delta: f32,
+    pub image_scale: ImageScale,
+    pub pan: Vec2,
+    pub checkerboard: bool,
+    pub size: f32,
+}
+
+impl Inspector {
+    pub fn closed() -> Inspector {
+        Inspector::new(false)
+    }
+
+    fn new(open: bool) -> Inspector {
+        Inspector {
+            open,
+            side: None,
+            details: true,
+            wrap: false,
+            line_numbers: true,
+            whitespace: false,
+            filter: String::new(),
+            filter_open: false,
+            font_delta: 0.0,
+            image_scale: ImageScale::Fit,
+            pan: Vec2::ZERO,
+            checkerboard: true,
+            size: 320.0,
+        }
+    }
+}
+
+/// A part of the window with its own tabs.
+pub struct Panel {
+    pub id: u64,
+    pub tabs: Vec<Pane>,
+    pub active: usize,
+    pub inspector: Inspector,
+}
+
+impl Panel {
+    pub fn pane(&self) -> &Pane {
+        &self.tabs[self.active]
+    }
+
+    pub fn pane_mut(&mut self) -> &mut Pane {
+        &mut self.tabs[self.active]
+    }
+}
+
+/// How panels are arranged in the window.
+pub enum Node {
+    Leaf(u64),
+    Split { below: bool, ratio: f32, first: Box<Node>, second: Box<Node> },
+}
+
+impl Node {
+    pub fn leaves(&self, out: &mut Vec<u64>) {
+        match self {
+            Node::Leaf(id) => out.push(*id),
+            Node::Split { first, second, .. } => {
+                first.leaves(out);
+                second.leaves(out);
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Node::Leaf(_) => 1,
+            Node::Split { first, second, .. } => first.count() + second.count(),
+        }
+    }
+
+    /// Replaces a panel with a split holding it and a new panel.
+    pub fn split(&mut self, id: u64, new_id: u64, below: bool) -> bool {
+        match self {
+            Node::Leaf(leaf) if *leaf == id => {
+                *self = Node::Split {
+                    below,
+                    ratio: 0.5,
+                    first: Box::new(Node::Leaf(id)),
+                    second: Box::new(Node::Leaf(new_id)),
+                };
+                true
+            }
+            Node::Leaf(_) => false,
+            Node::Split { first, second, .. } => first.split(id, new_id, below) || second.split(id, new_id, below),
+        }
+    }
+
+    /// Removes a panel, letting its neighbour take the space. The last panel can't go.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Node::Split { first, second, .. } = self else { return false };
+        let keep = if matches!(**first, Node::Leaf(leaf) if leaf == id) {
+            Some(std::mem::replace(second.as_mut(), Node::Leaf(0)))
+        } else if matches!(**second, Node::Leaf(leaf) if leaf == id) {
+            Some(std::mem::replace(first.as_mut(), Node::Leaf(0)))
+        } else {
+            None
+        };
+        if let Some(keep) = keep {
+            *self = keep;
+            return true;
+        }
+        first.remove(id) || second.remove(id)
+    }
+
+    /// Sizes every split so all panels end up equal.
+    pub fn even(&mut self) {
+        if let Node::Split { ratio, first, second, .. } = self {
+            first.even();
+            second.even();
+            *ratio = first.count() as f32 / (first.count() + second.count()) as f32;
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Clip {
+    pub paths: HashSet<PathBuf>,
+    pub cut: bool,
+}
+
+pub struct RenameState {
+    pub path: PathBuf,
+    pub text: String,
+    pub age: u32,
+    pub drawn: bool,
+    pub focused: bool,
+    pub commit: Option<bool>,
+    /// After saving, carry on to the next (+1) or previous (-1) item.
+    pub advance: isize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PaletteMode {
+    Commands,
+    Quick,
+    GoTo,
+    Layouts,
+}
+
+pub struct PaletteState {
+    pub mode: PaletteMode,
+    pub query: String,
+    pub selected: usize,
+    pub fresh: bool,
+    pub capture: Option<Action>,
+    /// Subfolders of whatever path is being typed.
+    pub completions: Option<(PathBuf, Vec<String>)>,
+    pub completions_rx: Option<(PathBuf, Receiver<Vec<String>>)>,
+}
+
+pub struct BatchRename {
+    pub sources: Vec<crate::fsextra::RenameSource>,
+    pub pattern: String,
+    pub start: u64,
+    pub case: crate::fsextra::LetterCase,
+}
+
+pub enum Modal {
+    Palette(PaletteState),
+    SearchTabs { query: String, selected: usize, fresh: bool },
+    Options(Box<crate::ui::settings_page::SettingsState>),
+    BatchRename(BatchRename),
+    ConfirmDelete(Vec<PathBuf>),
+    ConfirmEmptyTrash,
+    SaveLayout { name: String, fresh: bool },
+    Types { query: String, fresh: bool },
+    FolderDropdown { dir: PathBuf, children: Option<Vec<String>>, rx: Option<Receiver<Vec<String>>>, query: String, selected: usize, fresh: bool, at: egui::Pos2 },
+    ContextMenu(Box<crate::menu::MenuState>),
+    Connect(crate::ui::connect::ConnectState),
+}
+
+pub struct Toast {
+    pub text: String,
+    pub is_error: bool,
+    pub until: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DropHow {
+    Copy,
+    Move,
+    Link,
+}
+
+/// Things asked for while drawing, carried out once drawing has finished.
+#[derive(Clone)]
+pub enum Request {
+    ContentZoom(f32),
+    ContextMenu { target: crate::menu::MenuTarget, at: egui::Pos2, extended: bool },
+    Bookmark(PathBuf),
+    ConnectShare(String, String),
+    DisconnectShare(String),
+    ForgetShare(String),
+    RefreshVolumes,
+    Open(PathBuf),
+    OpenTab(PathBuf),
+    OpenSplit(PathBuf, bool),
+    Navigate(PathBuf),
+    OpenPathText(String),
+    LoadLayout(String),
+    Drop { paths: Vec<PathBuf>, dest: PathBuf, how: DropHow },
+    Unbookmark(PathBuf),
+    ForgetRecent(PathBuf),
+    ActivateTab(u64, usize),
+    CloseTab(u64, usize),
+    TabAction(u64, usize, Action),
+    MoveTab(u64, usize, u64),
+    ReopenClosedTab(usize),
+    SaveViewFor(bool),
+    ForgetViewForFolder,
+}
+
+pub struct ClosedTab {
+    pub path: PathBuf,
+    pub at: Instant,
+}
+
+/// Text to show and whether it's an error, sent from other threads.
+pub type Note = (String, bool);
+pub type Notes = (std::sync::mpsc::Sender<Note>, Receiver<Note>);
+
+/// Everything except the panels themselves, so a panel and this can be borrowed side by side.
+pub struct Shared {
+    pub settings: Settings,
+    pub palette: Palette,
+    pub keymap: Keymap,
+    pub bookmarks: Vec<PathBuf>,
+    pub recents: Vec<PathBuf>,
+    pub recents_set: HashSet<PathBuf>,
+    pub places: Vec<Place>,
+    pub volumes: Vec<Volume>,
+    pub volumes_rx: Option<Receiver<Vec<Volume>>>,
+    pub show_sidebar: bool,
+    pub sidebar_filter: String,
+    pub focus_sidebar_filter: bool,
+    pub collapsed_sections: HashSet<String>,
+    pub loader: Loader,
+    pub worker: Worker,
+    pub clip: Clip,
+    pub clipboard: Option<arboard::Clipboard>,
+    pub rename: Option<RenameState>,
+    pub modal: Option<Modal>,
+    pub path_edit: Option<(u64, String)>,
+    pub focus_filter: Option<u64>,
+    pub toast: Option<Toast>,
+    pub pending: Vec<Action>,
+    pub requests: Vec<Request>,
+    pub active_panel: u64,
+    pub next_panel_id: u64,
+    pub panel_rects: HashMap<u64, Rect>,
+    pub closed_tabs: Vec<ClosedTab>,
+    pub layouts: Vec<(String, SavedLayout)>,
+    pub default_view: ViewSettings,
+    pub folder_views: HashMap<PathBuf, SavedView>,
+    pub quick_commands: Vec<String>,
+    pub menu_pins: Vec<String>,
+    pub undo: Vec<crate::fsops::UndoStep>,
+    #[cfg(target_os = "macos")]
+    pub mac_menu: Option<crate::macmenu::MacMenu>,
+    pub shares: Vec<SavedShare>,
+    /// Where each share connected this time, by its address in lower case.
+    pub mounted: HashMap<String, PathBuf>,
+    /// Messages from work done on other threads.
+    pub notes: Notes,
+    pub window_size: Option<[f32; 2]>,
+    pub style_dirty: bool,
+    pub extra_fonts_requested: bool,
+    pub title_for: Option<PathBuf>,
+    pub watcher: Option<notify::RecommendedWatcher>,
+    pub watched: Vec<PathBuf>,
+    pub changed: Arc<AtomicBool>,
+    pub reload_due: Option<Instant>,
+    pub last_auto_reload: Instant,
+}
+
+impl Shared {
+    /// Looks at the drives again, after one has come or gone.
+    pub fn scan_volumes(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fsextra::find_volumes());
+            wake.request_repaint();
+        });
+        self.volumes_rx = Some(rx);
+    }
+
+    pub fn say(&mut self, text: impl Into<String>, is_error: bool) {
+        let seconds = if is_error { 8 } else { 4 };
+        self.toast = Some(Toast { text: text.into(), is_error, until: Instant::now() + Duration::from_secs(seconds) });
+    }
+
+    pub fn remember_recent(&mut self, path: &Path) {
+        const MOST_RECENTS: usize = 200;
+        if self.settings.store_recents == StoreRecents::Off || fsextra::is_virtual(path) {
+            return;
+        }
+        self.recents.retain(|p| p != path);
+        self.recents.insert(0, path.to_path_buf());
+        self.recents.truncate(MOST_RECENTS);
+        self.recents_set = self.recents.iter().cloned().collect();
+    }
+
+    pub fn list_options(&self) -> ListOptions<'_> {
+        ListOptions {
+            show_hidden: self.settings.show_hidden,
+            show_system: self.settings.show_system,
+            sort_recents: self.settings.sort_recents,
+            folder_sizes: self.settings.folder_sizes,
+            folder_sizes_hard_disk: self.settings.folder_sizes_hard_disk,
+            folder_sizes_network: self.settings.folder_sizes_network,
+            recents: &self.recents_set,
+        }
+    }
+
+    /// Puts text on the system clipboard.
+    pub fn copy_text(&mut self, text: String) {
+        if let Some(clipboard) = &mut self.clipboard {
+            if clipboard.set_text(text).is_err() {
+                self.say("Couldn't reach the clipboard", true);
+            }
+        }
+    }
+}
+
+pub struct App {
+    pub panels: Vec<Panel>,
+    pub layout: Node,
+    pub sh: Shared,
+    pub(crate) screenshot: Option<ScreenshotRun>,
+    #[cfg(debug_assertions)]
+    test_drive: Option<crate::testdrive::TestDrive>,
+}
+
+/// State of a `--screenshot` run: 0 = waiting, 1 = picture requested, 2 = saved, 3 = failed.
+pub(crate) struct ScreenshotRun {
+    target: PathBuf,
+    frame: u32,
+    state: Arc<AtomicU8>,
+    started: Instant,
+    first_frame: Option<Duration>,
+    busy: Duration,
+}
+
+pub struct Options {
+    pub screenshot: Option<PathBuf>,
+    pub start_dir: Option<PathBuf>,
+}
+
+/// With the system clipboard handled here, this tells the window library it's never empty,
+/// which is what makes Ctrl+V reach the app even when only files are on the clipboard.
+const CLIPBOARD_SEED: &str = "\u{1}waypoint\u{1}";
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> App {
+        let ctx = cc.egui_ctx.clone();
+                ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.copy_text(CLIPBOARD_SEED.to_owned());
+
+        // A picture run always shows the default look, whatever was saved last time.
+        let saved: Saved = if options.screenshot.is_some() {
+            Saved::default()
+        } else {
+            cc.storage.and_then(|s| eframe::get_value(s, SAVE_KEY)).unwrap_or_default()
+        };
+        let mut settings = saved.settings.unwrap_or_default();
+        settings.bring_up_to_date();
+        theme::install_fonts(&ctx, &settings);
+        let palette = theme::palette_for(&settings, &ctx);
+        theme::apply_settings(&settings, &palette, &ctx);
+
+        let (tx, volumes_rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fsextra::find_volumes());
+            wake.request_repaint();
+        });
+
+        let changed = Arc::new(AtomicBool::new(false));
+        let flag = changed.clone();
+        let wake = ctx.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let Ok(event) = event else { return };
+            if !matches!(event.kind, notify::EventKind::Access(_)) {
+                flag.store(true, Ordering::Relaxed);
+                wake.request_repaint();
+            }
+        })
+        .ok();
+
+        let recents: Vec<PathBuf> = saved.recents;
+        let mut sh = Shared {
+            palette,
+            keymap: Keymap::new(saved.keys),
+            bookmarks: saved.bookmarks,
+            recents_set: recents.iter().cloned().collect(),
+            recents,
+            places: fsops::standard_places(),
+            volumes: Vec::new(),
+            volumes_rx: Some(volumes_rx),
+            show_sidebar: true,
+            sidebar_filter: String::new(),
+            focus_sidebar_filter: false,
+            collapsed_sections: saved.collapsed_sections.into_iter().collect(),
+            loader: Loader::new(ctx.clone()),
+            worker: Worker::new(ctx.clone()),
+            clip: Clip::default(),
+            clipboard: arboard::Clipboard::new().ok(),
+            rename: None,
+            modal: None,
+            path_edit: None,
+            focus_filter: None,
+            toast: None,
+            pending: Vec::new(),
+            requests: Vec::new(),
+            active_panel: 1,
+            next_panel_id: 1,
+            panel_rects: HashMap::new(),
+            closed_tabs: Vec::new(),
+            layouts: saved.layouts,
+            default_view: saved.default_view.unwrap_or_default(),
+            folder_views: saved.folder_views,
+            quick_commands: if saved.quick_commands.is_empty() { default_quick_commands() } else { saved.quick_commands },
+            menu_pins: saved.menu_pins,
+            undo: Vec::new(),
+            #[cfg(target_os = "macos")]
+            mac_menu: None,
+            shares: saved.shares,
+            mounted: HashMap::new(),
+            notes: std::sync::mpsc::channel(),
+            window_size: None,
+            style_dirty: false,
+            extra_fonts_requested: false,
+            title_for: None,
+            watcher,
+            watched: Vec::new(),
+            changed,
+            reload_due: None,
+            last_auto_reload: Instant::now(),
+            settings,
+        };
+
+        let home = dirs::home_dir().filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));
+        let start_layout = match (&options.start_dir, &sh.settings.startup) {
+            (Some(_), _) => None,
+            (None, Startup::LastSession) => saved.session.clone(),
+            (None, Startup::Layout(name)) => sh.layouts.iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()).or(saved.session.clone()),
+            (None, _) => None,
+        };
+        let mut panels = Vec::new();
+        let layout = match start_layout {
+            Some(saved_layout) => {
+                sh.show_sidebar = saved_layout.sidebar;
+                restore_node(&saved_layout.root, &mut panels, &mut sh, &ctx)
+            }
+            None => {
+                let dir = options.start_dir.clone().unwrap_or_else(|| match sh.settings.startup {
+                    Startup::Computer => PathBuf::from(fsextra::COMPUTER),
+                    _ => home,
+                });
+                let id = sh.take_panel_id();
+                panels.push(Panel { id, tabs: vec![Pane::new(dir, &ctx)], active: 0, inspector: Inspector::new(false) });
+                Node::Leaf(id)
+            }
+        };
+        sh.active_panel = panels[0].id;
+
+        App {
+            panels,
+            layout,
+            sh,
+            screenshot: options.screenshot.map(|target| ScreenshotRun {
+                target,
+                frame: 0,
+                state: Arc::new(AtomicU8::new(0)),
+                started: Instant::now(),
+                first_frame: None,
+                busy: Duration::ZERO,
+            }),
+            #[cfg(debug_assertions)]
+            test_drive: crate::testdrive::TestDrive::from_env(),
+        }
+    }
+
+    pub fn panel_index(&self, id: u64) -> usize {
+        self.panels.iter().position(|panel| panel.id == id).unwrap_or(0)
+    }
+
+    pub fn panel(&self) -> &Panel {
+        &self.panels[self.panel_index(self.sh.active_panel)]
+    }
+
+    pub fn panel_mut(&mut self) -> &mut Panel {
+        let index = self.panel_index(self.sh.active_panel);
+        &mut self.panels[index]
+    }
+
+    pub fn pane(&self) -> &Pane {
+        self.panel().pane()
+    }
+
+    pub fn pane_mut(&mut self) -> &mut Pane {
+        self.panel_mut().pane_mut()
+    }
+
+    pub fn snapshot_layout(&self) -> SavedLayout {
+        SavedLayout { root: self.snapshot_node(&self.layout), sidebar: self.sh.show_sidebar, size: self.sh.window_size }
+    }
+
+    fn snapshot_node(&self, node: &Node) -> SavedNode {
+        match node {
+            Node::Leaf(id) => {
+                let panel = &self.panels[self.panel_index(*id)];
+                SavedNode::Panel(SavedPanel {
+                    tabs: panel.tabs.iter().map(|tab| tab.dir.clone()).collect(),
+                    active: panel.active,
+                    inspector: panel.inspector.open,
+                })
+            }
+            Node::Split { below, ratio, first, second } => SavedNode::Split {
+                below: *below,
+                ratio: *ratio,
+                first: Box::new(self.snapshot_node(first)),
+                second: Box::new(self.snapshot_node(second)),
+            },
+        }
+    }
+
+    pub fn load_layout(&mut self, saved: &SavedLayout, ctx: &egui::Context) {
+        let mut panels = Vec::new();
+        let layout = restore_node(&saved.root, &mut panels, &mut self.sh, ctx);
+        self.panels = panels;
+        self.layout = layout;
+        self.sh.active_panel = self.panels[0].id;
+        self.sh.show_sidebar = saved.sidebar;
+        self.sh.modal = None;
+        self.sh.rename = None;
+        if let Some([width, height]) = saved.size {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
+        }
+    }
+
+    /// Which saved view, if any, a folder wants.
+    fn resolve_views(&mut self) {
+        let sh = &self.sh;
+        for panel in &mut self.panels {
+            for pane in &mut panel.tabs {
+                if !pane.needs_view {
+                    continue;
+                }
+                pane.needs_view = false;
+                let base = |columns: Vec<view::Column>| ViewSettings { columns, ..ViewSettings::default() };
+                if fsextra::is_computer(&pane.dir) {
+                    pane.view_settings = base(view::drive_columns());
+                    pane.view_is_special = true;
+                } else if fsextra::is_trash(&pane.dir) {
+                    pane.view_settings = base(view::trash_columns());
+                    pane.view_is_special = true;
+                } else if let Some((saved, _)) = crate::settings::view_for(&sh.folder_views, &pane.dir) {
+                    pane.view_settings = saved.view.clone();
+                    pane.view_is_special = true;
+                } else if pane.view_is_special {
+                    // Otherwise the current view simply carries on into the next folder.
+                    pane.view_settings = sh.default_view.clone();
+                    pane.view_is_special = false;
+                }
+                pane.mark_view_dirty();
+            }
+        }
+    }
+
+    fn visible_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> =
+            self.panels.iter().map(|panel| panel.pane().dir.clone()).filter(|dir| !fsextra::is_virtual(dir)).collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
+    /// Watches only the folders on screen, and refreshes them when the disk changes.
+    fn sync_watcher(&mut self, ctx: &egui::Context) {
+        let wanted = self.visible_dirs();
+        if wanted != self.sh.watched {
+            if let Some(watcher) = &mut self.sh.watcher {
+                for dir in &self.sh.watched {
+                    let _ = watcher.unwatch(dir);
+                }
+                for dir in &wanted {
+                    let _ = watcher.watch(dir, notify::RecursiveMode::NonRecursive);
+                }
+            }
+            self.sh.watched = wanted;
+        }
+
+        let now = Instant::now();
+        if self.sh.changed.swap(false, Ordering::Relaxed) && self.sh.reload_due.is_none() {
+            // A busy folder is refreshed less often the longer it takes to read.
+            let slowest = self.panels.iter().map(|panel| panel.pane().list_took).max().unwrap_or_default();
+            let gap = (slowest * 5).max(Duration::from_millis(200));
+            let due = (now + Duration::from_millis(150)).max(self.sh.last_auto_reload + gap);
+            self.sh.reload_due = Some(due);
+            ctx.request_repaint_after(due - now);
+        }
+        if self.sh.reload_due.is_some_and(|due| now >= due) {
+            self.sh.reload_due = None;
+            self.sh.last_auto_reload = now;
+            self.refresh_visible(ctx);
+        }
+    }
+
+    pub fn refresh_visible(&mut self, ctx: &egui::Context) {
+        self.sh.loader.forget_details();
+        for panel in &mut self.panels {
+            let pane = panel.pane_mut();
+            if !pane.deep {
+                pane.refresh(ctx);
+            }
+        }
+    }
+
+    fn poll_everything(&mut self, ctx: &egui::Context) {
+        self.sh.loader.poll(ctx);
+        self.poll_mac_extras(ctx);
+        while let Ok((text, is_error)) = self.sh.notes.1.try_recv() {
+            self.sh.say(text, is_error);
+        }
+        if let Some(rx) = &self.sh.volumes_rx {
+            if let Ok(volumes) = rx.try_recv() {
+                self.sh.volumes = volumes;
+                self.sh.volumes_rx = None;
+            }
+        }
+        if self.sh.style_dirty {
+            self.sh.style_dirty = false;
+            self.sh.palette = theme::palette_for(&self.sh.settings, ctx);
+            theme::apply_settings(&self.sh.settings, &self.sh.palette, ctx);
+        }
+        self.resolve_views();
+
+        let check_fonts = !self.sh.extra_fonts_requested;
+        let mut needs_fonts = false;
+        let opts = ListOptions {
+            show_hidden: self.sh.settings.show_hidden,
+            show_system: self.sh.settings.show_system,
+            sort_recents: self.sh.settings.sort_recents,
+            folder_sizes: self.sh.settings.folder_sizes,
+            folder_sizes_hard_disk: self.sh.settings.folder_sizes_hard_disk,
+            folder_sizes_network: self.sh.settings.folder_sizes_network,
+            recents: &self.sh.recents_set,
+        };
+        for panel in &mut self.panels {
+            for pane in &mut panel.tabs {
+                needs_fonts |= pane.poll(&opts, ctx, check_fonts);
+            }
+        }
+        if needs_fonts {
+            self.sh.extra_fonts_requested = true;
+            theme::load_extra_fonts(ctx.clone());
+        }
+
+        let finished = self.sh.worker.progress.lock().unwrap().finished.take();
+        if let Some(result) = finished {
+            if let Some(step) = result.undo.clone() {
+                self.sh.undo.push(step);
+            }
+            self.sh.say(result.message, result.errors > 0);
+            self.refresh_visible(ctx);
+        }
+
+        if self.pane().rename_pending && !self.pane().loading {
+            let pane = self.pane_mut();
+            pane.rename_pending = false;
+            if pane.selected_count == 1 {
+                self.start_inline_rename();
+            }
+        }
+
+        if self.sh.toast.as_ref().is_some_and(|t| Instant::now() >= t.until) {
+            self.sh.toast = None;
+        }
+        if let Some(toast) = &self.sh.toast {
+            ctx.request_repaint_after(toast.until.saturating_duration_since(Instant::now()));
+        }
+
+        let dir = self.pane().dir.clone();
+        if self.sh.title_for.as_ref() != Some(&dir) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — Waypoint", self.pane().title())));
+            self.sh.title_for = Some(dir);
+        }
+        self.sh.window_size = ctx.input(|i| i.viewport().inner_rect.map(|r| [r.width(), r.height()]));
+    }
+
+    fn run_screenshot(&mut self, ctx: &egui::Context, frame_started: Instant) {
+        const FRAMES: u32 = 120;
+        const MAX_WAIT_FRAMES: u32 = 900;
+        #[cfg(debug_assertions)]
+        let driving = self.test_drive.as_ref().is_some_and(|d| !d.finished());
+        #[cfg(not(debug_assertions))]
+        let driving = false;
+        let loading = driving || self.panels.iter().any(|panel| panel.pane().loading);
+        let (list_took, items) = (self.pane().list_took, self.pane().view.len());
+        let Some(run) = &mut self.screenshot else { return };
+        run.frame += 1;
+        run.busy += frame_started.elapsed();
+        run.first_frame.get_or_insert_with(|| run.started.elapsed());
+        ctx.request_repaint();
+        #[cfg(debug_assertions)]
+        let script_due = run.frame == 10;
+
+        match run.state.load(Ordering::Relaxed) {
+            0 if run.frame >= FRAMES && (!loading || run.frame >= MAX_WAIT_FRAMES) => {
+                run.state.store(1, Ordering::Relaxed);
+                let target = run.target.clone();
+                let state = run.state.clone();
+                ctx.request_screenshot(move |image| {
+                    let saved = save_png(&target, &image);
+                    if let Err(error) = &saved {
+                        eprintln!("Couldn't save the picture: {error}");
+                    }
+                    state.store(if saved.is_ok() { 2 } else { 3 }, Ordering::Relaxed);
+                });
+            }
+            2 | 3 => {
+                if let Some(path) = std::env::var_os("WAYPOINT_TIMINGS") {
+                    let report = format!(
+                        "first frame: {:.1} ms\nfolder read: {:.1} ms ({} items)\naverage ui time: {:.3} ms over {} frames\n",
+                        run.first_frame.unwrap_or_default().as_secs_f64() * 1000.0,
+                        list_took.as_secs_f64() * 1000.0,
+                        items,
+                        run.busy.as_secs_f64() * 1000.0 / run.frame as f64,
+                        run.frame,
+                    );
+                    let _ = std::fs::write(path, report);
+                }
+                if run.state.load(Ordering::Relaxed) == 3 {
+                    std::process::exit(1);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+        #[cfg(debug_assertions)]
+        if script_due {
+            self.run_test_script(ctx);
+        }
+    }
+
+    /// Development only: drives the window through a list of steps so each state can be pictured.
+    #[cfg(debug_assertions)]
+    fn run_test_script(&mut self, ctx: &egui::Context) {
+        let script = std::env::var("WAYPOINT_SCRIPT").unwrap_or_default();
+        for step in script.split(',').filter(|s| !s.is_empty()) {
+            if let Some(text) = step.strip_prefix("filter:") {
+                let pane = self.pane_mut();
+                pane.filter = text.to_owned();
+                pane.filter_changed(ctx);
+            } else if let Some(zoom) = step.strip_prefix("zoom:") {
+                ctx.set_pixels_per_point(zoom.parse().unwrap_or(1.0));
+            } else if step == "Down" {
+                self.pane_mut().move_cursor(1, false);
+            } else if step == "ExtendDown" {
+                self.pane_mut().move_cursor(1, true);
+            } else if let Some(command) = crate::commands::COMMANDS.iter().find(|c| format!("{:?}", c.action) == step) {
+                self.run(command.action, ctx);
+            } else {
+                eprintln!("Unknown step in test script: {step}");
+            }
+        }
+    }
+
+    /// Text copied in a text box goes to the system clipboard from here.
+    fn forward_copied_text(&mut self, ctx: &egui::Context) {
+        let copied: Vec<String> = ctx.output_mut(|output| {
+            output
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) if text != CLIPBOARD_SEED => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for text in copied {
+            self.sh.copy_text(text);
+        }
+    }
+}
+
+fn default_quick_commands() -> Vec<String> {
+    [Action::NewFolder, Action::SplitRight, Action::ToggleInspector, Action::ToggleHidden, Action::Options]
+        .iter()
+        .map(|action| format!("{action:?}"))
+        .collect()
+}
+
+impl Shared {
+    pub fn take_panel_id(&mut self) -> u64 {
+        let id = self.next_panel_id;
+        self.next_panel_id += 1;
+        id
+    }
+}
+
+fn restore_node(node: &SavedNode, panels: &mut Vec<Panel>, sh: &mut Shared, ctx: &egui::Context) -> Node {
+    match node {
+        SavedNode::Panel(saved) => {
+            let id = sh.take_panel_id();
+            let usable = |dir: &&PathBuf| fsextra::is_virtual(dir) || dir.is_dir();
+            let mut tabs: Vec<Pane> = saved.tabs.iter().filter(usable).map(|dir| Pane::new(dir.clone(), ctx)).collect();
+            if tabs.is_empty() {
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));
+                tabs.push(Pane::new(home, ctx));
+            }
+            let active = saved.active.min(tabs.len() - 1);
+            panels.push(Panel { id, tabs, active, inspector: Inspector::new(saved.inspector) });
+            Node::Leaf(id)
+        }
+        SavedNode::Split { below, ratio, first, second } => Node::Split {
+            below: *below,
+            ratio: *ratio,
+            first: Box::new(restore_node(first, panels, sh, ctx)),
+            second: Box::new(restore_node(second, panels, sh, ctx)),
+        },
+    }
+}
+
+pub const SAVE_KEY: &str = "waypoint";
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let started = Instant::now();
+        let ctx = ui.ctx().clone();
+        self.poll_everything(&ctx);
+        self.sync_watcher(&ctx);
+        self.handle_keys(&ctx);
+        self.apply_requests(&ctx);
+        ui::draw(self, ui);
+        self.finish_rename(&ctx);
+        self.apply_requests(&ctx);
+        self.forward_copied_text(&ctx);
+        self.run_screenshot(&ctx, started);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.screenshot.is_some() {
+            return;
+        }
+        let sh = &self.sh;
+        let saved = Saved {
+            settings: Some(sh.settings.clone()),
+            session: Some(self.snapshot_layout()),
+            layouts: sh.layouts.clone(),
+            bookmarks: sh.bookmarks.clone(),
+            recents: if sh.settings.store_recents == StoreRecents::Always { sh.recents.clone() } else { Vec::new() },
+            default_view: Some(sh.default_view.clone()),
+            folder_views: sh.folder_views.clone(),
+            keys: sh.keymap.overrides.clone(),
+            quick_commands: sh.quick_commands.clone(),
+            collapsed_sections: sh.collapsed_sections.iter().cloned().collect(),
+            menu_pins: sh.menu_pins.clone(),
+            shares: sh.shares.clone(),
+        };
+        eframe::set_value(storage, SAVE_KEY, &saved);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(debug_assertions)]
+        if let Some(drive) = &mut self.test_drive {
+            drive.feed(raw_input);
+        }
+        for event in &mut raw_input.events {
+            match event {
+                // Text boxes get what's really on the system clipboard.
+                egui::Event::Paste(text) => {
+                    *text = self.sh.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
+                }
+                egui::Event::MouseWheel { delta, .. } if self.sh.settings.reverse_scroll => *delta = -*delta,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn save_png(target: &Path, picture: &egui::ColorImage) -> Result<(), String> {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let rgba: Vec<u8> = picture.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let [width, height] = picture.size;
+    let buffer = image::RgbaImage::from_raw(width as u32, height as u32, rgba).ok_or("bad picture size")?;
+    buffer.save_with_format(target, image::ImageFormat::Png).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaves(node: &Node) -> Vec<u64> {
+        let mut out = Vec::new();
+        node.leaves(&mut out);
+        out
+    }
+
+    #[test]
+    fn panels_split_and_close_like_a_tree() {
+        let mut layout = Node::Leaf(1);
+        assert!(layout.split(1, 2, false));
+        assert!(layout.split(2, 3, true));
+        assert_eq!(leaves(&layout), [1, 2, 3]);
+
+        assert!(layout.remove(2));
+        assert_eq!(leaves(&layout), [1, 3]);
+        assert!(layout.remove(1));
+        assert_eq!(leaves(&layout), [3]);
+        assert!(!layout.remove(3), "the last panel stays");
+    }
+
+    #[test]
+    fn evening_panels_gives_each_the_same_space() {
+        let mut layout = Node::Leaf(1);
+        layout.split(1, 2, false);
+        layout.split(2, 3, false);
+        layout.even();
+        let Node::Split { ratio, second, .. } = &layout else { panic!() };
+        assert!((ratio - 1.0 / 3.0).abs() < 0.001);
+        let Node::Split { ratio: inner, .. } = &**second else { panic!() };
+        assert!((inner - 0.5).abs() < 0.001);
+    }
+}

@@ -1,0 +1,342 @@
+//! Everything drawn on screen, one file per part of the window.
+
+mod bars;
+pub mod connect;
+pub mod settings_page;
+mod context_menu;
+mod files;
+mod inspector;
+mod options;
+mod overlays;
+mod sidebar;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use eframe::egui::{
+    pos2, text::LayoutJob, text::TextWrapping, vec2, AsIdSalt, Button, CentralPanel, Color32, CursorIcon, FontId, Frame,
+    Galley, Id, Margin, Panel as EguiPanel, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder,
+};
+use eframe::egui::Layout;
+
+use crate::app::{Action, App, DropHow, Node, Panel, Request, Shared};
+use crate::settings::{InspectorSide, Settings};
+use crate::theme::{draw_icon, Icon, Palette};
+use crate::view::ViewMode;
+
+/// The height of a line of text in a row, before spacing.
+pub const ROW_LINE_H: f32 = 20.0;
+pub const GROUP_H: f32 = 30.0;
+const STATUS_H: f32 = 28.0;
+const SPLITTER: f32 = 5.0;
+
+#[derive(Clone)]
+pub(crate) struct DragPaths(pub Vec<PathBuf>);
+
+/// An id that means the same thing wherever it's used.
+pub fn gid(salt: impl AsIdSalt) -> Id {
+    Id::NULL.with(salt)
+}
+
+/// How tall one line of the list is in this view.
+pub fn row_height(settings: &Settings, mode: ViewMode, zoom: f32) -> f32 {
+    match mode {
+        ViewMode::Details | ViewMode::Tree | ViewMode::List => ROW_LINE_H + 2.0 * settings.spacing,
+        ViewMode::Medium | ViewMode::Large | ViewMode::Huge => {
+            // Older saves can hold a zoom from outside this view's stretch of the scale.
+            let zoom = if ViewMode::at_zoom(zoom) == mode { zoom } else { mode.zoom() };
+            match mode {
+                ViewMode::Medium => 118.0 + (zoom - 0.3) / 0.35 * (170.0 - 118.0),
+                ViewMode::Large => 170.0 + (zoom - 0.65) / 0.35 * (240.0 - 170.0),
+                _ => 240.0,
+            }
+        }
+    }
+}
+
+/// The folders directly inside a folder, sorted, for dropdowns and path completion.
+pub fn subfolders_of(dir: &Path) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut names: Vec<String> = read
+        .flatten()
+        .filter(|item| item.path().is_dir())
+        .map(|item| item.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort_by(|a, b| crate::fsops::natural_cmp(&a.to_lowercase(), &b.to_lowercase()));
+    names
+}
+
+pub fn draw(app: &mut App, ui: &mut Ui) {
+    let p = app.sh.palette;
+
+    EguiPanel::bottom("status")
+        .exact_size(STATUS_H)
+        .show_separator_line(false)
+        .frame(Frame::NONE.fill(p.bar).inner_margin(Margin::symmetric(10, 0)))
+        .show(ui, |ui| bars::status_bar(app, ui));
+    if app.sh.show_sidebar {
+        EguiPanel::left("sidebar")
+            .default_size(210.0)
+            .size_range(140.0..=420.0)
+            .frame(Frame::NONE.fill(p.side).inner_margin(Margin::symmetric(6, 8)))
+            .show(ui, |ui| sidebar::sidebar(app, ui));
+    }
+    CentralPanel::no_frame().show(ui, |ui| {
+        let rect = ui.max_rect();
+        let App { panels, layout, sh, .. } = app;
+        sh.panel_rects.clear();
+        draw_node(ui, layout, panels, sh, rect);
+    });
+
+    overlays::drag_ghost(app, ui);
+    overlays::modal(app, ui);
+}
+
+fn draw_node(ui: &mut Ui, node: &mut Node, panels: &mut [Panel], sh: &mut Shared, rect: Rect) {
+    match node {
+        Node::Leaf(id) => {
+            let id = *id;
+            if let Some(panel) = panels.iter_mut().find(|panel| panel.id == id) {
+                sh.panel_rects.insert(id, rect);
+                let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel", id)).layout(Layout::top_down(eframe::egui::Align::LEFT)));
+                child.set_clip_rect(rect.intersect(ui.clip_rect()));
+                draw_panel(&mut child, panel, sh, rect);
+            }
+        }
+        Node::Split { below, ratio, first, second } => {
+            let (a, bar, b) = if *below {
+                let middle = rect.top() + rect.height() * *ratio;
+                (
+                    Rect::from_min_max(rect.min, pos2(rect.right(), middle - SPLITTER / 2.0)),
+                    Rect::from_min_max(pos2(rect.left(), middle - SPLITTER / 2.0), pos2(rect.right(), middle + SPLITTER / 2.0)),
+                    Rect::from_min_max(pos2(rect.left(), middle + SPLITTER / 2.0), rect.max),
+                )
+            } else {
+                let middle = rect.left() + rect.width() * *ratio;
+                (
+                    Rect::from_min_max(rect.min, pos2(middle - SPLITTER / 2.0, rect.bottom())),
+                    Rect::from_min_max(pos2(middle - SPLITTER / 2.0, rect.top()), pos2(middle + SPLITTER / 2.0, rect.bottom())),
+                    Rect::from_min_max(pos2(middle + SPLITTER / 2.0, rect.top()), rect.max),
+                )
+            };
+            draw_node(ui, first, panels, sh, a);
+            draw_node(ui, second, panels, sh, b);
+
+            ui.painter().rect_filled(bar, 0.0, sh.palette.side);
+            let handle = ui.interact(bar, gid(("splitter", rect.min.x.to_bits(), rect.min.y.to_bits(), *below)), Sense::drag());
+            if handle.hovered() || handle.dragged() {
+                ui.ctx().set_cursor_icon(if *below { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
+                ui.painter().rect_filled(bar, 0.0, sh.palette.accent.gamma_multiply(0.5));
+            }
+            if handle.dragged() {
+                if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                    let wanted = if *below { (pointer.y - rect.top()) / rect.height() } else { (pointer.x - rect.left()) / rect.width() };
+                    *ratio = wanted.clamp(0.1, 0.9);
+                }
+            }
+        }
+    }
+}
+
+/// Lets the bare parts of the top of the window move it, since a Mac's title bar is hidden behind them.
+pub(crate) fn window_drag_area(ui: &Ui, response: &Response) {
+    if !crate::theme::mac_window() {
+        return;
+    }
+    if response.drag_started_by(eframe::egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(eframe::egui::ViewportCommand::StartDrag);
+    }
+    if response.double_clicked() {
+        let zoomed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(eframe::egui::ViewportCommand::Maximized(!zoomed));
+    }
+}
+
+fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
+    let p = sh.palette;
+    let is_active = sh.active_panel == panel.id;
+    if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(rect) && sh.modal.is_none() {
+        sh.active_panel = panel.id;
+    }
+
+    let tabs_rect = Rect::from_min_size(rect.min, vec2(rect.width(), bars::TAB_BAR_H));
+    let nav_rect = Rect::from_min_size(tabs_rect.left_bottom(), vec2(rect.width(), bars::NAV_BAR_H));
+    let body = Rect::from_min_max(nav_rect.left_bottom(), rect.max);
+    bars::tab_strip(ui, panel, sh, tabs_rect);
+    bars::nav_bar(ui, panel, sh, nav_rect);
+
+    let (list_rect, inspector_rect) = split_for_inspector(ui, panel, sh, body);
+    let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect).id_salt(("pane", panel.pane().uid)).layout(Layout::top_down(eframe::egui::Align::LEFT)));
+    list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+    files::draw_pane(&mut list_ui, panel.pane_mut(), sh, is_active);
+
+    if let Some(area) = inspector_rect {
+        let mut inspector_ui = ui.new_child(UiBuilder::new().max_rect(area).id_salt(("inspector", panel.id)).layout(Layout::top_down(eframe::egui::Align::LEFT)));
+        inspector_ui.set_clip_rect(area.intersect(ui.clip_rect()));
+        inspector::draw(&mut inspector_ui, panel, sh, area);
+    }
+
+    // With several panels, the one in use stands out.
+    if !is_active && sh.panel_rects.len() > 1 && sh.settings.inactive_opacity < 100.0 {
+        let veil = p.list.gamma_multiply(1.0 - sh.settings.inactive_opacity / 100.0);
+        ui.painter().rect_filled(body, 0.0, veil);
+    }
+    if is_active && sh.panel_rects.len() > 1 {
+        let line = Rect::from_min_size(rect.min, vec2(rect.width(), 2.0));
+        ui.painter().rect_filled(line, 0.0, p.accent);
+    }
+}
+
+/// Divides the panel's body between the list and the inspector, which can be dragged to resize.
+fn split_for_inspector(ui: &mut Ui, panel: &mut Panel, sh: &Shared, body: Rect) -> (Rect, Option<Rect>) {
+    if !panel.inspector.open {
+        return (body, None);
+    }
+    let side = panel.inspector.side.unwrap_or(sh.settings.inspector_side);
+    let to_right = match side {
+        InspectorSide::Right => true,
+        InspectorSide::Below => false,
+        InspectorSide::Auto => body.width() > body.height() * 1.15,
+    };
+    let limit = if to_right { body.width() } else { body.height() };
+    let size = panel.inspector.size.clamp(120.0, (limit - 120.0).max(120.0));
+    let (list, inspector, bar) = if to_right {
+        let edge = body.right() - size;
+        (
+            Rect::from_min_max(body.min, pos2(edge, body.bottom())),
+            Rect::from_min_max(pos2(edge, body.top()), body.max),
+            Rect::from_min_max(pos2(edge - SPLITTER / 2.0, body.top()), pos2(edge + SPLITTER / 2.0, body.bottom())),
+        )
+    } else {
+        let edge = body.bottom() - size;
+        (
+            Rect::from_min_max(body.min, pos2(body.right(), edge)),
+            Rect::from_min_max(pos2(body.left(), edge), body.max),
+            Rect::from_min_max(pos2(body.left(), edge - SPLITTER / 2.0), pos2(body.right(), edge + SPLITTER / 2.0)),
+        )
+    };
+    let handle = ui.interact(bar, gid(("inspector-edge", panel.id)), Sense::drag());
+    if handle.hovered() || handle.dragged() {
+        ui.ctx().set_cursor_icon(if to_right { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
+    }
+    if handle.dragged() {
+        panel.inspector.size -= if to_right { handle.drag_delta().x } else { handle.drag_delta().y };
+    }
+    (list, Some(inspector))
+}
+
+// ------------------------------------------------------------------------------------------------
+// Small building blocks shared by every part
+
+pub(crate) fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str, enabled: bool, active: bool) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    if active {
+        ui.painter().rect_filled(rect, p.radius, p.selected);
+    } else if enabled && response.hovered() {
+        ui.painter().rect_filled(rect, p.radius, p.hover);
+    }
+    let color = if !enabled {
+        p.faint
+    } else if active {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.dim
+    };
+    draw_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, color);
+    response.on_hover_text(tip)
+}
+
+pub(crate) fn small_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str, active: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, p.radius, p.hover);
+    }
+    let color = if active { p.accent } else { p.dim };
+    draw_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), icon, color);
+    response.on_hover_text(tip)
+}
+
+pub(crate) fn tip_for(sh: &Shared, label: &str, action: Action) -> String {
+    match sh.keymap.label_for(action) {
+        keys if keys.is_empty() => label.to_owned(),
+        keys => format!("{label}  ({keys})"),
+    }
+}
+
+pub(crate) fn text_galley(ui: &Ui, text: &str, size: f32, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::single_section(
+        text.to_owned(),
+        TextFormat { font_id: FontId::proportional(size), color, ..Default::default() },
+    );
+    job.wrap = TextWrapping::truncate_at_width(width.max(1.0));
+    ui.painter().layout_job(job)
+}
+
+pub(crate) fn paint_centered_y(ui: &Ui, rect: Rect, x: f32, galley: Arc<Galley>) {
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(x, y), galley, Color32::PLACEHOLDER);
+}
+
+pub(crate) fn paint_right_y(ui: &Ui, rect: Rect, right: f32, galley: Arc<Galley>) {
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(right - galley.size().x, y), galley, Color32::PLACEHOLDER);
+}
+
+pub(crate) fn divider(ui: &Ui, from: Pos2, to: Pos2, p: &Palette) {
+    ui.painter().line_segment([from, to], Stroke::new(1.0, p.border));
+}
+
+/// A menu line that runs a command, showing its current key.
+/// A right-click, or Control and click on a Mac.
+pub(crate) fn menu_click(ui: &Ui, response: &Response) -> bool {
+    response.secondary_clicked() || (cfg!(target_os = "macos") && response.clicked() && ui.input(|i| i.modifiers.ctrl))
+}
+
+pub(crate) fn menu_item(ui: &mut Ui, sh: &mut Shared, label: &str, action: Action) {
+    let button = Button::new(label).shortcut_text(sh.keymap.label_for(action));
+    if ui.add(button).clicked() {
+        sh.pending.push(action);
+    }
+}
+
+pub(crate) fn check_item(ui: &mut Ui, sh: &mut Shared, label: &str, action: Action, on: bool) {
+    let button = Button::new(label).selected(on).shortcut_text(sh.keymap.label_for(action));
+    if ui.add(button).clicked() {
+        sh.pending.push(action);
+    }
+}
+
+/// Ctrl (Cmd on a Mac) copies; Alt makes a shortcut (on a Mac, Option copies and Cmd+Option links).
+pub(crate) fn drop_how(ui: &Ui) -> DropHow {
+    ui.input(|i| {
+        let m = i.modifiers;
+        if cfg!(target_os = "macos") {
+            if m.command && m.alt {
+                DropHow::Link
+            } else if m.alt {
+                DropHow::Copy
+            } else {
+                DropHow::Move
+            }
+        } else if m.alt {
+            DropHow::Link
+        } else if m.command {
+            DropHow::Copy
+        } else {
+            DropHow::Move
+        }
+    })
+}
+
+/// Highlights a spot when files are dragged over it, and accepts them when released.
+pub(crate) fn drop_target(ui: &Ui, response: &Response, dest: &Path, sh: &mut Shared, rect: Rect) {
+    if response.dnd_hover_payload::<DragPaths>().is_some() {
+        ui.painter().rect_stroke(rect, sh.palette.radius, Stroke::new(1.5, sh.palette.accent), StrokeKind::Inside);
+    }
+    if let Some(payload) = response.dnd_release_payload::<DragPaths>() {
+        sh.requests.push(Request::Drop { paths: payload.0.clone(), dest: dest.to_path_buf(), how: drop_how(ui) });
+    }
+}

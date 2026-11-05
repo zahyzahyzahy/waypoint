@@ -1,0 +1,545 @@
+//! The Settings window: pages down the side, and a search that looks through all of them.
+
+use std::sync::mpsc::{self, Receiver};
+
+use eframe::egui::{self, vec2, Align, Button, Color32, ComboBox, Key, Layout, Modifiers, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, Ui, Window};
+
+use super::gid;
+use crate::app::{Action, App, Modal, Request};
+use crate::commands::COMMANDS;
+use crate::fsops;
+use crate::network;
+use crate::settings::{CharacterKeys, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
+use crate::theme::{self, ACCENTS, CUSTOM_COLORS, SCHEMES};
+use crate::view::ViewMode;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Appearance,
+    Colours,
+    Sidebar,
+    Files,
+    Mouse,
+    Panels,
+    Shortcuts,
+    Network,
+    Data,
+}
+
+const PAGES: &[(Page, &str)] = &[
+    (Page::Appearance, "Appearance"),
+    (Page::Colours, "Colours"),
+    (Page::Sidebar, "Sidebar"),
+    (Page::Files, "Files and folders"),
+    (Page::Mouse, "Mouse and keyboard"),
+    (Page::Panels, "Panels and startup"),
+    (Page::Shortcuts, "Keyboard shortcuts"),
+    (Page::Network, "Shared folders"),
+    (Page::Data, "Data"),
+];
+
+pub struct SettingsState {
+    pub query: String,
+    pub page: Page,
+    fonts: Vec<theme::FontChoice>,
+    fonts_rx: Option<Receiver<Vec<theme::FontChoice>>>,
+    font_filter: String,
+    confirm_reset: bool,
+}
+
+impl SettingsState {
+    pub fn new(ctx: &egui::Context) -> SettingsState {
+        // Listing fonts means reading folders, so it stays off the drawing thread.
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(theme::list_fonts());
+            wake.request_repaint();
+        });
+        SettingsState { query: String::new(), page: Page::Appearance, fonts: Vec::new(), fonts_rx: Some(rx), font_filter: String::new(), confirm_reset: false }
+    }
+}
+
+/// What the settings changed, carried out once drawing has finished.
+#[derive(Default)]
+struct Effects {
+    restyle: bool,
+    relist: bool,
+    fonts: bool,
+}
+
+fn visible(query: &str, label: &str) -> bool {
+    query.is_empty() || fsops::fuzzy_score(query, &label.to_lowercase()).is_some()
+}
+
+fn heading(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(text).size(12.0).strong().color(color));
+    ui.add_space(2.0);
+}
+
+/// One setting: its name and explanation on the left, its control on the right.
+fn row(ui: &mut Ui, query: &str, label: &str, tip: &str, dim: Color32, control: impl FnOnce(&mut Ui) -> bool) -> bool {
+    if !visible(query, label) {
+        return false;
+    }
+    let mut changed = false;
+    let width = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(width * 0.55);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(label);
+            if !tip.is_empty() {
+                ui.label(RichText::new(tip).size(11.5).color(dim));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            changed = control(ui);
+        });
+    });
+    ui.add_space(3.0);
+    changed
+}
+
+/// An on and off switch, the kind a Mac uses in its own settings.
+fn switch(ui: &mut Ui, on: &mut bool, accent: Color32, off: Color32) -> bool {
+    let size = vec2(34.0, 19.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let how_far = ui.ctx().animate_bool_responsive(response.id, *on);
+    let radius = rect.height() / 2.0;
+    let track = if *on { accent } else { off };
+    ui.painter().rect_filled(rect, radius, track);
+    let x = egui::lerp(rect.left() + radius..=rect.right() - radius, how_far);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), radius - 2.0, Color32::WHITE);
+    response.changed()
+}
+
+/// Changing the interface's size while dragging would move the slider out from under the pointer,
+/// so the new size waits until the slider is let go.
+fn sized_slider(ui: &mut Ui, slider: Slider) -> bool {
+    let response = ui.add(slider);
+    (response.changed() && !response.dragged()) || response.drag_stopped()
+}
+
+struct Cx<'a> {
+    query: &'a str,
+    dim: Color32,
+    accent: Color32,
+    off: Color32,
+}
+
+impl Cx<'_> {
+    fn toggle(&self, ui: &mut Ui, label: &str, tip: &str, value: &mut bool) -> bool {
+        let (accent, off) = (self.accent, self.off);
+        row(ui, self.query, label, tip, self.dim, |ui| switch(ui, value, accent, off))
+    }
+
+    fn choice<T: PartialEq + Copy>(&self, ui: &mut Ui, label: &str, tip: &str, value: &mut T, options: &[(T, &str)]) -> bool {
+        row(ui, self.query, label, tip, self.dim, |ui| {
+            let mut changed = false;
+            let shown = options.iter().find(|(option, _)| option == value).map_or("", |(_, name)| *name);
+            ComboBox::from_id_salt(label).selected_text(shown).width(190.0).show_ui(ui, |ui| {
+                for (option, name) in options {
+                    changed |= ui.selectable_value(value, *option, *name).changed();
+                }
+            });
+            changed
+        })
+    }
+
+    fn scheme(&self, ui: &mut Ui, label: &str, tip: &str, value: &mut String) -> bool {
+        row(ui, self.query, label, tip, self.dim, |ui| {
+            let mut changed = false;
+            ComboBox::from_id_salt(label).selected_text(value.as_str()).width(190.0).show_ui(ui, |ui| {
+                for name in SCHEMES {
+                    if ui.selectable_label(value == name, *name).clicked() {
+                        (*name).clone_into(value);
+                        changed = true;
+                    }
+                }
+            });
+            changed
+        })
+    }
+
+    fn font(&self, ui: &mut Ui, label: &str, tip: &str, value: &mut String, fonts: &[theme::FontChoice], filter: &mut String) -> bool {
+        row(ui, self.query, label, tip, self.dim, |ui| {
+            let mut changed = false;
+            let shown = fonts.iter().find(|font| font.path == *value).map_or(if value.is_empty() { "System font" } else { "Chosen font" }, |font| font.name.as_str());
+            ComboBox::from_id_salt(label).selected_text(shown).width(190.0).height(320.0).show_ui(ui, |ui| {
+                ui.add(TextEdit::singleline(filter).hint_text("Filter fonts…").desired_width(170.0));
+                if ui.selectable_label(value.is_empty(), "System font").clicked() {
+                    value.clear();
+                    changed = true;
+                }
+                let needle = filter.trim().to_lowercase();
+                for font in fonts.iter().filter(|font| fsops::fuzzy_score(&needle, &font.name.to_lowercase()).is_some()) {
+                    if ui.selectable_label(*value == font.path, font.name.as_str()).clicked() {
+                        value.clone_from(&font.path);
+                        changed = true;
+                    }
+                }
+            });
+            changed
+        })
+    }
+}
+
+fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx: &mut Effects) {
+    let view = app.pane().view_settings.clone();
+    let s = &mut app.sh.settings;
+    heading(ui, "Theme", cx.accent);
+    fx.restyle |= cx.toggle(ui, "Follow the system's light or dark", "Changes scheme when the system does.", &mut s.follow_system_theme);
+    fx.restyle |= cx.scheme(ui, "Colour scheme", "Used when not following the system.", &mut s.scheme);
+    fx.restyle |= cx.scheme(ui, "Scheme when the system is light", "", &mut s.light_scheme);
+    fx.restyle |= cx.scheme(ui, "Scheme when the system is dark", "", &mut s.dark_scheme);
+    let picked = row(ui, cx.query, "Accent colour", "Colours selections and highlights.", cx.dim, |ui| {
+        let mut changed = false;
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (name, hex) in ACCENTS.iter().rev() {
+            let color = theme::rgb(*hex);
+            let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            ui.painter().circle_filled(rect.center(), 8.0, color);
+            if s.custom_colors.get("Accent") == Some(&[color.r(), color.g(), color.b()]) {
+                ui.painter().circle_stroke(rect.center(), 9.0, Stroke::new(1.5, cx.dim));
+            }
+            if response.on_hover_text(*name).clicked() {
+                let selection = color.gamma_multiply(0.85);
+                s.custom_colors.insert("Accent".to_owned(), [color.r(), color.g(), color.b()]);
+                s.custom_colors.insert("Selection".to_owned(), [selection.r(), selection.g(), selection.b()]);
+                changed = true;
+            }
+        }
+        changed
+    });
+    fx.restyle |= picked;
+
+    heading(ui, "Zoom and size", cx.accent);
+    fx.restyle |= row(ui, cx.query, "Interface zoom", "Makes everything in the window bigger or smaller.", cx.dim, |ui| {
+        sized_slider(ui, Slider::new(&mut s.ui_zoom, UI_ZOOM_RANGE).step_by(5.0).suffix("%"))
+    });
+    fx.restyle |= row(ui, cx.query, "Font size", "In points.", cx.dim, |ui| sized_slider(ui, Slider::new(&mut s.font_size, FONT_SIZE_RANGE).step_by(1.0)));
+    row(ui, cx.query, "Space between rows", "", cx.dim, |ui| ui.add(Slider::new(&mut s.spacing, SPACING_RANGE).step_by(1.0)).changed());
+    let mut zoom = view.content_zoom;
+    let mut zoom_changed = false;
+    row(ui, cx.query, "Zoom in this folder", "From details at 0% to extra large icons at 100%.", cx.dim, |ui| {
+        zoom_changed = ui.add(Slider::new(&mut zoom, 0.0..=1.0).custom_formatter(|value, _| format!("{:.0}%", value * 100.0))).changed();
+        zoom_changed
+    });
+    if zoom_changed {
+        app.sh.requests.push(Request::ContentZoom(zoom));
+    }
+    let s = &mut app.sh.settings;
+
+    heading(ui, "Fonts", cx.accent);
+    fx.fonts |= cx.font(ui, "Interface font", "", &mut s.ui_font, &state.fonts, &mut state.font_filter);
+    fx.fonts |= cx.font(ui, "Text preview font", "Used for text in the inspector.", &mut s.mono_font, &state.fonts, &mut state.font_filter);
+    row(ui, cx.query, "Text preview size", "In points.", cx.dim, |ui| ui.add(Slider::new(&mut s.inspector_font, FONT_SIZE_RANGE).step_by(1.0)).changed());
+
+    heading(ui, "Details", cx.accent);
+    fx.restyle |= cx.toggle(ui, "Round corners", "Rounds buttons, pop-ups and selections.", &mut s.round_corners);
+    fx.restyle |= cx.toggle(ui, "Animations", "Small movements when things open.", &mut s.animations);
+    fx.restyle |= cx.toggle(ui, "Tooltips", "Explains buttons when you point at them.", &mut s.tooltips);
+    cx.toggle(ui, "Alternating row colours", "Shades every other row.", &mut s.alternating_rows);
+    row(ui, cx.query, "Inactive panel opacity", "How clearly panels you aren't using show.", cx.dim, |ui| ui.add(Slider::new(&mut s.inactive_opacity, 0.0..=100.0).step_by(1.0).suffix("%")).changed());
+}
+
+fn colours_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
+    heading(ui, "Colours", cx.accent);
+    let mut current = app.sh.palette;
+    for name in CUSTOM_COLORS {
+        let color = theme::color_of(&mut current, name).unwrap_or(Color32::WHITE);
+        fx.restyle |= row(ui, cx.query, name, "", cx.dim, |ui| {
+            let mut color = color;
+            let changed = ui.color_edit_button_srgba(&mut color).changed();
+            if changed {
+                app.sh.settings.custom_colors.insert((*name).to_owned(), [color.r(), color.g(), color.b()]);
+            }
+            changed
+        });
+    }
+    if visible(cx.query, "Back to the scheme's own colours") {
+        ui.add_space(6.0);
+        if ui.button("Back to the scheme's own colours").clicked() {
+            app.sh.settings.custom_colors.clear();
+            fx.restyle = true;
+        }
+    }
+}
+
+fn sidebar_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    heading(ui, "Sidebar", cx.accent);
+    cx.toggle(ui, "Show the sidebar", "", &mut app.sh.show_sidebar);
+    for section in SIDEBAR_SECTIONS {
+        let hidden = app.sh.settings.hidden_sections.iter().any(|name| name == section);
+        let mut on = !hidden;
+        if cx.toggle(ui, &format!("Show {section}"), "", &mut on) {
+            if on {
+                app.sh.settings.hidden_sections.retain(|name| name != section);
+            } else {
+                app.sh.settings.hidden_sections.push((*section).to_owned());
+            }
+        }
+    }
+}
+
+fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
+    let s = &mut app.sh.settings;
+    heading(ui, "Showing files", cx.accent);
+    cx.toggle(ui, "Show file extensions", "Shows .txt, .png and so on.", &mut s.show_extension);
+    fx.relist |= cx.toggle(ui, "Show hidden files", "Files marked hidden, and dot files.", &mut s.show_hidden);
+    fx.relist |= cx.toggle(ui, "Show system files", "Files the system marks as its own.", &mut s.show_system);
+    cx.toggle(ui, "Thumbnails", "Small previews of pictures in icon views.", &mut s.thumbnails);
+    cx.toggle(ui, "Thumbnails on network drives", "Slower, because each picture has to be fetched.", &mut s.thumbnails_network);
+    cx.toggle(ui, "Compact paths", "Starts paths at your home folder.", &mut s.compact_paths);
+    cx.toggle(ui, "Path trail", "Keeps subfolders you visited in the path bar.", &mut s.breadcrumb_trail);
+
+    heading(ui, "Folder sizes", cx.accent);
+    fx.relist |= cx.toggle(ui, "Calculate folder sizes", "Adds up each folder in the background.", &mut s.folder_sizes);
+    fx.relist |= cx.toggle(ui, "On hard disks", "Slower on spinning disks.", &mut s.folder_sizes_hard_disk);
+    fx.relist |= cx.toggle(ui, "On network drives", "Slower over a network.", &mut s.folder_sizes_network);
+
+    heading(ui, "Recent items", cx.accent);
+    cx.choice(ui, "Remember recent paths", "", &mut s.store_recents, &[(StoreRecents::Always, "Always"), (StoreRecents::ThisRun, "Until I close the app"), (StoreRecents::Off, "Never")]);
+    cx.toggle(ui, "Mark recently used items", "A dot beside things you used lately.", &mut s.highlight_recents);
+    fx.relist |= cx.toggle(ui, "Sort recently used items to the top", "", &mut s.sort_recents);
+}
+
+fn mouse_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    let s = &mut app.sh.settings;
+    heading(ui, "Mouse", cx.accent);
+    cx.toggle(ui, "Selection boxes", "A tick box on each item for selecting several.", &mut s.selection_boxes);
+    cx.toggle(ui, "Open with a single click", "One click opens instead of two.", &mut s.single_click);
+    cx.toggle(ui, "Single click for folders only", "Files still take two clicks.", &mut s.single_click_folders_only);
+    cx.toggle(ui, "Select by pointing", "Items are selected as the pointer passes over them.", &mut s.hover_select);
+    cx.toggle(ui, "Underline on pointing", "Underlines the name under the pointer.", &mut s.underline_hover);
+    cx.toggle(ui, "Double-click empty space to go up", "Goes to the parent folder.", &mut s.double_click_parent);
+    cx.toggle(ui, "Scroll past the last item", "Leaves room at the end of a list.", &mut s.scroll_past_end);
+    cx.toggle(ui, "Reverse scroll direction", "", &mut s.reverse_scroll);
+
+    heading(ui, "Keyboard", cx.accent);
+    cx.choice(ui, "When typing letters", "", &mut s.character_keys, &[(CharacterKeys::Filter, "Filter the folder"), (CharacterKeys::Jump, "Jump to the typed name"), (CharacterKeys::Hotkeys, "Use them as shortcuts")]);
+    if cfg!(target_os = "macos") {
+        cx.toggle(ui, "Space bar opens Quick Look", "Turn off to have it open the inspector instead.", &mut s.space_quick_look);
+    }
+}
+
+fn panels_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    let layouts: Vec<String> = app.sh.layouts.iter().map(|(name, _)| name.clone()).collect();
+    let s = &mut app.sh.settings;
+    heading(ui, "Panels", cx.accent);
+    cx.choice(ui, "Inspector position", "", &mut s.inspector_side, &[(InspectorSide::Auto, "Automatic"), (InspectorSide::Right, "On the right"), (InspectorSide::Below, "Below")]);
+    cx.choice(ui, "New tabs show", "", &mut s.new_tab, &[(NewTabPlace::Current, "The current folder"), (NewTabPlace::Home, "Home"), (NewTabPlace::Computer, "All drives")]);
+
+    heading(ui, "Startup", cx.accent);
+    row(ui, cx.query, "On startup open", "", cx.dim, |ui| {
+        let shown = match &s.startup {
+            Startup::LastSession => "Where I left off".to_owned(),
+            Startup::Home => "Home".to_owned(),
+            Startup::Computer => "All drives".to_owned(),
+            Startup::Layout(name) => format!("Layout: {name}"),
+        };
+        ComboBox::from_id_salt("startup").selected_text(shown).width(190.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.startup, Startup::LastSession, "Where I left off");
+            ui.selectable_value(&mut s.startup, Startup::Home, "Home");
+            ui.selectable_value(&mut s.startup, Startup::Computer, "All drives");
+            for name in &layouts {
+                ui.selectable_value(&mut s.startup, Startup::Layout(name.clone()), format!("Layout: {name}"));
+            }
+        });
+        false
+    });
+}
+
+fn shortcuts_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    heading(ui, "Keyboard shortcuts", cx.accent);
+    if visible(cx.query, "Change keyboard shortcuts") {
+        if ui.button("Change a shortcut…").clicked() {
+            app.sh.pending.push(Action::Commands);
+        }
+        ui.label(RichText::new("Opens the list of commands, where any key can be reassigned.").size(11.5).color(cx.dim));
+        ui.add_space(6.0);
+    }
+    let mut last_group = "";
+    for command in COMMANDS {
+        let keys = app.sh.keymap.labels_for(command.action);
+        if keys.is_empty() || !visible(cx.query, command.label) {
+            continue;
+        }
+        if command.group != last_group {
+            last_group = command.group;
+            ui.add_space(6.0);
+            ui.label(RichText::new(command.group).size(11.5).strong().color(cx.dim));
+        }
+        ui.horizontal(|ui| {
+            ui.label(command.label);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(keys.join("    ")).size(12.0).color(cx.dim));
+            });
+        });
+    }
+}
+
+fn network_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    heading(ui, "Shared folders", cx.accent);
+    if visible(cx.query, "Connect to a shared folder") && ui.button("Connect to a shared folder…").clicked() {
+        app.sh.pending.push(Action::ConnectShare);
+    }
+    ui.add_space(4.0);
+    for share in app.sh.shares.clone() {
+        if !visible(cx.query, &share.address) {
+            continue;
+        }
+        ui.horizontal(|ui| {
+            ui.label(network::parse_address(&share.address).map_or_else(|_| share.address.clone(), |address| address.label()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Remove").clicked() {
+                    app.sh.requests.push(Request::ForgetShare(share.address.clone()));
+                }
+            });
+        });
+    }
+}
+
+fn data_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx: &mut Effects) {
+    heading(ui, "Remembered things", cx.accent);
+    if visible(cx.query, "Clear forget remembered data") {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Clear recent paths").clicked() {
+                app.sh.pending.push(Action::ClearRecents);
+            }
+            if ui.button("Clear bookmarks").clicked() {
+                app.sh.pending.push(Action::ClearBookmarks);
+            }
+            if ui.button("Forget saved folder views").clicked() {
+                app.sh.pending.push(Action::ClearFolderViews);
+            }
+        });
+    }
+    heading(ui, "Start over", cx.accent);
+    if visible(cx.query, "Reset all settings to defaults") {
+        if state.confirm_reset {
+            ui.label("This puts every setting back as it was at first. Bookmarks and layouts stay.");
+            ui.horizontal(|ui| {
+                if ui.button("Reset all settings").clicked() {
+                    app.sh.settings = Settings::default();
+                    fx.restyle = true;
+                    fx.fonts = true;
+                    fx.relist = true;
+                    state.confirm_reset = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    state.confirm_reset = false;
+                }
+            });
+        } else if ui.button("Reset all settings…").clicked() {
+            state.confirm_reset = true;
+        }
+    }
+}
+
+fn draw_page(page: Page, app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx: &mut Effects) {
+    match page {
+        Page::Appearance => appearance_page(app, ui, cx, state, fx),
+        Page::Colours => colours_page(app, ui, cx, fx),
+        Page::Sidebar => sidebar_page(app, ui, cx),
+        Page::Files => files_page(app, ui, cx, fx),
+        Page::Mouse => mouse_page(app, ui, cx),
+        Page::Panels => panels_page(app, ui, cx),
+        Page::Shortcuts => shortcuts_page(app, ui, cx),
+        Page::Network => network_page(app, ui, cx),
+        Page::Data => data_page(app, ui, cx, state, fx),
+    }
+}
+
+pub fn settings_window(app: &mut App, ui: &mut Ui, mut state: SettingsState) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    if let Some(rx) = &state.fonts_rx {
+        if let Ok(fonts) = rx.try_recv() {
+            state.fonts = fonts;
+            state.fonts_rx = None;
+        }
+    }
+    let p = app.sh.palette;
+    let screen = ctx.content_rect();
+    let size = vec2(760.0_f32.min(screen.width() - 40.0), 580.0_f32.min(screen.height() - 60.0));
+    let needle = state.query.trim().to_lowercase();
+    let mut open = true;
+    let mut fx = Effects::default();
+
+    Window::new("Settings")
+        .id(gid("settings"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(screen.center() - size / 2.0)
+        .fixed_size(size)
+        .show(&ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(170.0);
+                    ui.add(TextEdit::singleline(&mut state.query).hint_text("Search settings…").desired_width(166.0));
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (page, label) in PAGES {
+                        let selected = needle.is_empty() && state.page == *page;
+                        let button = Button::new(*label).selected(selected).frame(selected).min_size(vec2(166.0, 26.0));
+                        if ui.add(button).clicked() {
+                            state.page = *page;
+                            state.query.clear();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    let cx = Cx { query: needle.as_str(), dim: p.dim, accent: p.accent, off: p.border };
+                    ScrollArea::vertical().id_salt("settings-page").auto_shrink(false).max_height(size.y).show(ui, |ui| {
+                        ui.set_width(ui.available_width() - 14.0);
+                        if needle.is_empty() {
+                            draw_page(state.page, app, ui, &cx, &mut state, &mut fx);
+                        } else {
+                            // A search looks through every page at once.
+                            for (page, _) in PAGES {
+                                draw_page(*page, app, ui, &cx, &mut state, &mut fx);
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+    if fx.restyle {
+        app.sh.style_dirty = true;
+    }
+    if fx.relist {
+        app.mark_all_views_dirty();
+    }
+    if fx.fonts {
+        theme::install_fonts(&ctx, &app.sh.settings);
+        app.sh.extra_fonts_requested = false;
+    }
+    let nothing_focused = ctx.memory(|m| m.focused().is_none());
+    let escape = nothing_focused && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    if !open || escape {
+        return None;
+    }
+    Some(Modal::Options(Box::new(state)))
+}
+
+/// A short name for the view, for the status bar.
+pub fn view_name(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Details => "Details",
+        ViewMode::Tree => "Tree",
+        ViewMode::List => "List",
+        ViewMode::Medium => "M icons",
+        ViewMode::Large => "L icons",
+        ViewMode::Huge => "XL icons",
+    }
+}

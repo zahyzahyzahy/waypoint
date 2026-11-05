@@ -1,0 +1,92 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod actions;
+mod app;
+mod commands;
+mod fsextra;
+mod fsops;
+mod keys;
+#[cfg(target_os = "macos")]
+mod macmenu;
+mod menu;
+mod network;
+mod pane;
+mod preview;
+#[cfg(target_os = "macos")]
+mod quicklook;
+mod settings;
+#[cfg(windows)]
+mod shellmenu;
+mod system;
+#[cfg(debug_assertions)]
+mod testdrive;
+mod theme;
+mod ui;
+mod view;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let mut options = app::Options { screenshot: None, start_dir: None };
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--screenshot" {
+            let Some(file) = args.next() else {
+                eprintln!("--screenshot needs a file name");
+                std::process::exit(2);
+            };
+            options.screenshot = Some(PathBuf::from(file));
+        } else if arg == "--export-icon" {
+            // Used by the Mac packaging script to make the app's icon.
+            let Some(file) = args.next() else {
+                eprintln!("--export-icon needs a file name");
+                std::process::exit(2);
+            };
+            let picture = image::RgbaImage::from_raw(1024, 1024, theme::make_icon(1024)).expect("icon size");
+            if let Err(error) = picture.save(&file) {
+                eprintln!("Couldn't save the icon: {error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        } else {
+            let path = PathBuf::from(arg);
+            if path.is_dir() {
+                options.start_dir = Some(path);
+            }
+        }
+    }
+
+    let taking_picture = options.screenshot.is_some();
+    if taking_picture {
+        // A picture run must always end, even if the window can never be drawn.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(120));
+            eprintln!("Gave up waiting for the window to draw");
+            std::process::exit(3);
+        });
+    }
+
+    let icon = egui::IconData { rgba: theme::make_icon(128), width: 128, height: 128 };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Waypoint")
+        .with_app_id("waypoint")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([640.0, 400.0])
+        .with_icon(icon);
+    // On a Mac the window's content runs up behind the title bar, as Finder's does.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    let native = eframe::NativeOptions {
+        viewport,
+        persist_window: !taking_picture,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Waypoint",
+        native,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, options)))),
+    )
+}

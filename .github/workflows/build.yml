@@ -1,0 +1,22 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the self-checks
+        run: cargo test --release
+      - name: Build the Mac app
+        run: sh build-macos.sh
+      - name: Pack the app
+        run: ditto -c -k --sequesterRsrc --keepParent Waypoint.app Waypoint-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Waypoint-mac
+          path: Waypoint-mac.zip

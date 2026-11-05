@@ -1,0 +1,324 @@
+//! Everything the person can change in Options, plus what's remembered between runs.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::pane::ViewSettings;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum CharacterKeys {
+    /// Letters start filtering the folder.
+    Filter,
+    /// Letters jump to the item whose name starts with them.
+    Jump,
+    /// Letters trigger whatever key they're assigned to.
+    Hotkeys,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum InspectorSide {
+    Auto,
+    Right,
+    Below,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Startup {
+    LastSession,
+    Home,
+    Computer,
+    Layout(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum NewTabPlace {
+    Current,
+    Home,
+    Computer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum StoreRecents {
+    Off,
+    ThisRun,
+    Always,
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// In points, 8 to 32.
+    pub font_size: f32,
+    /// Scales everything in the window, in percent.
+    pub ui_zoom: f32,
+    /// The font files chosen in Settings. Empty means the system's font.
+    pub ui_font: String,
+    pub mono_font: String,
+    /// Added above and below each row, 1 to 10.
+    pub spacing: f32,
+    pub animations: bool,
+    pub round_corners: bool,
+    pub follow_system_theme: bool,
+    pub scheme: String,
+    pub light_scheme: String,
+    pub dark_scheme: String,
+    pub custom_colors: HashMap<String, [u8; 3]>,
+    pub alternating_rows: bool,
+    /// How strongly a panel without focus shows through, in percent.
+    pub inactive_opacity: f32,
+    pub show_extension: bool,
+    pub compact_paths: bool,
+    pub breadcrumb_trail: bool,
+    pub show_hidden: bool,
+    pub show_system: bool,
+    pub thumbnails: bool,
+    pub thumbnails_network: bool,
+    pub store_recents: StoreRecents,
+    pub highlight_recents: bool,
+    pub sort_recents: bool,
+    pub tooltips: bool,
+    pub folder_sizes: bool,
+    pub folder_sizes_hard_disk: bool,
+    pub folder_sizes_network: bool,
+    pub selection_boxes: bool,
+    pub single_click: bool,
+    pub single_click_folders_only: bool,
+    pub hover_select: bool,
+    pub underline_hover: bool,
+    pub double_click_parent: bool,
+    pub scroll_past_end: bool,
+    pub reverse_scroll: bool,
+    pub character_keys: CharacterKeys,
+    /// On a Mac, whether the space bar opens Quick Look rather than the inspector.
+    pub space_quick_look: bool,
+    /// Sidebar sections turned off.
+    pub hidden_sections: Vec<String>,
+    /// Which round of default changes this person's settings have been through.
+    pub defaults_version: u32,
+    pub inspector_side: InspectorSide,
+    pub inspector_font: f32,
+    pub startup: Startup,
+    pub new_tab: NewTabPlace,
+}
+
+const IS_MAC: bool = cfg!(target_os = "macos");
+/// A Mac's text looks right a little larger: its usual interface size is 13 pixels, not 12.
+pub const DEFAULT_FONT_SIZE: f32 = if IS_MAC { 10.0 } else { 9.0 };
+const CURRENT_DEFAULTS: u32 = 1;
+pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
+pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Storage", "Network", "Places", "Recent", "Open tabs"];
+pub const DEFAULT_SPACING: f32 = 4.0;
+pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=32.0;
+pub const SPACING_RANGE: std::ops::RangeInclusive<f32> = 1.0..=10.0;
+
+impl Settings {
+    /// Gives settings saved by an older version the look newer ones start with.
+    pub fn bring_up_to_date(&mut self) {
+        if self.defaults_version < 1 && IS_MAC {
+            let fresh = Settings::default();
+            self.follow_system_theme = fresh.follow_system_theme;
+            self.scheme = fresh.scheme;
+            self.light_scheme = fresh.light_scheme;
+            self.dark_scheme = fresh.dark_scheme;
+            self.font_size = fresh.font_size;
+        }
+        self.defaults_version = CURRENT_DEFAULTS;
+    }
+
+    /// The interface is laid out for 13.5 point text, so this turns the chosen size into a scale.
+    pub fn ui_scale(&self) -> f32 {
+        self.font_size * 4.0 / 3.0 / 13.5 * self.ui_zoom / 100.0
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            font_size: DEFAULT_FONT_SIZE,
+            ui_zoom: 100.0,
+            ui_font: String::new(),
+            mono_font: String::new(),
+            spacing: DEFAULT_SPACING,
+            animations: true,
+            round_corners: true,
+            follow_system_theme: IS_MAC,
+            scheme: if IS_MAC { "Mac Dark" } else { "Harbor" }.to_owned(),
+            light_scheme: if IS_MAC { "Mac Light" } else { "Paper" }.to_owned(),
+            dark_scheme: if IS_MAC { "Mac Dark" } else { "Harbor" }.to_owned(),
+            custom_colors: HashMap::new(),
+            alternating_rows: true,
+            inactive_opacity: 60.0,
+            show_extension: true,
+            compact_paths: true,
+            breadcrumb_trail: true,
+            show_hidden: false,
+            show_system: false,
+            thumbnails: true,
+            thumbnails_network: false,
+            store_recents: StoreRecents::Always,
+            highlight_recents: false,
+            sort_recents: false,
+            tooltips: true,
+            folder_sizes: true,
+            folder_sizes_hard_disk: false,
+            folder_sizes_network: false,
+            selection_boxes: true,
+            single_click: false,
+            single_click_folders_only: false,
+            hover_select: false,
+            underline_hover: true,
+            double_click_parent: false,
+            scroll_past_end: false,
+            reverse_scroll: false,
+            character_keys: CharacterKeys::Filter,
+            space_quick_look: true,
+            hidden_sections: Vec::new(),
+            defaults_version: CURRENT_DEFAULTS,
+            inspector_side: InspectorSide::Auto,
+            inspector_font: 10.0,
+            startup: Startup::LastSession,
+            new_tab: NewTabPlace::Current,
+        }
+    }
+}
+
+/// A shared folder to offer in the sidebar. Its password is never kept.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SavedShare {
+    pub address: String,
+    pub user: String,
+}
+
+/// A view remembered for one folder, and optionally everything below it.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SavedView {
+    pub view: ViewSettings,
+    pub subfolders: bool,
+}
+
+/// One panel in a saved arrangement.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SavedPanel {
+    pub tabs: Vec<PathBuf>,
+    pub active: usize,
+    pub inspector: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum SavedNode {
+    Panel(SavedPanel),
+    Split { below: bool, ratio: f32, first: Box<SavedNode>, second: Box<SavedNode> },
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SavedLayout {
+    pub root: SavedNode,
+    pub sidebar: bool,
+    pub size: Option<[f32; 2]>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub settings: Option<Settings>,
+    pub session: Option<SavedLayout>,
+    pub layouts: Vec<(String, SavedLayout)>,
+    pub bookmarks: Vec<PathBuf>,
+    pub recents: Vec<PathBuf>,
+    pub default_view: Option<ViewSettings>,
+    pub folder_views: HashMap<PathBuf, SavedView>,
+    pub keys: HashMap<String, Vec<String>>,
+    pub quick_commands: Vec<String>,
+    pub collapsed_sections: Vec<String>,
+    pub menu_pins: Vec<String>,
+    pub shares: Vec<SavedShare>,
+}
+
+/// The saved view that applies to a folder: its own, or one a parent passes down.
+pub fn view_for<'a>(views: &'a HashMap<PathBuf, SavedView>, dir: &std::path::Path) -> Option<(&'a SavedView, bool)> {
+    if let Some(saved) = views.get(dir) {
+        return Some((saved, false));
+    }
+    dir.ancestors().skip(1).find_map(|parent| views.get(parent).filter(|saved| saved.subfolders).map(|saved| (saved, true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Everything saved goes through the same text format the app stores it in.
+    #[test]
+    fn saved_state_comes_back_the_same() {
+        let panel = |dir: &str| SavedNode::Panel(SavedPanel { tabs: vec![PathBuf::from(dir)], active: 0, inspector: true });
+        let layout = SavedLayout {
+            root: SavedNode::Split { below: true, ratio: 0.25, first: Box::new(panel("/a")), second: Box::new(panel("computer:")) },
+            sidebar: false,
+            size: Some([800.0, 600.0]),
+        };
+        let mut settings = Settings { startup: Startup::Layout("work".to_owned()), character_keys: CharacterKeys::Jump, ..Settings::default() };
+        settings.custom_colors.insert("Accent".to_owned(), [1, 2, 3]);
+        let mut saved = Saved {
+            settings: Some(settings.clone()),
+            session: Some(layout.clone()),
+            layouts: vec![("work".to_owned(), layout.clone())],
+            bookmarks: vec![PathBuf::from("/b")],
+            recents: vec![PathBuf::from("/c")],
+            default_view: Some(ViewSettings { content_zoom: 0.5, ..ViewSettings::default() }),
+            quick_commands: vec!["Rename".to_owned()],
+            collapsed_sections: vec!["Recent".to_owned()],
+            ..Saved::default()
+        };
+        saved.folder_views.insert(PathBuf::from("/d"), SavedView { view: ViewSettings::default(), subfolders: true });
+        saved.keys.insert("Rename".to_owned(), vec!["F9".to_owned()]);
+
+        let text = ron::ser::to_string(&saved).unwrap();
+        let back: Saved = ron::from_str(&text).unwrap();
+        assert_eq!(back.settings, Some(settings));
+        assert_eq!(back.session, Some(layout));
+        assert_eq!(back.layouts.len(), 1);
+        assert_eq!(back.bookmarks, saved.bookmarks);
+        assert_eq!(back.default_view.unwrap().content_zoom, 0.5);
+        assert!(back.folder_views[&PathBuf::from("/d")].subfolders);
+        assert_eq!(back.keys["Rename"], ["F9"]);
+    }
+
+    fn saved(subfolders: bool) -> SavedView {
+        SavedView { view: ViewSettings::default(), subfolders }
+    }
+
+    #[test]
+    fn interface_zoom_scales_on_top_of_the_font_size() {
+        let settings = Settings { font_size: 9.0, ui_zoom: 200.0, ..Settings::default() };
+        let plain = Settings { font_size: 9.0, ui_zoom: 100.0, ..Settings::default() };
+        assert!((settings.ui_scale() - plain.ui_scale() * 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn older_settings_are_brought_up_to_date_only_once() {
+        let mut settings = Settings { defaults_version: 0, ..Settings::default() };
+        settings.bring_up_to_date();
+        assert_eq!(settings.defaults_version, Settings::default().defaults_version);
+        settings.font_size = 20.0;
+        settings.bring_up_to_date();
+        assert_eq!(settings.font_size, 20.0);
+    }
+
+    #[test]
+    fn a_folder_uses_its_own_view_first_then_an_inherited_one() {
+        let mut views = HashMap::new();
+        views.insert(PathBuf::from("/a"), saved(true));
+        views.insert(PathBuf::from("/a/b"), saved(false));
+
+        assert!(matches!(view_for(&views, Path::new("/a/b")), Some((_, false))));
+        assert!(matches!(view_for(&views, Path::new("/a/c/d")), Some((_, true))));
+        assert!(view_for(&views, Path::new("/z")).is_none());
+    }
+
+    #[test]
+    fn a_view_saved_for_one_folder_only_is_not_passed_down() {
+        let mut views = HashMap::new();
+        views.insert(PathBuf::from("/a"), saved(false));
+        assert!(view_for(&views, Path::new("/a/b")).is_none());
+    }
+}

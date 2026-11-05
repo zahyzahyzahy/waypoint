@@ -1,0 +1,1291 @@
+//! Everything that touches the disk. No UI code lives here.
+
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Folder,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Document,
+    Code,
+    App,
+    Other,
+}
+
+pub struct Entry {
+    pub name: String,
+    pub lower: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_link: bool,
+    pub hidden: bool,
+    pub system: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub kind: Kind,
+    /// Folder relative to the search root; only set for deep search results.
+    pub location: Option<String>,
+    pub selected: bool,
+    /// How far below the listed folder this item sits in the tree view.
+    pub depth: u16,
+    /// Recently opened; can be highlighted and sorted to the top.
+    pub recent: bool,
+    pub stats: Option<crate::fsextra::DirStats>,
+    pub drive: Option<crate::fsextra::DriveInfo>,
+    pub trash: Option<crate::fsextra::TrashRef>,
+    pub deleted: Option<SystemTime>,
+    pub original: Option<String>,
+}
+
+impl Entry {
+    /// An item that isn't a plain file on disk, such as a drive or something in the trash.
+    pub fn virtual_item(name: String, path: PathBuf, is_dir: bool, kind: Kind) -> Entry {
+        Entry {
+            lower: name.to_lowercase(),
+            name,
+            path,
+            is_dir,
+            is_file: !is_dir,
+            is_link: false,
+            hidden: false,
+            system: false,
+            size: 0,
+            modified: None,
+            created: None,
+            accessed: None,
+            kind,
+            location: None,
+            selected: false,
+            depth: 0,
+            recent: false,
+            stats: None,
+            drive: None,
+            trash: None,
+            deleted: None,
+            original: None,
+        }
+    }
+
+    /// A folder's size is the total of what's inside it, once that's known.
+    pub fn effective_size(&self) -> u64 {
+        match (&self.stats, &self.drive) {
+            (_, Some(drive)) => drive.total,
+            (Some(stats), _) => stats.size,
+            _ => self.size,
+        }
+    }
+
+    pub fn item_count(&self) -> u64 {
+        self.stats.as_ref().map_or(0, |s| s.files + s.folders)
+    }
+
+    pub fn extension(&self) -> &str {
+        if self.is_dir {
+            ""
+        } else {
+            extension_of(&self.lower).unwrap_or("")
+        }
+    }
+
+    /// The name to show, without its extension if the person has hidden extensions.
+    pub fn shown_name(&self, show_extension: bool) -> &str {
+        if show_extension || self.is_dir {
+            return &self.name;
+        }
+        match self.name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => stem,
+            _ => &self.name,
+        }
+    }
+
+    pub(crate) fn build(name: String, path: PathBuf, link_meta: &fs::Metadata) -> Entry {
+        let is_link = link_meta.file_type().is_symlink();
+        // A link takes on the type of what it points to, so links to folders open as folders.
+        let target = if is_link { fs::metadata(&path).ok() } else { None };
+        let meta = target.as_ref().unwrap_or(link_meta);
+        let is_dir = meta.is_dir();
+        let lower = name.to_lowercase();
+        let kind = kind_of(&lower, is_dir);
+        Entry {
+            hidden: is_hidden(&name, link_meta),
+            system: is_system(link_meta),
+            size: if is_dir { 0 } else { meta.len() },
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            accessed: meta.accessed().ok(),
+            is_file: meta.is_file(),
+            is_dir,
+            is_link,
+            kind,
+            lower,
+            name,
+            path,
+            location: None,
+            selected: false,
+            depth: 0,
+            recent: false,
+            stats: None,
+            drive: None,
+            trash: None,
+            deleted: None,
+            original: None,
+        }
+    }
+
+    pub fn kind_label(&self) -> String {
+        match self.kind {
+            Kind::Folder => {
+                if is_package(&self.path) {
+                    "Application".into()
+                } else {
+                    "Folder".into()
+                }
+            }
+            _ => match extension_of(&self.name) {
+                Some(ext) => format!("{} file", ext.to_uppercase()),
+                None => "File".into(),
+            },
+        }
+    }
+}
+
+/// The text after the last dot, as long as the dot isn't the first character and only ASCII
+/// letters and digits follow it.
+fn extension_of(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(ext)
+}
+
+pub(crate) fn kind_of(lower: &str, is_dir: bool) -> Kind {
+    if is_dir {
+        return Kind::Folder;
+    }
+    let Some(ext) = extension_of(lower) else {
+        return Kind::Other;
+    };
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff" | "heic" | "ico" => Kind::Image,
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "wmv" => Kind::Video,
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "aiff" => Kind::Audio,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "dmg" | "iso" => Kind::Archive,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "rtf" | "odt" | "csv" | "pages"
+        | "numbers" | "key" => Kind::Document,
+        "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "js" | "ts" | "jsx" | "tsx" | "py" | "go" | "java" | "rb" | "php"
+        | "swift" | "kt" | "sh" | "ps1" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "lua" => {
+            Kind::Code
+        }
+        "exe" | "msi" | "app" | "pkg" | "bat" | "cmd" | "deb" | "rpm" | "appimage" => Kind::App,
+        _ => Kind::Other,
+    }
+}
+
+/// True for Mac bundles such as `Safari.app`, which are folders on disk but open as one thing.
+pub fn is_package(path: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+#[cfg(windows)]
+fn is_hidden(_name: &str, meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x2 != 0
+}
+
+#[cfg(target_os = "macos")]
+fn is_hidden(name: &str, meta: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const UF_HIDDEN: u32 = 0x8000;
+    name.starts_with('.') || meta.st_flags() & UF_HIDDEN != 0
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn is_hidden(name: &str, _meta: &fs::Metadata) -> bool {
+    name.starts_with('.')
+}
+
+#[cfg(windows)]
+fn is_system(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x4 != 0
+}
+
+#[cfg(not(windows))]
+fn is_system(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+// ------------------------------------------------------------------------------------------------
+// Listing
+
+pub enum ListMsg {
+    Batch(Vec<Entry>),
+    Done(Option<String>),
+}
+
+/// Reads a folder on its own thread, sending results in small batches so the first
+/// rows appear immediately. The thread stops once the receiver is dropped.
+pub fn spawn_list(dir: PathBuf, ctx: egui::Context) -> Receiver<ListMsg> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if crate::fsextra::list_virtual(&dir, &tx) {
+            ctx.request_repaint();
+            return;
+        }
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(err) => {
+                let _ = tx.send(ListMsg::Done(Some(describe_error(&err))));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let mut batch = Vec::with_capacity(512);
+        let mut last_send = Instant::now();
+        for item in read.flatten() {
+            let Ok(meta) = item.metadata() else { continue };
+            let name = item.file_name().to_string_lossy().into_owned();
+            batch.push(Entry::build(name, item.path(), &meta));
+            if batch.len() >= 512 && last_send.elapsed() >= Duration::from_millis(16) {
+                if tx.send(ListMsg::Batch(std::mem::take(&mut batch))).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                last_send = Instant::now();
+            }
+        }
+        let _ = tx.send(ListMsg::Batch(batch));
+        let _ = tx.send(ListMsg::Done(None));
+        ctx.request_repaint();
+    });
+    rx
+}
+
+pub const DEEP_SEARCH_LIMIT: usize = 100_000;
+
+/// Sets its flag when dropped, so abandoning a search also stops its thread.
+pub struct CancelOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Walks everything below `root` for names matching `query`. Links are not followed,
+/// which keeps a looping link from trapping the search.
+pub fn spawn_deep_search(root: PathBuf, query: String, ctx: egui::Context) -> (Receiver<ListMsg>, CancelOnDrop) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        let query = query.to_lowercase();
+        let mut queue = VecDeque::from([root.clone()]);
+        let mut batch = Vec::new();
+        let mut found = 0usize;
+        let mut last_send = Instant::now();
+        while let Some(dir) = queue.pop_front() {
+            let Ok(read) = fs::read_dir(&dir) else { continue };
+            for item in read.flatten() {
+                if stop.load(AtomicOrdering::Relaxed) {
+                    return;
+                }
+                let Ok(meta) = item.metadata() else { continue };
+                if meta.is_dir() {
+                    queue.push_back(item.path());
+                }
+                let name = item.file_name().to_string_lossy().into_owned();
+                if fuzzy_score(&query, &name.to_lowercase()).is_none() {
+                    continue;
+                }
+                let mut entry = Entry::build(name, item.path(), &meta);
+                let parent = dir.strip_prefix(&root).unwrap_or(&dir);
+                entry.location = Some(parent.to_string_lossy().into_owned());
+                batch.push(entry);
+                found += 1;
+                if found >= DEEP_SEARCH_LIMIT {
+                    let _ = tx.send(ListMsg::Batch(batch));
+                    let _ = tx.send(ListMsg::Done(None));
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            if !batch.is_empty() && last_send.elapsed() >= Duration::from_millis(50) {
+                if tx.send(ListMsg::Batch(std::mem::take(&mut batch))).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                last_send = Instant::now();
+            }
+        }
+        let _ = tx.send(ListMsg::Batch(batch));
+        let _ = tx.send(ListMsg::Done(None));
+        ctx.request_repaint();
+    });
+    (rx, CancelOnDrop(cancel))
+}
+
+pub fn describe_error(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => "You don't have permission to open this.".into(),
+        io::ErrorKind::NotFound => "This no longer exists.".into(),
+        io::ErrorKind::AlreadyExists => "Something with that name already exists.".into(),
+        _ => err.to_string(),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Sorting and matching
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum SortKey {
+    Name,
+    Modified,
+    Created,
+    Accessed,
+    Kind,
+    Size,
+    Items,
+    Deleted,
+    Original,
+    FreeSpace,
+    FileSystem,
+    PercentFull,
+}
+
+/// Where folders go relative to files in a listing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum FolderOrder {
+    First,
+    Last,
+    Mixed,
+}
+
+/// Compares names the way people read them: "file2" comes before "file10". Runs of digits compare
+/// as numbers, other bytes compare with only A to Z folded, and the shorter name comes first.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (start_a, start_b) = (i, j);
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let num_a = trim_zeros(&a[start_a..i]);
+            let num_b = trim_zeros(&b[start_b..j]);
+            let order = num_a.len().cmp(&num_b.len()).then_with(|| num_a.cmp(num_b));
+            if order != Ordering::Equal {
+                return order;
+            }
+        } else {
+            // Bytes compare as signed, so letters outside ASCII sort ahead of ASCII ones.
+            let order = (a[i].to_ascii_lowercase() as i8).cmp(&(b[j].to_ascii_lowercase() as i8));
+            if order != Ordering::Equal {
+                return order;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
+fn trim_zeros(digits: &[u8]) -> &[u8] {
+    let zeros = digits.iter().take_while(|d| **d == b'0').count();
+    &digits[zeros..]
+}
+
+pub fn compare(a: &Entry, b: &Entry, key: SortKey, ascending: bool, order: FolderOrder) -> Ordering {
+    let free = |e: &Entry| e.drive.as_ref().map(|d| d.free);
+    let full = |e: &Entry| e.drive.as_ref().map(|d| d.percent_full());
+    let system = |e: &Entry| e.drive.as_ref().map(|d| d.file_system.clone());
+    let by_key = match key {
+        SortKey::Name => Ordering::Equal,
+        SortKey::Modified => a.modified.cmp(&b.modified),
+        SortKey::Created => a.created.cmp(&b.created),
+        SortKey::Accessed => a.accessed.cmp(&b.accessed),
+        SortKey::Size => a.effective_size().cmp(&b.effective_size()),
+        SortKey::Kind => extension_of(&a.lower).cmp(&extension_of(&b.lower)),
+        SortKey::Items => a.item_count().cmp(&b.item_count()),
+        SortKey::Deleted => a.deleted.cmp(&b.deleted),
+        SortKey::Original => a.original.cmp(&b.original),
+        SortKey::FreeSpace => free(a).cmp(&free(b)),
+        SortKey::FileSystem => system(a).cmp(&system(b)),
+        SortKey::PercentFull => full(a).cmp(&full(b)),
+    };
+    let by_key = by_key.then_with(|| natural_cmp(&a.name, &b.name));
+    let by_key = if ascending { by_key } else { by_key.reverse() };
+    match order {
+        FolderOrder::First => b.is_dir.cmp(&a.is_dir).then(by_key),
+        FolderOrder::Last => a.is_dir.cmp(&b.is_dir).then(by_key),
+        FolderOrder::Mixed => by_key,
+    }
+}
+
+/// Scores `needle` as an in-order subsequence of `hay`; both must already be lowercase.
+/// Word starts and consecutive letters score higher.
+pub fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
+    fuzzy_walk(needle, hay, |_| {})
+}
+
+/// The character positions of the letters that matched, for highlighting.
+pub fn fuzzy_positions(needle: &str, hay: &str) -> Vec<usize> {
+    let mut hits = Vec::with_capacity(needle.len());
+    fuzzy_walk(needle, hay, |at| hits.push(at));
+    hits
+}
+
+fn fuzzy_walk(needle: &str, hay: &str, mut on_hit: impl FnMut(usize)) -> Option<i32> {
+    let mut wanted = needle.chars().filter(|c| !c.is_whitespace()).peekable();
+    if wanted.peek().is_none() {
+        return Some(0);
+    }
+    let mut score = 0;
+    let mut previous = None;
+    let mut last_hit = None;
+    for (at, c) in hay.chars().enumerate() {
+        let Some(&next) = wanted.peek() else { break };
+        if c == next {
+            on_hit(at);
+            score += 1;
+            if at == 0 {
+                score += 8;
+            } else if matches!(previous, Some(' ' | '-' | '_' | '.' | '/' | '\\')) {
+                score += 6;
+            }
+            if last_hit.is_some_and(|hit: usize| hit + 1 == at) {
+                score += 4;
+            }
+            last_hit = Some(at);
+            wanted.next();
+        }
+        previous = Some(c);
+    }
+    if wanted.peek().is_some() {
+        return None;
+    }
+    // Between equal matches, the shorter name is the better one.
+    Some(score * 16 - hay.chars().count().min(255) as i32 / 16)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Text formatting
+
+/// One decimal, always rounded down, and left off when it would be zero. TB is the largest unit.
+pub fn format_size(bytes: u64) -> String {
+    let (shift, unit) = match bytes {
+        0..1024 => return format!("{bytes} B"),
+        1024..=0xFFFFF => (10, "KB"),
+        0x100000..=0x3FFFFFFF => (20, "MB"),
+        0x40000000..=0xFFFFFFFFFF => (30, "GB"),
+        _ => (40, "TB"),
+    };
+    let whole = bytes >> shift;
+    let tenth = ((bytes - (whole << shift)) / ((1u64 << shift) / 10)).min(9);
+    if tenth == 0 {
+        format!("{whole} {unit}")
+    } else {
+        format!("{whole}.{tenth} {unit}")
+    }
+}
+
+pub fn format_date(time: Option<SystemTime>) -> String {
+    let Some(time) = time else { return String::new() };
+    let date: chrono::DateTime<chrono::Local> = time.into();
+    date.format("%Y-%m-%d %H:%M").to_string()
+}
+
+// ------------------------------------------------------------------------------------------------
+// Names
+
+/// Finds a name inside `dir` that isn't taken, so copies never overwrite anything.
+pub fn unique_path(dir: &Path, name: &OsStr) -> PathBuf {
+    let first = dir.join(name);
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    let as_path = Path::new(name);
+    let stem = as_path.file_stem().unwrap_or(name).to_string_lossy().into_owned();
+    let ext = as_path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    for n in 1u32.. {
+        let label = if n == 1 { " copy".to_string() } else { format!(" copy {n}") };
+        let candidate = dir.join(format!("{stem}{label}{ext}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!("a free name always exists")
+}
+
+pub fn new_folder_path(dir: &Path) -> PathBuf {
+    let first = dir.join("New folder");
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    (2u32..)
+        .map(|n| dir.join(format!("New folder {n}")))
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .expect("a free name always exists")
+}
+
+/// Returns why a name can't be used, or `None` if it's fine.
+pub fn invalid_name_reason(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some("A name can't be empty.");
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Some("That name is reserved.");
+    }
+    if name.contains('/') || name.contains('\0') {
+        return Some("A name can't contain a slash.");
+    }
+    if cfg!(windows) && name.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Some("A name can't contain \\ : * ? \" < > |");
+    }
+    None
+}
+
+/// Renames without ever replacing another file. Plain `fs::rename` would overwrite on Mac and Linux.
+pub fn rename_safely(from: &Path, new_name: &str) -> Result<PathBuf, String> {
+    if let Some(reason) = invalid_name_reason(new_name) {
+        return Err(reason.into());
+    }
+    let parent = from.parent().ok_or("This can't be renamed.")?;
+    let to = parent.join(new_name);
+    if to == from {
+        return Ok(to);
+    }
+    let changes_only_case = from
+        .file_name()
+        .is_some_and(|old| old.to_string_lossy().to_lowercase() == new_name.to_lowercase());
+    if !changes_only_case && fs::symlink_metadata(&to).is_ok() {
+        return Err("Something with that name already exists.".into());
+    }
+    fs::rename(from, &to).map_err(|e| describe_error(&e))?;
+    Ok(to)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Copy, move and delete jobs
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobKind {
+    Copy,
+    Move,
+    Trash,
+    Delete,
+    /// A copy next to each original.
+    Duplicate,
+    /// A shortcut in the destination that points at each source.
+    Link,
+    Restore,
+    Purge,
+}
+
+pub struct Job {
+    pub kind: JobKind,
+    pub sources: Vec<PathBuf>,
+    pub dest: Option<PathBuf>,
+    /// Items in the trash, for restoring or removing them for good.
+    pub items: Vec<crate::fsextra::TrashRef>,
+}
+
+impl Job {
+    pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
+        Job { kind, sources, dest, items: Vec::new() }
+    }
+}
+
+#[derive(Default)]
+pub struct Progress {
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+    pub running: bool,
+    pub finished: Option<JobResult>,
+}
+
+pub struct JobResult {
+    pub message: String,
+    pub errors: usize,
+    pub undo: Option<UndoStep>,
+}
+
+/// How to take back something that was done to files.
+#[derive(Clone, PartialEq, Debug)]
+pub enum UndoStep {
+    /// Where things are now, and the name to give them back.
+    Renamed(Vec<(PathBuf, String)>),
+    /// Where things are now, and the folder they came from.
+    Moved(Vec<(PathBuf, PathBuf)>),
+    /// New things that can go to the trash.
+    Created(Vec<PathBuf>),
+}
+
+impl UndoStep {
+    /// From a list of old paths and their new names.
+    pub fn renames(plan: &[(PathBuf, String)]) -> UndoStep {
+        UndoStep::Renamed(
+            plan.iter()
+                .filter_map(|(old, new)| {
+                    let parent = old.parent()?;
+                    Some((parent.join(new), old.file_name()?.to_string_lossy().into_owned()))
+                })
+                .collect(),
+        )
+    }
+}
+
+pub struct Worker {
+    tx: Sender<Job>,
+    pub progress: Arc<Mutex<Progress>>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Worker {
+    pub fn new(ctx: egui::Context) -> Worker {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = progress.clone();
+        let stop = cancel.clone();
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                stop.store(false, AtomicOrdering::Relaxed);
+                let result = run_job(&job, &shared, &stop, &ctx);
+                let mut state = shared.lock().unwrap();
+                state.running = false;
+                state.finished = Some(result);
+                drop(state);
+                ctx.request_repaint();
+            }
+        });
+        Worker { tx, progress, cancel }
+    }
+
+    pub fn submit(&self, job: Job) {
+        self.progress.lock().unwrap().running = true;
+        let _ = self.tx.send(job);
+    }
+}
+
+struct Run<'a> {
+    shared: &'a Mutex<Progress>,
+    stop: &'a AtomicBool,
+    ctx: &'a egui::Context,
+    last_update: Instant,
+    done: u64,
+}
+
+impl Run<'_> {
+    fn stopped(&self) -> bool {
+        self.stop.load(AtomicOrdering::Relaxed)
+    }
+
+    fn advance(&mut self, amount: u64, label: &OsStr) {
+        self.done += amount;
+        if self.last_update.elapsed() >= Duration::from_millis(50) {
+            let mut state = self.shared.lock().unwrap();
+            state.done = self.done;
+            state.label = label.to_string_lossy().into_owned();
+            drop(state);
+            self.ctx.request_repaint();
+            self.last_update = Instant::now();
+        }
+    }
+}
+
+fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, ctx: &egui::Context) -> JobResult {
+    {
+        let mut state = shared.lock().unwrap();
+        state.running = true;
+        state.done = 0;
+        state.total = 0;
+        state.label = "Getting ready…".into();
+    }
+    ctx.request_repaint();
+    let total = match job.kind {
+        JobKind::Copy | JobKind::Move | JobKind::Duplicate => job.sources.iter().map(|s| measure(s, stop)).sum(),
+        JobKind::Trash | JobKind::Delete | JobKind::Link => job.sources.len() as u64,
+        JobKind::Restore | JobKind::Purge => job.items.len() as u64,
+    };
+    shared.lock().unwrap().total = total;
+    let mut run = Run { shared, stop, ctx, last_update: Instant::now(), done: 0 };
+
+    let mut errors = 0;
+    let mut first_error = None;
+    let mut finished = 0;
+    let mut moved = Vec::new();
+    let mut created = Vec::new();
+    if matches!(job.kind, JobKind::Restore | JobKind::Purge) {
+        let outcome = if job.kind == JobKind::Restore {
+            crate::fsextra::restore_items(job.items.clone())
+        } else {
+            crate::fsextra::purge_items(job.items.clone())
+        };
+        match outcome {
+            Ok(()) => finished = job.items.len(),
+            Err(message) => {
+                errors = 1;
+                first_error = Some(message);
+            }
+        }
+    }
+    for source in &job.sources {
+        if run.stopped() {
+            break;
+        }
+        let outcome = match job.kind {
+            JobKind::Copy => copy_into(source, job.dest.as_deref().unwrap(), &mut run).map(|target| created.push(target)),
+            JobKind::Move => move_into(source, job.dest.as_deref().unwrap(), &mut run).map(|target| {
+                if let (Some(target), Some(parent)) = (target, source.parent()) {
+                    moved.push((target, parent.to_path_buf()));
+                }
+            }),
+            JobKind::Trash => trash_one(source, &mut run),
+            JobKind::Delete => delete_one(source, &mut run),
+            JobKind::Duplicate => match source.parent() {
+                Some(parent) => copy_into(source, parent, &mut run).map(|target| created.push(target)),
+                None => Err("This can't be duplicated.".to_owned()),
+            },
+            JobKind::Link => {
+                let name = source.file_name().unwrap_or(source.as_os_str());
+                let target = unique_path(job.dest.as_deref().unwrap(), name);
+                crate::fsextra::make_link(source, &target).map(|()| created.push(target))
+            }
+            JobKind::Restore | JobKind::Purge => Ok(()),
+        };
+        match outcome {
+            Ok(()) => finished += 1,
+            Err(message) => {
+                errors += 1;
+                let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
+                first_error.get_or_insert(format!("{name}: {message}"));
+            }
+        }
+    }
+
+    let verb = match job.kind {
+        JobKind::Copy => "Copied",
+        JobKind::Move => "Moved",
+        JobKind::Trash => {
+            if cfg!(windows) {
+                "Moved to the Recycle Bin:"
+            } else {
+                "Moved to the Trash:"
+            }
+        }
+        JobKind::Delete => "Deleted",
+        JobKind::Duplicate => "Duplicated",
+        JobKind::Link => "Made shortcuts for",
+        JobKind::Restore => "Restored",
+        JobKind::Purge => "Removed for good",
+    };
+    let cancelled = run.stopped();
+    let mut message = format!("{verb} {finished} {}", plural(finished));
+    if cancelled {
+        message = format!("Stopped. {message}");
+    }
+    if let Some(error) = first_error {
+        message = format!("{message}. {errors} failed. {error}");
+    }
+    let undo = if !moved.is_empty() {
+        Some(UndoStep::Moved(moved))
+    } else if !created.is_empty() {
+        Some(UndoStep::Created(created))
+    } else {
+        None
+    };
+    JobResult { message, errors, undo }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        "item"
+    } else {
+        "items"
+    }
+}
+
+/// Total bytes below a path, plus one per item so that empty files still move the progress bar.
+fn measure(path: &Path, stop: &AtomicBool) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len() + 1;
+    }
+    let mut total = 1;
+    if let Ok(read) = fs::read_dir(path) {
+        for item in read.flatten() {
+            if stop.load(AtomicOrdering::Relaxed) {
+                return total;
+            }
+            total += measure(&item.path(), stop);
+        }
+    }
+    total
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A folder can't be placed inside itself.
+fn check_not_inside_itself(source: &Path, dest_dir: &Path) -> Result<(), String> {
+    let is_real_dir = fs::symlink_metadata(source).map(|m| m.is_dir()).unwrap_or(false);
+    if is_real_dir && resolved(dest_dir).starts_with(resolved(source)) {
+        return Err("A folder can't be placed inside itself.".into());
+    }
+    Ok(())
+}
+
+fn copy_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<PathBuf, String> {
+    check_not_inside_itself(source, dest_dir)?;
+    let name = source.file_name().ok_or("This can't be copied.")?;
+    let target = unique_path(dest_dir, name);
+    copy_tree(source, &target, run)?;
+    Ok(target)
+}
+
+fn copy_tree(source: &Path, target: &Path, run: &mut Run) -> Result<(), String> {
+    if run.stopped() {
+        return Err("Stopped.".into());
+    }
+    let meta = fs::symlink_metadata(source).map_err(|e| describe_error(&e))?;
+    let label = source.file_name().unwrap_or(source.as_os_str());
+    if meta.file_type().is_symlink() {
+        copy_link(source, target).map_err(|e| describe_error(&e))?;
+        run.advance(meta.len() + 1, label);
+    } else if meta.is_dir() {
+        fs::create_dir(target).map_err(|e| describe_error(&e))?;
+        run.advance(1, label);
+        let read = fs::read_dir(source).map_err(|e| describe_error(&e))?;
+        let mut first_error = None;
+        for item in read {
+            let result = item
+                .map_err(|e| describe_error(&e))
+                .and_then(|item| copy_tree(&item.path(), &target.join(item.file_name()), run));
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    } else {
+        if let Err(error) = fs::copy(source, target) {
+            let _ = fs::remove_file(target);
+            return Err(describe_error(&error));
+        }
+        run.advance(meta.len() + 1, label);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_link(source: &Path, target: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(source)?, target)
+}
+
+#[cfg(windows)]
+fn copy_link(source: &Path, target: &Path) -> io::Result<()> {
+    let points_to = fs::read_link(source)?;
+    if fs::metadata(source).map(|m| m.is_dir()).unwrap_or(false) {
+        std::os::windows::fs::symlink_dir(points_to, target)
+    } else {
+        std::os::windows::fs::symlink_file(points_to, target)
+    }
+}
+
+fn move_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<Option<PathBuf>, String> {
+    check_not_inside_itself(source, dest_dir)?;
+    let name = source.file_name().ok_or("This can't be moved.")?;
+    if source.parent().is_some_and(|parent| resolved(parent) == resolved(dest_dir)) {
+        return Ok(None); // Already there.
+    }
+    let target = unique_path(dest_dir, name);
+    match fs::rename(source, &target) {
+        Ok(()) => {
+            run.advance(measure(&target, run.stop), name);
+            Ok(Some(target))
+        }
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            // Different disks: copy first, and remove the original only once the copy is complete.
+            copy_tree(source, &target, run)?;
+            remove_path(source).map_err(|e| describe_error(&e))?;
+            Ok(Some(target))
+        }
+        Err(error) => Err(describe_error(&error)),
+    }
+}
+
+fn trash_one(source: &Path, run: &mut Run) -> Result<(), String> {
+    trash::delete(source).map_err(|e| e.to_string())?;
+    run.advance(1, source.file_name().unwrap_or_default());
+    Ok(())
+}
+
+fn delete_one(source: &Path, run: &mut Run) -> Result<(), String> {
+    if source.parent().is_none() {
+        return Err("A whole drive can't be deleted.".into());
+    }
+    remove_path(source).map_err(|e| describe_error(&e))?;
+    run.advance(1, source.file_name().unwrap_or_default());
+    Ok(())
+}
+
+/// Removes a file, a folder and its contents, or a link (never what a link points to).
+fn remove_path(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        // Windows treats links to folders as folders, the others as files.
+        return fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+    }
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Places shown in the sidebar
+
+#[derive(Clone)]
+pub struct Place {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+/// Standard folders. These are quick lookups, so they run on the UI thread at startup.
+pub fn standard_places() -> Vec<Place> {
+    let mut places = Vec::new();
+    let mut add = |label: &str, path: Option<PathBuf>| {
+        if let Some(path) = path.filter(|p| p.is_dir()) {
+            places.push(Place { label: label.into(), path });
+        }
+    };
+    add("Home", dirs::home_dir());
+    add("Desktop", dirs::desktop_dir());
+    add("Documents", dirs::document_dir());
+    add("Downloads", dirs::download_dir());
+    add("Pictures", dirs::picture_dir());
+    add("Music", dirs::audio_dir());
+    add(if cfg!(target_os = "macos") { "Movies" } else { "Videos" }, dirs::video_dir());
+    if cfg!(target_os = "macos") {
+        add("Applications", Some(PathBuf::from("/Applications")));
+    }
+    places
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh folder for one test, removed when the test ends.
+    struct Sandbox(PathBuf);
+
+    impl Sandbox {
+        fn new(name: &str) -> Sandbox {
+            let dir = std::env::temp_dir().join(format!("waypoint-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Sandbox(dir)
+        }
+
+        fn file(&self, relative: &str, text: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_and_wait(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> JobResult {
+        let shared = Mutex::new(Progress::default());
+        let stop = AtomicBool::new(false);
+        run_job(&Job::new(kind, sources, dest), &shared, &stop, &egui::Context::default())
+    }
+
+    #[test]
+    fn a_copy_can_be_undone_by_removing_what_it_made() {
+        let sandbox = Sandbox::new("undo-copy");
+        let source = sandbox.0.join("a.txt");
+        fs::write(&source, "x").unwrap();
+        let dest = sandbox.0.join("into");
+        fs::create_dir(&dest).unwrap();
+        let result = run_and_wait(JobKind::Copy, vec![source], Some(dest.clone()));
+        assert_eq!(result.undo, Some(UndoStep::Created(vec![dest.join("a.txt")])));
+    }
+
+    #[test]
+    fn a_move_can_be_undone_by_moving_it_back() {
+        let sandbox = Sandbox::new("undo-move");
+        let source = sandbox.0.join("a.txt");
+        fs::write(&source, "x").unwrap();
+        let dest = sandbox.0.join("into");
+        fs::create_dir(&dest).unwrap();
+        let result = run_and_wait(JobKind::Move, vec![source], Some(dest.clone()));
+        assert_eq!(result.undo, Some(UndoStep::Moved(vec![(dest.join("a.txt"), sandbox.0.clone())])));
+        let back = run_and_wait(JobKind::Move, vec![dest.join("a.txt")], Some(sandbox.0.clone()));
+        assert_eq!(back.errors, 0);
+        assert!(sandbox.0.join("a.txt").exists());
+    }
+
+    #[test]
+    fn moving_nothing_anywhere_leaves_nothing_to_undo() {
+        let sandbox = Sandbox::new("undo-none");
+        let source = sandbox.0.join("a.txt");
+        fs::write(&source, "x").unwrap();
+        let result = run_and_wait(JobKind::Move, vec![source], Some(sandbox.0.clone()));
+        assert_eq!(result.undo, None);
+    }
+
+    #[test]
+    fn a_rename_can_be_undone() {
+        let sandbox = Sandbox::new("undo-rename");
+        let old = sandbox.0.join("old.txt");
+        fs::write(&old, "x").unwrap();
+        let plan = vec![(old.clone(), "new.txt".to_owned())];
+        crate::fsextra::run_batch(&plan).unwrap();
+        let UndoStep::Renamed(back) = UndoStep::renames(&plan) else { panic!("should be a rename") };
+        crate::fsextra::run_batch(&back).unwrap();
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn natural_order_reads_numbers_as_numbers() {
+        let mut names = vec!["file10", "file2", "file1", "file02b", "a"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, ["a", "file1", "file2", "file02b", "file10"]);
+    }
+
+    #[test]
+    fn natural_order_folds_ascii_and_puts_shorter_names_first() {
+        assert_eq!(natural_cmp("File", "file"), Ordering::Equal);
+        assert_eq!(natural_cmp("a", "a b"), Ordering::Less);
+        assert_eq!(natural_cmp("a01", "a1"), Ordering::Equal);
+        assert_eq!(natural_cmp("\u{e4}", "z"), Ordering::Less);
+        assert_ne!(natural_cmp("\u{c4}", "\u{e4}"), Ordering::Equal);
+    }
+
+    #[test]
+    fn extensions_are_letters_and_digits_after_the_last_dot() {
+        assert_eq!(extension_of("a.tar.gz"), Some("gz"));
+        assert_eq!(extension_of(".bashrc"), None);
+        assert_eq!(extension_of("notes.old copy"), None);
+        assert_eq!(extension_of("v1.2-final"), None);
+    }
+
+    #[test]
+    fn fuzzy_finds_letters_in_order_only() {
+        assert!(fuzzy_score("rprt", "annual report.pdf").is_some());
+        assert!(fuzzy_score("tpr", "report").is_none());
+        assert!(fuzzy_score("", "anything").is_some());
+        assert!(fuzzy_score("rep", "report.pdf") > fuzzy_score("rep", "my prepared.pdf"));
+        assert_eq!(fuzzy_positions("ab", "xaxb"), [1, 3]);
+    }
+
+    #[test]
+    fn sizes_read_naturally() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(5 * 1024 * 1024), "5 MB");
+        assert_eq!(format_size(1025), "1 KB");
+        assert_eq!(format_size(2047), "1.9 KB");
+        assert_eq!(format_size(0xFFFFF), "1023.9 KB");
+        assert_eq!(format_size(1 << 30), "1 GB");
+        assert_eq!(format_size(1 << 50), "1024 TB");
+        assert_eq!(format_size(300 * 1024 * 1024), "300 MB");
+    }
+
+    #[test]
+    fn extensions_ignore_leading_dots() {
+        assert_eq!(extension_of(".gitignore"), None);
+        assert_eq!(extension_of("a.tar.gz"), Some("gz"));
+        assert_eq!(kind_of("photo.jpg", false), Kind::Image);
+        assert_eq!(kind_of("photo.jpg", true), Kind::Folder);
+    }
+
+    #[test]
+    fn copying_never_overwrites() {
+        let sandbox = Sandbox::new("no-overwrite");
+        let source = sandbox.file("from/report.txt", "new");
+        let existing = sandbox.file("to/report.txt", "keep me");
+        let to = existing.parent().unwrap().to_path_buf();
+
+        let result = run_and_wait(JobKind::Copy, vec![source.clone()], Some(to.clone()));
+        assert_eq!(result.errors, 0, "{}", result.message);
+        let second = run_and_wait(JobKind::Copy, vec![source.clone()], Some(to.clone()));
+        assert_eq!(second.errors, 0, "{}", second.message);
+
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep me");
+        assert_eq!(fs::read_to_string(to.join("report copy.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(to.join("report copy 2.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "new");
+    }
+
+    #[test]
+    fn copying_a_folder_keeps_its_contents() {
+        let sandbox = Sandbox::new("copy-tree");
+        sandbox.file("from/project/a.txt", "a");
+        sandbox.file("from/project/deep/er/b.txt", "b");
+        fs::create_dir_all(sandbox.0.join("from/project/empty")).unwrap();
+        let to = sandbox.0.join("to");
+        fs::create_dir_all(&to).unwrap();
+
+        let result = run_and_wait(JobKind::Copy, vec![sandbox.0.join("from/project")], Some(to.clone()));
+        assert_eq!(result.errors, 0, "{}", result.message);
+        assert_eq!(fs::read_to_string(to.join("project/deep/er/b.txt")).unwrap(), "b");
+        assert!(to.join("project/empty").is_dir());
+    }
+
+    #[test]
+    fn a_folder_cannot_go_inside_itself() {
+        let sandbox = Sandbox::new("into-self");
+        sandbox.file("folder/keep.txt", "safe");
+        let folder = sandbox.0.join("folder");
+        let inner = folder.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let result = run_and_wait(kind, vec![folder.clone()], Some(inner.clone()));
+            assert_eq!(result.errors, 1, "{kind:?} should have been refused");
+        }
+        assert_eq!(fs::read_to_string(folder.join("keep.txt")).unwrap(), "safe");
+        assert_eq!(fs::read_dir(&inner).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn moving_relocates_and_keeps_collisions_safe() {
+        let sandbox = Sandbox::new("move");
+        let source = sandbox.file("from/a.txt", "moved");
+        let existing = sandbox.file("to/a.txt", "keep me");
+        let to = existing.parent().unwrap().to_path_buf();
+
+        let result = run_and_wait(JobKind::Move, vec![source.clone()], Some(to.clone()));
+        assert_eq!(result.errors, 0, "{}", result.message);
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep me");
+        assert_eq!(fs::read_to_string(to.join("a copy.txt")).unwrap(), "moved");
+    }
+
+    #[test]
+    fn moving_within_the_same_folder_changes_nothing() {
+        let sandbox = Sandbox::new("move-same");
+        let source = sandbox.file("a.txt", "same");
+        let result = run_and_wait(JobKind::Move, vec![source.clone()], Some(sandbox.0.clone()));
+        assert_eq!(result.errors, 0, "{}", result.message);
+        assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(&source).unwrap(), "same");
+    }
+
+    #[test]
+    fn renaming_refuses_to_replace_another_file() {
+        let sandbox = Sandbox::new("rename");
+        let first = sandbox.file("first.txt", "1");
+        let second = sandbox.file("second.txt", "2");
+
+        assert!(rename_safely(&first, "second.txt").is_err());
+        assert_eq!(fs::read_to_string(&second).unwrap(), "2");
+        assert!(rename_safely(&first, "bad/name").is_err());
+        assert!(rename_safely(&first, "   ").is_err());
+
+        let renamed = rename_safely(&first, "third.txt").unwrap();
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "1");
+        assert!(!first.exists());
+    }
+
+    #[test]
+    fn renaming_can_change_only_the_letter_case() {
+        let sandbox = Sandbox::new("rename-case");
+        let file = sandbox.file("notes.txt", "n");
+        let renamed = rename_safely(&file, "NOTES.txt").unwrap();
+        let names: Vec<_> = fs::read_dir(&sandbox.0).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["NOTES.txt"]);
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "n");
+    }
+
+    #[test]
+    fn deleting_removes_contents_and_refuses_a_whole_drive() {
+        let sandbox = Sandbox::new("delete");
+        sandbox.file("gone/a/b.txt", "x");
+        let keep = sandbox.file("keep.txt", "stay");
+        let result = run_and_wait(JobKind::Delete, vec![sandbox.0.join("gone")], None);
+        assert_eq!(result.errors, 0, "{}", result.message);
+        assert!(!sandbox.0.join("gone").exists());
+        assert!(keep.exists());
+
+        let root = if cfg!(windows) { PathBuf::from("Z:\\") } else { PathBuf::from("/") };
+        let refused = run_and_wait(JobKind::Delete, vec![root], None);
+        assert_eq!(refused.errors, 1);
+    }
+
+    #[test]
+    fn listing_reports_everything_and_folder_errors() {
+        let sandbox = Sandbox::new("list");
+        for n in 0..2000 {
+            sandbox.file(&format!("f{n}.txt"), "");
+        }
+        let rx = spawn_list(sandbox.0.clone(), egui::Context::default());
+        let mut count = 0;
+        loop {
+            match rx.recv().unwrap() {
+                ListMsg::Batch(batch) => count += batch.len(),
+                ListMsg::Done(error) => {
+                    assert!(error.is_none());
+                    break;
+                }
+            }
+        }
+        assert_eq!(count, 2000);
+
+        let missing = spawn_list(sandbox.0.join("missing"), egui::Context::default());
+        assert!(matches!(missing.recv().unwrap(), ListMsg::Done(Some(_))));
+    }
+
+    #[test]
+    fn deep_search_finds_nested_matches() {
+        let sandbox = Sandbox::new("deep");
+        sandbox.file("one/two/budget-2026.xlsx", "");
+        sandbox.file("one/other.txt", "");
+        let (rx, _guard) = spawn_deep_search(sandbox.0.clone(), "budget".into(), egui::Context::default());
+        let mut names = Vec::new();
+        while let ListMsg::Batch(batch) = rx.recv().unwrap() {
+            names.extend(batch.into_iter().map(|e| (e.name, e.location)));
+        }
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].0, "budget-2026.xlsx");
+        assert!(names[0].1.as_deref().unwrap().ends_with("two"));
+    }
+}

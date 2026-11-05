@@ -1,0 +1,83 @@
+# Waypoint
+
+A fast, keyboard-friendly file manager, written in Rust with egui.
+
+## Build
+
+    cargo build --release
+
+The app is then at `target/release/waypoint` (`waypoint.exe` on Windows).
+
+## Test it on a Mac
+
+Copy `Waypoint-for-Mac.tar.gz` to the Mac, double-click it, then double-click `Test on Mac.command`
+in the folder that appears. `Mac test list.md` says what to try and what to send back.
+
+## Ready-made Mac app
+
+Each push to GitHub builds the Mac app and runs its self-checks. The app is attached to the run,
+under the repository's Actions tab.
+
+## Make the Mac app
+
+On a Mac, run `sh build-macos.sh`. It produces `Waypoint.app`, which works on both
+Apple Silicon and Intel Macs. The first time you open it, right-click it and choose Open,
+because it's signed for your own use rather than through an Apple developer account.
+
+## What it does
+
+- **Panels and tabs:** split the window right or below as often as you like; each panel has its own
+  tabs. Drag tabs between panels, reopen closed tabs, search tabs, and save whole layouts.
+- **Six views:** details, tree, compact list and three icon sizes, with thumbnails.
+- **Columns:** dates, type, size, folder and file counts, and share-of-folder bars. Add, move and resize them.
+- **Sorting and groups:** by name, date, size, type or item count; folders first, last or mixed.
+- **Filtering:** type to filter, include all subfolders, hide file types, keep a filter between folders.
+- **Folder sizes:** worked out in the background and usable for sorting.
+- **Inspector:** details and previews of pictures (zoom and pan), text (line numbers, wrap, filter) and folders.
+- **Files:** copy, cut and paste through the system clipboard, duplicate, shortcuts, new file or folder,
+  rename, rename many at once with a pattern, send to the next panel, drag and drop.
+- **Trash:** list it, restore items, remove them for good, or empty it. On a Mac, restoring goes through Finder.
+- **Drives:** see free space, file system and how full each drive is.
+- **Right-click menu:** a filter box above one list. Groups open in place, and typing searches inside them.
+  Pin any command to the top with its star. On Windows the list holds the system's own commands, with their
+  pictures. On a Mac it adds Open with, Quick Look, Compress, Make alias and Get Info.
+- **Shared folders:** connect to SMB shares by address, keep them in the sidebar and disconnect from them.
+  Passwords are never saved. A Mac asks for them itself and can keep them in the Keychain.
+- **Remembered:** bookmarks, recent paths, a saved view per folder, and your last session.
+- **Settings:** colour schemes and accent colours, every colour changeable, interface zoom, fonts, sidebar sections,
+  and how clicks and typing behave. Open it with the gear at the bottom right, or Cmd/Ctrl+,.
+- **Zoom:** a slider in the status bar, pinching, or Cmd/Ctrl with the scroll wheel, from details up to extra large icons.
+- **Undo:** take back the last rename, move or copy.
+- **On a Mac:** the space bar opens Quick Look, there's a proper menu bar, and the look follows the system's light or dark.
+- **Keys:** every command is in the palette, and any key can be reassigned there.
+
+## Options
+
+    waypoint [folder]                  open a folder
+    waypoint --screenshot picture.png  draw about 120 frames, save a picture and exit
+
+## Main shortcuts
+
+Cmd on a Mac, Ctrl elsewhere. Press Cmd/Ctrl+Shift+P to see and change every key.
+
+| Keys | What it does |
+| --- | --- |
+| Type anything | Filter the current folder |
+| Cmd/Ctrl+P | Go to a folder (Tab fills in paths) |
+| Cmd/Ctrl+Shift+F | Include all subfolders |
+| Cmd/Ctrl+T, W | New tab, close tab (Shift+T reopens) |
+| Cmd/Ctrl+Shift+S, Cmd/Ctrl+S | Split right, split below |
+| Tab | Next panel |
+| Cmd/Ctrl+Shift+1 to 6 | Change view |
+| Space | Quick Look on a Mac, the inspector elsewhere |
+| F2 | Rename (Tab carries on to the next item) |
+| Shift+F2 | Rename many at once |
+| Cmd/Ctrl+C, X, V, D | Copy, cut, paste, duplicate |
+| Delete, or Cmd+Backspace on a Mac | Move to the trash |
+| Shift+Delete, or Cmd+Alt+Backspace on a Mac | Delete permanently, after asking |
+| Cmd/Ctrl+Shift+N | New folder |
+| Cmd/Ctrl+L | Type a path |
+| Cmd/Ctrl+, | Settings |
+| Cmd/Ctrl+Z | Undo the last rename, move or copy |
+| Cmd/Ctrl+K | Connect to a shared folder |
+| Shift+F10 | Right-click menu |

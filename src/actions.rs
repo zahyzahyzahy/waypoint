@@ -1,0 +1,1338 @@
+//! What every command does.
+
+use std::path::{Path, PathBuf};
+use std::process::Command as Process;
+
+use eframe::egui;
+
+use crate::menu::MenuTarget;
+use crate::network;
+use crate::system;
+use crate::ui::connect::ConnectState;
+use crate::ui::settings_page::SettingsState;
+use crate::app::{Action, App, BatchRename, Clip, ClosedTab, DropHow, ImageScale, Inspector, Modal, PaletteMode, PaletteState, Panel, RenameState, Request};
+use crate::fsextra::{self, LetterCase, RenameSource};
+use crate::fsops::{self, FolderOrder, Job, JobKind, SortKey};
+use crate::pane::{Pane, ViewMode};
+use crate::settings::{InspectorSide, NewTabPlace, SavedView, DEFAULT_FONT_SIZE, FONT_SIZE_RANGE, SPACING_RANGE, UI_ZOOM_RANGE};
+use crate::ui;
+use crate::view::{self, GroupKey};
+
+impl App {
+    pub fn palette_state(mode: PaletteMode, query: String) -> PaletteState {
+        PaletteState { mode, query, selected: 0, fresh: true, capture: None, completions: None, completions_rx: None }
+    }
+
+    pub fn run(&mut self, action: Action, ctx: &egui::Context) {
+        use Action as A;
+        match action {
+            A::Back => self.pane_mut().go_back(ctx),
+            A::Forward => self.pane_mut().go_forward(ctx),
+            A::Up => self.pane_mut().go_up(ctx),
+            A::Reload => {
+                self.sh.loader.forget_details();
+                self.pane_mut().refresh(ctx);
+            }
+            A::RefreshStats => self.refresh_stats(ctx),
+
+            A::Open => self.open_selected(ctx),
+            A::OpenInTab => self.open_selected_folders(ctx, FolderTarget::Tab),
+            A::OpenInRightSplit => self.open_selected_folders(ctx, FolderTarget::Split(false)),
+            A::OpenInBottomSplit => self.open_selected_folders(ctx, FolderTarget::Split(true)),
+            A::OpenInWindow => self.open_selected_folders(ctx, FolderTarget::Window),
+            A::OpenItsFolder | A::OpenItsFolderInTab => {
+                let Some(path) = self.chosen_path() else { return };
+                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
+                let (parent, name) = (parent.to_path_buf(), name.to_string_lossy().into_owned());
+                if action == A::OpenItsFolderInTab {
+                    self.add_tab(parent, ctx);
+                } else {
+                    self.go(parent, ctx);
+                }
+                self.pane_mut().select_when_loaded(name, false);
+            }
+            A::OpenLinkTarget => {
+                let Some(path) = self.chosen_path() else { return };
+                match std::fs::canonicalize(&path) {
+                    Ok(real) => {
+                        let shown = real.to_string_lossy().trim_start_matches("\\\\?\\").to_owned();
+                        self.open_path_text(&shown, ctx);
+                    }
+                    Err(error) => self.sh.say(fsops::describe_error(&error), true),
+                }
+            }
+            A::ContextMenu => {
+                let rect = self.sh.panel_rects.get(&self.sh.active_panel).copied();
+                let inside = ctx.pointer_latest_pos().filter(|at| rect.is_some_and(|rect| rect.contains(*at)));
+                let at = inside.or(rect.map(|rect| rect.center())).unwrap_or_default();
+                let target = if self.pane().selected_paths().is_empty() { MenuTarget::Background } else { MenuTarget::Selection };
+                self.open_context_menu(target, at, false, ctx);
+            }
+            A::ConnectShare => self.sh.modal = Some(Modal::Connect(ConnectState::new(String::new(), String::new()))),
+            A::Properties | A::OpenWith | A::Compress => self.system_command(action, ctx),
+            A::QuickLook => self.toggle_quick_look(ctx),
+            A::Undo => self.undo_last(ctx),
+            A::CopyName => {
+                let names: Vec<String> = self.pane().selected_entries().map(|entry| entry.name.clone()).collect();
+                if !names.is_empty() {
+                    self.sh.copy_text(names.join("\n"));
+                }
+            }
+            A::SelectSameType => {
+                let pane = self.pane_mut();
+                let Some(wanted) = pane.cursor_entry().map(|entry| entry.extension().to_owned()) else { return };
+                let matching: Vec<usize> = pane.view.iter().enumerate().filter(|(_, index)| {
+                    let entry = &pane.entries[**index as usize];
+                    !entry.is_dir && entry.extension() == wanted
+                }).map(|(at, _)| at).collect();
+                pane.select_positions(matching.into_iter(), false);
+            }
+            A::ComparePanels => self.compare_panels(),
+            A::MakeShortcut => {
+                let sources = self.pane().selected_paths();
+                let dest = self.pane().dir.clone();
+                if !sources.is_empty() && !fsextra::is_virtual(&dest) {
+                    self.sh.worker.submit(Job::new(JobKind::Link, sources, Some(dest)));
+                }
+            }
+            A::Reveal => {
+                let target = self.pane().selected_paths().into_iter().next().unwrap_or_else(|| self.pane().dir.clone());
+                if let Err(error) = reveal(&target) {
+                    self.sh.say(format!("Couldn't show it: {error}"), true);
+                }
+            }
+            A::OpenTerminal => {
+                if self.refuse_if_virtual("a terminal") {
+                    return;
+                }
+                if let Err(error) = open_terminal(&self.pane().dir) {
+                    self.sh.say(format!("Couldn't open a terminal: {error}"), true);
+                }
+            }
+            A::OpenComputer => self.go(PathBuf::from(fsextra::COMPUTER), ctx),
+            A::OpenTrash => self.go(PathBuf::from(fsextra::TRASH), ctx),
+
+            A::NewTab => {
+                let dir = match self.sh.settings.new_tab {
+                    NewTabPlace::Current => self.pane().dir.clone(),
+                    NewTabPlace::Home => dirs::home_dir().unwrap_or_else(|| self.pane().dir.clone()),
+                    NewTabPlace::Computer => PathBuf::from(fsextra::COMPUTER),
+                };
+                self.add_tab(dir, ctx);
+            }
+            A::DuplicateTab => {
+                let dir = self.pane().dir.clone();
+                self.add_tab(dir, ctx);
+            }
+            A::TabToWindow => {
+                let dir = self.pane().dir.clone();
+                self.open_new_window(&dir);
+            }
+            A::TabLeft | A::TabRight => {
+                let panel = self.panel_mut();
+                let target = if action == A::TabLeft { panel.active.checked_sub(1) } else { Some(panel.active + 1) };
+                if let Some(target) = target.filter(|t| *t < panel.tabs.len()) {
+                    panel.tabs.swap(panel.active, target);
+                    panel.active = target;
+                }
+            }
+            A::CloseTab => {
+                let (id, active) = (self.sh.active_panel, self.panel().active);
+                self.close_tab(id, active);
+            }
+            A::CloseOtherTabs => {
+                let id = self.sh.active_panel;
+                let active = self.panel().active;
+                self.close_tabs_where(id, |index| index != active);
+            }
+            A::CloseLeftTabs => {
+                let id = self.sh.active_panel;
+                let active = self.panel().active;
+                self.close_tabs_where(id, |index| index < active);
+            }
+            A::CloseRightTabs => {
+                let id = self.sh.active_panel;
+                let active = self.panel().active;
+                self.close_tabs_where(id, |index| index > active);
+            }
+            A::CloseAllTabs => {
+                let id = self.sh.active_panel;
+                self.close_panel(id);
+            }
+            A::ReopenTab => {
+                if let Some(closed) = self.sh.closed_tabs.pop() {
+                    self.add_tab(closed.path, ctx);
+                } else {
+                    self.sh.say("No closed tabs to bring back", false);
+                }
+            }
+            A::NextTab | A::PreviousTab => {
+                let panel = self.panel_mut();
+                let count = panel.tabs.len();
+                panel.active = if action == A::NextTab { (panel.active + 1) % count } else { (panel.active + count - 1) % count };
+            }
+            A::SelectTab(index) => {
+                let panel = self.panel_mut();
+                if usize::from(index) < panel.tabs.len() {
+                    panel.active = usize::from(index);
+                }
+            }
+            A::LastTab => {
+                let panel = self.panel_mut();
+                panel.active = panel.tabs.len() - 1;
+            }
+            A::SearchTabs => self.sh.modal = Some(Modal::SearchTabs { query: String::new(), selected: 0, fresh: true }),
+
+            A::SplitRight => self.split_panel(false, None, ctx),
+            A::SplitBottom => self.split_panel(true, None, ctx),
+            A::NextPanel | A::PreviousPanel => {
+                let order = self.panel_order();
+                let at = order.iter().position(|id| *id == self.sh.active_panel).unwrap_or(0);
+                let count = order.len();
+                self.sh.active_panel = order[if action == A::NextPanel { (at + 1) % count } else { (at + count - 1) % count }];
+            }
+            A::PanelLeft => self.focus_panel_towards(egui::vec2(-1.0, 0.0)),
+            A::PanelRight => self.focus_panel_towards(egui::vec2(1.0, 0.0)),
+            A::PanelAbove => self.focus_panel_towards(egui::vec2(0.0, -1.0)),
+            A::PanelBelow => self.focus_panel_towards(egui::vec2(0.0, 1.0)),
+            A::EvenPanels => self.layout.even(),
+
+            A::ViewDetails => self.set_view_mode(ViewMode::Details),
+            A::ViewTree => self.set_view_mode(ViewMode::Tree),
+            A::ViewList => self.set_view_mode(ViewMode::List),
+            A::ViewMedium => self.set_view_mode(ViewMode::Medium),
+            A::ViewLarge => self.set_view_mode(ViewMode::Large),
+            A::ViewHuge => self.set_view_mode(ViewMode::Huge),
+            A::ZoomIn | A::ZoomOut => {
+                let step = if action == A::ZoomIn { view::ZOOM_STEP } else { -view::ZOOM_STEP };
+                let settings = &self.pane().view_settings;
+                let start = if ViewMode::at_zoom(settings.content_zoom) == settings.mode { settings.content_zoom } else { settings.mode.zoom() };
+                self.set_content_zoom(start + step);
+            }
+            A::UiZoomIn | A::UiZoomOut | A::UiZoomReset => {
+                let zoom = &mut self.sh.settings.ui_zoom;
+                *zoom = match action {
+                    A::UiZoomIn => (*zoom + 10.0).min(*UI_ZOOM_RANGE.end()),
+                    A::UiZoomOut => (*zoom - 10.0).max(*UI_ZOOM_RANGE.start()),
+                    _ => 100.0,
+                };
+                self.sh.style_dirty = true;
+            }
+            A::TreeOpen | A::TreeClose | A::TreeOpenAll | A::TreeCloseAll => self.tree_command(action, ctx),
+
+            A::ToggleInspector => {
+                let inspector = &mut self.panel_mut().inspector;
+                inspector.open = !inspector.open;
+            }
+            A::InspectorDetails => self.with_inspector(|i| i.details = !i.details),
+            A::InspectorLayout => {
+                let current = self.panel().inspector.side.unwrap_or(self.sh.settings.inspector_side);
+                let next = if current == InspectorSide::Right { InspectorSide::Below } else { InspectorSide::Right };
+                self.with_inspector(|i| i.side = Some(next));
+            }
+            A::InspectorBigger => self.with_inspector(|i| {
+                i.font_delta += 1.0;
+                i.image_scale = stepped_scale(i.image_scale, 0.2);
+            }),
+            A::InspectorSmaller => self.with_inspector(|i| {
+                i.font_delta -= 1.0;
+                i.image_scale = stepped_scale(i.image_scale, -0.2);
+            }),
+            A::InspectorWrap => self.with_inspector(|i| i.wrap = !i.wrap),
+            A::InspectorLines => self.with_inspector(|i| i.line_numbers = !i.line_numbers),
+            A::InspectorWhitespace => self.with_inspector(|i| i.whitespace = !i.whitespace),
+            A::InspectorFilter => self.with_inspector(|i| {
+                i.open = true;
+                i.filter_open = !i.filter_open;
+                i.filter.clear();
+            }),
+            A::InspectorGrid => self.with_inspector(|i| i.checkerboard = !i.checkerboard),
+            A::InspectorScale => self.with_inspector(|i| {
+                i.pan = egui::Vec2::ZERO;
+                i.image_scale = if i.image_scale == ImageScale::Fit { ImageScale::Actual } else { ImageScale::Fit };
+            }),
+
+            A::ToggleHidden => {
+                self.sh.settings.show_hidden = !self.sh.settings.show_hidden;
+                self.all_view_dirty();
+            }
+            A::ToggleSystem => {
+                self.sh.settings.show_system = !self.sh.settings.show_system;
+                self.all_view_dirty();
+            }
+            A::ToggleExtension => self.sh.settings.show_extension = !self.sh.settings.show_extension,
+            A::ToggleFolders => self.edit_view(|view| view.show_folders = !view.show_folders),
+            A::ToggleFiles => self.edit_view(|view| view.show_files = !view.show_files),
+            A::CycleFolderOrder => self.edit_view(|view| {
+                view.folder_order = match view.folder_order {
+                    FolderOrder::First => FolderOrder::Last,
+                    FolderOrder::Last => FolderOrder::Mixed,
+                    FolderOrder::Mixed => FolderOrder::First,
+                };
+            }),
+            A::ToggleHighlightRecents => self.sh.settings.highlight_recents = !self.sh.settings.highlight_recents,
+            A::ToggleSortRecents => {
+                self.sh.settings.sort_recents = !self.sh.settings.sort_recents;
+                self.all_view_dirty();
+            }
+            A::ToggleTheme => {
+                let dark = self.sh.palette.dark;
+                self.sh.settings.follow_system_theme = false;
+                self.sh.settings.scheme = if dark { self.sh.settings.light_scheme.clone() } else { self.sh.settings.dark_scheme.clone() };
+                self.sh.style_dirty = true;
+            }
+            A::ToggleSidebar => self.sh.show_sidebar = !self.sh.show_sidebar,
+            A::FilterSidebar => {
+                self.sh.show_sidebar = true;
+                self.sh.focus_sidebar_filter = true;
+            }
+            A::TogglePinFilter => {
+                let pane = self.pane_mut();
+                pane.pin_filter = !pane.pin_filter;
+            }
+
+            A::NewFolder => self.new_item(false, ctx),
+            A::NewFile => self.new_item(true, ctx),
+            A::Rename => self.start_rename(),
+            A::BatchRename => self.start_batch_rename(),
+            A::Copy => self.set_clip(false),
+            A::Cut => self.set_clip(true),
+            A::Paste => self.paste(false),
+            A::PasteShortcut => self.paste(true),
+            A::Duplicate => {
+                let sources = self.pane().selected_paths();
+                if !sources.is_empty() && !self.refuse_if_virtual("a copy") {
+                    self.sh.worker.submit(Job::new(JobKind::Duplicate, sources, None));
+                }
+            }
+            A::Trash => {
+                if fsextra::is_trash(&self.pane().dir) {
+                    self.purge_or_confirm();
+                } else if !self.refuse_if_computer() {
+                    let sources = self.pane().selected_paths();
+                    if !sources.is_empty() {
+                        self.sh.worker.submit(Job::new(JobKind::Trash, sources, None));
+                    }
+                }
+            }
+            A::DeleteForever => {
+                if fsextra::is_trash(&self.pane().dir) {
+                    self.purge_or_confirm();
+                } else if !self.refuse_if_computer() {
+                    let sources = self.pane().selected_paths();
+                    if !sources.is_empty() {
+                        self.sh.modal = Some(Modal::ConfirmDelete(sources));
+                    }
+                }
+            }
+            A::Restore => {
+                let items: Vec<_> = self.pane().selected_entries().filter_map(|e| e.trash.clone()).collect();
+                if items.is_empty() {
+                    self.sh.say("Select something in the trash to restore", false);
+                } else {
+                    self.sh.worker.submit(Job { kind: JobKind::Restore, sources: Vec::new(), dest: None, items });
+                }
+            }
+            A::RestoreAll => match fsextra::all_trash_items() {
+                Ok(items) => self.sh.worker.submit(Job { kind: JobKind::Restore, sources: Vec::new(), dest: None, items }),
+                Err(message) => self.sh.say(message, true),
+            },
+            A::EmptyTrash => self.sh.modal = Some(Modal::ConfirmEmptyTrash),
+            A::CopyToNextPanel => self.send_to_panel(1, JobKind::Copy),
+            A::CopyToPreviousPanel => self.send_to_panel(-1, JobKind::Copy),
+            A::MoveToNextPanel => self.send_to_panel(1, JobKind::Move),
+            A::MoveToPreviousPanel => self.send_to_panel(-1, JobKind::Move),
+
+            A::SelectAll => self.pane_mut().select_all(),
+            A::SelectNone => self.pane_mut().select_none(),
+            A::InvertSelection => self.pane_mut().invert_selection(),
+            A::ToggleCursorSelection => {
+                let pane = self.pane_mut();
+                if let Some(at) = pane.cursor {
+                    pane.toggle(at);
+                }
+            }
+            A::CenterCursor => {
+                let pane = self.pane_mut();
+                pane.center_on = pane.cursor;
+            }
+
+            A::CopyPath | A::CopyPathSmart => {
+                let mut paths = self.pane().selected_paths();
+                if paths.is_empty() {
+                    paths.push(self.pane().dir.clone());
+                }
+                let text: Vec<String> = paths
+                    .iter()
+                    .map(|p| {
+                        let text = p.to_string_lossy();
+                        if action == A::CopyPathSmart { fsextra::quote_if_needed(&text) } else { format!("\"{text}\"") }
+                    })
+                    .collect();
+                self.sh.copy_text(text.join("\n"));
+                self.sh.say("Path copied", false);
+            }
+
+            A::ToggleBookmark => {
+                let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+                let targets = if chosen.is_empty() { vec![self.pane().dir.clone()] } else { chosen };
+                for target in targets {
+                    if self.sh.bookmarks.contains(&target) {
+                        self.sh.bookmarks.retain(|b| *b != target);
+                    } else {
+                        self.sh.bookmarks.push(target);
+                    }
+                }
+            }
+            A::ClearBookmarks => self.sh.bookmarks.clear(),
+            A::ClearRecents => {
+                self.sh.recents.clear();
+                self.sh.recents_set.clear();
+                self.all_view_dirty();
+            }
+            A::ClearFolderViews => {
+                let count = self.sh.folder_views.len();
+                self.sh.folder_views.clear();
+                self.sh.say(format!("Forgot saved views for {count} folders"), false);
+            }
+            A::CycleFolderView => {
+                let dir = self.pane().dir.clone();
+                match self.sh.folder_views.get(&dir).map(|saved| saved.subfolders) {
+                    None => self.remember_view(false),
+                    Some(false) => self.remember_view(true),
+                    Some(true) => {
+                        self.sh.folder_views.remove(&dir);
+                        self.sh.say("This folder's view is no longer saved", false);
+                    }
+                }
+            }
+            A::SetDefaultView => {
+                self.sh.default_view = self.pane().view_settings.clone();
+                self.sh.say("This view is now the default", false);
+            }
+            A::RestoreView => {
+                let pane = self.pane_mut();
+                pane.needs_view = true;
+                pane.view_is_special = true;
+            }
+
+            A::FocusFilter => self.sh.focus_filter = Some(self.sh.active_panel),
+            A::ToggleSubfolders => {
+                if !self.pane().is_virtual() {
+                    let on = !self.pane().deep;
+                    self.pane_mut().set_deep(on, ctx);
+                    self.sh.focus_filter = Some(self.sh.active_panel);
+                }
+            }
+            A::FocusPath => {
+                let text = self.pane().dir.to_string_lossy().into_owned();
+                let text = if self.pane().is_virtual() { String::new() } else { text };
+                self.sh.path_edit = Some((self.sh.active_panel, text));
+            }
+            A::GoTo => self.toggle_palette(PaletteMode::GoTo),
+            A::Commands => self.toggle_palette(PaletteMode::Commands),
+            A::QuickCommands => self.toggle_palette(PaletteMode::Quick),
+            A::LoadLayout => self.toggle_palette(PaletteMode::Layouts),
+            A::Options => self.sh.modal = Some(Modal::Options(Box::new(SettingsState::new(ctx)))),
+            A::TypesPopup => self.sh.modal = Some(Modal::Types { query: String::new(), fresh: true }),
+            A::FolderDropdown => {
+                let at = self.sh.panel_rects.get(&self.sh.active_panel).map_or(egui::pos2(60.0, 80.0), |rect| rect.min + egui::vec2(40.0, 76.0));
+                let dir = self.pane().dir.clone();
+                self.open_folder_dropdown(dir, at);
+            }
+            A::SaveLayout => self.sh.modal = Some(Modal::SaveLayout { name: String::new(), fresh: true }),
+
+            A::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            A::Fullscreen => {
+                let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+            }
+            A::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            A::FontBigger | A::FontSmaller | A::FontReset => {
+                let size = &mut self.sh.settings.font_size;
+                *size = match action {
+                    A::FontBigger => (*size + 1.0).min(*FONT_SIZE_RANGE.end()),
+                    A::FontSmaller => (*size - 1.0).max(*FONT_SIZE_RANGE.start()),
+                    _ => DEFAULT_FONT_SIZE,
+                };
+                self.sh.style_dirty = true;
+            }
+            A::SpacingMore | A::SpacingLess => {
+                let spacing = &mut self.sh.settings.spacing;
+                *spacing = (*spacing + if action == A::SpacingMore { 1.0 } else { -1.0 }).clamp(*SPACING_RANGE.start(), *SPACING_RANGE.end());
+            }
+
+            A::SortName => self.sort_by(SortKey::Name),
+            A::SortModified => self.sort_by(SortKey::Modified),
+            A::SortCreated => self.sort_by(SortKey::Created),
+            A::SortAccessed => self.sort_by(SortKey::Accessed),
+            A::SortType => self.sort_by(SortKey::Kind),
+            A::SortSize => self.sort_by(SortKey::Size),
+            A::SortItems => self.sort_by(SortKey::Items),
+            A::SortDeleted => self.sort_by(SortKey::Deleted),
+            A::SortOriginal => self.sort_by(SortKey::Original),
+            A::SortFree => self.sort_by(SortKey::FreeSpace),
+            A::SortFileSystem => self.sort_by(SortKey::FileSystem),
+            A::SortPercent => self.sort_by(SortKey::PercentFull),
+
+            A::GroupNone => self.group_by(GroupKey::None),
+            A::GroupName => self.group_by(GroupKey::Name),
+            A::GroupSize => self.group_by(GroupKey::Size),
+            A::GroupModified => self.group_by(GroupKey::Modified),
+            A::GroupCreated => self.group_by(GroupKey::Created),
+            A::GroupAccessed => self.group_by(GroupKey::Accessed),
+            A::GroupType => self.group_by(GroupKey::Kind),
+            A::GroupItems => self.group_by(GroupKey::Items),
+            A::GroupDeleted => self.group_by(GroupKey::Deleted),
+            A::GroupOriginal => self.group_by(GroupKey::Original),
+            A::GroupFree => self.group_by(GroupKey::FreeSpace),
+            A::GroupFileSystem => self.group_by(GroupKey::FileSystem),
+            A::GroupPercent => self.group_by(GroupKey::PercentFull),
+            A::CollapseGroups => self.pane_mut().collapse_all_groups(),
+            A::ExpandGroups => self.pane_mut().expand_all_groups(),
+
+            A::SizeColumnsToFit => {
+                let pane = self.pane_mut();
+                for column in &mut pane.view_settings.columns {
+                    column.width = column.kind.default_width();
+                }
+            }
+            A::RestoreColumns => {
+                let dir = self.pane().dir.clone();
+                let columns = if fsextra::is_computer(&dir) {
+                    view::drive_columns()
+                } else if fsextra::is_trash(&dir) {
+                    view::trash_columns()
+                } else {
+                    view::default_columns()
+                };
+                self.pane_mut().view_settings.columns = columns;
+            }
+        }
+    }
+
+    fn toggle_palette(&mut self, mode: PaletteMode) {
+        let same = matches!(&self.sh.modal, Some(Modal::Palette(state)) if state.mode == mode);
+        self.sh.modal = if same { None } else { Some(Modal::Palette(App::palette_state(mode, String::new()))) };
+    }
+
+    /// Sets the place on the zoom scale, which also decides the view.
+    fn set_content_zoom(&mut self, zoom: f32) {
+        let zoom = zoom.clamp(0.0, 1.0);
+        if ViewMode::at_zoom(zoom) != self.pane().view_settings.mode {
+            self.set_view_mode(ViewMode::at_zoom(zoom));
+        }
+        let pane = self.pane_mut();
+        pane.view_settings.content_zoom = zoom;
+        pane.rows_key.0 = u64::MAX;
+    }
+
+    /// The space bar's preview. On a Mac that's the system's Quick Look.
+    fn toggle_quick_look(&mut self, ctx: &egui::Context) {
+        let paths = self.pane().selected_paths();
+        let paths = if paths.is_empty() { self.pane().cursor_entry().map(|entry| entry.path.clone()).into_iter().collect() } else { paths };
+        if paths.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::quicklook::toggle(&paths, ctx) {
+            return;
+        }
+        let _ = ctx;
+        if let Err(message) = system::quick_look(&paths) {
+            self.sh.say(message, true);
+        }
+    }
+
+    /// Things only a Mac has to look after each frame.
+    pub fn poll_mac_extras(&mut self, _ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            use crate::quicklook;
+            let step = quicklook::take_move();
+            if step != 0 {
+                let columns = self.pane().columns.max(1) as isize;
+                let delta = match step {
+                    quicklook::ROW_UP => -columns,
+                    quicklook::ROW_DOWN => columns,
+                    other => other,
+                };
+                let pane = self.pane_mut();
+                pane.move_cursor(delta, false);
+                let paths = pane.selected_paths();
+                quicklook::show_items(&paths);
+            }
+            if self.sh.mac_menu.is_none() && self.screenshot.is_none() {
+                self.sh.mac_menu = Some(crate::macmenu::MacMenu::install(&self.sh.keymap, _ctx));
+            }
+            let chosen = self.sh.mac_menu.as_ref().map_or_else(Vec::new, |menu| menu.chosen());
+            let blocked = self.sh.rename.is_some() || matches!(self.sh.modal, Some(Modal::ConfirmDelete(_) | Modal::ConfirmEmptyTrash));
+            for action in chosen {
+                if !blocked {
+                    self.run(action, _ctx);
+                }
+            }
+        }
+    }
+
+    /// Takes back the last rename, move or copy. Anything deleted stays with the trash.
+    fn undo_last(&mut self, _ctx: &egui::Context) {
+        let Some(step) = self.sh.undo.pop() else {
+            self.sh.say("There's nothing to undo", false);
+            return;
+        };
+        match step {
+            fsops::UndoStep::Renamed(list) => match fsextra::run_batch(&list) {
+                Ok(count) => {
+                    self.sh.say(format!("Undid the rename of {count} {}", if count == 1 { "item" } else { "items" }), false);
+                    self.refresh_visible(_ctx);
+                }
+                Err(message) => self.sh.say(message, true),
+            },
+            fsops::UndoStep::Moved(list) => {
+                // Everything moved together came from one or a few folders, each its own job.
+                let mut folders: Vec<PathBuf> = list.iter().map(|(_, from)| from.clone()).collect();
+                folders.sort();
+                folders.dedup();
+                for folder in folders {
+                    let sources = list.iter().filter(|(_, from)| *from == folder).map(|(now, _)| now.clone()).collect();
+                    self.sh.worker.submit(Job::new(JobKind::Move, sources, Some(folder)));
+                }
+            }
+            fsops::UndoStep::Created(list) => self.sh.worker.submit(Job::new(JobKind::Trash, list, None)),
+        }
+    }
+
+    /// Selects what's missing from the next panel, or is a different size there.
+    fn compare_panels(&mut self) {
+        let order = self.panel_order();
+        if order.len() < 2 {
+            self.sh.say("Split the window to have another panel to compare with", false);
+            return;
+        }
+        let at = order.iter().position(|id| *id == self.sh.active_panel).unwrap_or(0);
+        let other_at = self.panel_index(order[(at + 1) % order.len()]);
+        let others: std::collections::HashMap<String, (bool, u64)> = self.panels[other_at].pane().entries.iter().map(|entry| (entry.name.clone(), (entry.is_dir, entry.size))).collect();
+        let pane = self.pane_mut();
+        let differing: Vec<usize> = pane.view.iter().enumerate().filter(|(_, index)| {
+            let entry = &pane.entries[**index as usize];
+            others.get(&entry.name).is_none_or(|(is_dir, size)| *is_dir != entry.is_dir || (!entry.is_dir && *size != entry.size))
+        }).map(|(at, _)| at).collect();
+        let count = differing.len();
+        pane.select_positions(differing.into_iter(), false);
+        self.sh.say(format!("{count} {} here differ from the next panel", if count == 1 { "item" } else { "items" }), false);
+    }
+
+    /// Asks the system to do something with the selection, or the folder if nothing's selected.
+    fn system_command(&mut self, action: Action, ctx: &egui::Context) {
+        let selected = self.pane().selected_paths();
+        let directory = self.pane().dir.clone();
+        let paths = if selected.is_empty() { vec![directory.clone()] } else { selected };
+        if paths.iter().any(|path| fsextra::is_virtual(path)) {
+            self.sh.say("That isn't available here", false);
+            return;
+        }
+        let tx = self.sh.notes.0.clone();
+        let wake = ctx.clone();
+        let work = move || {
+            let outcome = match action {
+                Action::Properties => system::show_properties(&paths).map(|()| String::new()),
+                Action::OpenWith => system::open_with(&paths).map(|()| String::new()),
+                _ => system::compress(&paths, &directory),
+            };
+            let note = match outcome {
+                Ok(text) => (text, false),
+                Err(text) => (text, true),
+            };
+            if !note.0.is_empty() {
+                let _ = tx.send(note);
+            }
+            wake.request_repaint();
+        };
+        // Windows' shell objects must stay on this thread. Elsewhere these wait for a person or a
+        // long job, so they get a thread of their own.
+        if cfg!(windows) {
+            work();
+        } else {
+            std::thread::spawn(work);
+        }
+    }
+
+    fn disconnect_share(&mut self, address: &str, ctx: &egui::Context) {
+        let key = address.to_lowercase();
+        let Some(path) = self.sh.mounted.remove(&key) else { return };
+        let Ok(parsed) = network::parse_address(address) else { return };
+        let computer = PathBuf::from(fsextra::COMPUTER);
+        for panel in &mut self.panels {
+            for tab in &mut panel.tabs {
+                if tab.dir.starts_with(&path) {
+                    tab.navigate(computer.clone(), ctx);
+                }
+            }
+        }
+        let tx = self.sh.notes.0.clone();
+        let (volumes_tx, volumes_rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let note = match network::unmount(&parsed, &path) {
+                Ok(()) => (format!("Disconnected from {}", parsed.label()), false),
+                Err(message) => (message, true),
+            };
+            let _ = tx.send(note);
+            let _ = volumes_tx.send(fsextra::find_volumes());
+            wake.request_repaint();
+        });
+        self.sh.volumes_rx = Some(volumes_rx);
+    }
+
+    fn with_inspector(&mut self, edit: impl FnOnce(&mut Inspector)) {
+        edit(&mut self.panel_mut().inspector);
+    }
+
+    fn edit_view(&mut self, edit: impl FnOnce(&mut view::ViewSettings)) {
+        let pane = self.pane_mut();
+        edit(&mut pane.view_settings);
+        pane.mark_view_dirty();
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode) {
+        let pane = self.pane_mut();
+        pane.view_settings.mode = mode;
+        pane.view_settings.content_zoom = mode.zoom();
+        pane.rows_key.0 = u64::MAX;
+        pane.mark_view_dirty();
+        pane.scroll_to = pane.cursor;
+    }
+
+    pub fn mark_all_views_dirty(&mut self) {
+        self.all_view_dirty();
+    }
+
+    fn all_view_dirty(&mut self) {
+        for panel in &mut self.panels {
+            for pane in &mut panel.tabs {
+                pane.mark_view_dirty();
+            }
+        }
+    }
+
+    pub fn sort_by(&mut self, key: SortKey) {
+        self.edit_view(|view| {
+            if view.sort == key {
+                view.ascending = !view.ascending;
+            } else {
+                view.sort = key;
+                // People usually want the newest and biggest first.
+                view.ascending = matches!(key, SortKey::Name | SortKey::Kind | SortKey::Original | SortKey::FileSystem);
+            }
+        });
+    }
+
+    fn group_by(&mut self, key: GroupKey) {
+        let pane = self.pane_mut();
+        pane.collapsed.clear();
+        pane.view_settings.group = key;
+        pane.mark_view_dirty();
+    }
+
+    fn refresh_stats(&mut self, ctx: &egui::Context) {
+        let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+        let index = self.panel_index(self.sh.active_panel);
+        let opts = self.sh.list_options();
+        self.panels[index].pane_mut().refresh_stats(Some(&chosen), &opts, ctx);
+    }
+
+    fn refuse_if_computer(&mut self) -> bool {
+        let refuse = fsextra::is_computer(&self.pane().dir);
+        if refuse {
+            self.sh.say("Drives can't be deleted from here", true);
+        }
+        refuse
+    }
+
+    fn refuse_if_virtual(&mut self, what: &str) -> bool {
+        let refuse = self.pane().is_virtual();
+        if refuse {
+            self.sh.say(format!("Open a real folder to make {what}"), false);
+        }
+        refuse
+    }
+
+    /// Goes to a folder in the active panel and remembers it as recently visited.
+    pub fn go(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        self.sh.remember_recent(&dir);
+        self.pane_mut().navigate(dir, ctx);
+    }
+
+    pub fn add_tab(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        self.sh.remember_recent(&dir);
+        let panel = self.panel_mut();
+        panel.tabs.insert(panel.active + 1, Pane::new(dir, ctx));
+        panel.active += 1;
+    }
+
+    fn open_new_window(&mut self, dir: &Path) {
+        let Ok(program) = std::env::current_exe() else { return };
+        let mut command = Process::new(program);
+        if !fsextra::is_virtual(dir) {
+            command.arg(dir);
+        }
+        if let Err(error) = command.spawn() {
+            self.sh.say(format!("Couldn't open a new window: {error}"), true);
+        }
+    }
+
+    pub fn close_tab(&mut self, panel_id: u64, index: usize) {
+        let at = self.panel_index(panel_id);
+        let only_tab = self.panels[at].tabs.len() == 1;
+        if only_tab {
+            self.close_panel(panel_id);
+            return;
+        }
+        let panel = &mut self.panels[at];
+        if index >= panel.tabs.len() {
+            return;
+        }
+        let closed = panel.tabs.remove(index);
+        if panel.active > index || panel.active == panel.tabs.len() {
+            panel.active -= 1;
+        }
+        self.sh.closed_tabs.push(ClosedTab { path: closed.dir, at: std::time::Instant::now() });
+    }
+
+    fn close_tabs_where(&mut self, panel_id: u64, close: impl Fn(usize) -> bool) {
+        let at = self.panel_index(panel_id);
+        let keep_path = self.panels[at].pane().uid;
+        let mut index = 0;
+        let panel = &mut self.panels[at];
+        let mut closed = Vec::new();
+        panel.tabs.retain(|tab| {
+            let remove = close(index);
+            index += 1;
+            if remove {
+                closed.push(ClosedTab { path: tab.dir.clone(), at: std::time::Instant::now() });
+            }
+            !remove
+        });
+        panel.active = panel.tabs.iter().position(|tab| tab.uid == keep_path).unwrap_or(0);
+        self.sh.closed_tabs.extend(closed);
+    }
+
+    pub fn close_panel(&mut self, panel_id: u64) {
+        if self.panels.len() == 1 {
+            self.sh.say("This is the last panel", false);
+            return;
+        }
+        let order = self.panel_order();
+        let at = order.iter().position(|id| *id == panel_id).unwrap_or(0);
+        if self.layout.remove(panel_id) {
+            let index = self.panel_index(panel_id);
+            let panel = self.panels.remove(index);
+            let closed = panel.tabs.iter().map(|tab| ClosedTab { path: tab.dir.clone(), at: std::time::Instant::now() });
+            self.sh.closed_tabs.extend(closed);
+            if self.sh.active_panel == panel_id {
+                self.sh.active_panel = order[if at == 0 { 1 } else { at - 1 }];
+            }
+        }
+    }
+
+    pub fn panel_order(&self) -> Vec<u64> {
+        let mut order = Vec::new();
+        self.layout.leaves(&mut order);
+        order
+    }
+
+    /// Splits the active panel; the new one shows `dir`, or the same folder.
+    pub fn split_panel(&mut self, below: bool, dir: Option<PathBuf>, ctx: &egui::Context) {
+        let dir = dir.unwrap_or_else(|| self.pane().dir.clone());
+        let id = self.sh.take_panel_id();
+        let view = self.pane().view_settings.clone();
+        let mut pane = Pane::new(dir, ctx);
+        pane.view_settings = view;
+        pane.view_is_special = false;
+        self.panels.push(Panel { id, tabs: vec![pane], active: 0, inspector: Inspector::closed() });
+        self.layout.split(self.sh.active_panel, id, below);
+        self.sh.active_panel = id;
+    }
+
+    /// Picks the nearest panel lying in that direction on screen.
+    fn focus_panel_towards(&mut self, direction: egui::Vec2) {
+        let Some(from) = self.sh.panel_rects.get(&self.sh.active_panel).map(|rect| rect.center()) else { return };
+        let best = self
+            .sh
+            .panel_rects
+            .iter()
+            .filter(|(id, _)| **id != self.sh.active_panel)
+            .filter_map(|(id, rect)| {
+                let offset = rect.center() - from;
+                let along = offset.dot(direction);
+                (along > 1.0).then(|| (*id, along + offset.dot(egui::vec2(direction.y, direction.x)).abs()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((id, _)) = best {
+            self.sh.active_panel = id;
+        }
+    }
+
+    fn tree_command(&mut self, action: Action, ctx: &egui::Context) {
+        use Action as A;
+        let pane = self.pane_mut();
+        let Some(entry) = pane.cursor_entry() else { return };
+        let (path, depth, is_dir) = (entry.path.clone(), entry.depth, entry.is_dir && !entry.is_link);
+        let folder = if is_dir { Some(path.clone()) } else { path.parent().map(Path::to_path_buf) };
+        match action {
+            A::TreeOpen if is_dir => pane.expand(path, depth, ctx),
+            A::TreeOpenAll if is_dir => pane.expand_all_below(path, depth, ctx),
+            A::TreeClose => {
+                if let Some(folder) = folder {
+                    pane.collapse(&folder);
+                }
+            }
+            A::TreeCloseAll => {
+                if let Some(folder) = folder {
+                    pane.collapse_below(&folder);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The highlighted item, or else the first selected one.
+    fn chosen_path(&self) -> Option<PathBuf> {
+        let pane = self.pane();
+        pane.cursor_entry().filter(|e| e.selected).or_else(|| pane.selected_entries().next()).or_else(|| pane.cursor_entry()).map(|e| e.path.clone())
+    }
+
+    pub fn open_path_text(&mut self, text: &str, ctx: &egui::Context) {
+        let text = text.trim().trim_matches('"');
+        if text.is_empty() {
+            return;
+        }
+        let as_path = Path::new(text);
+        let path = if text == "~" {
+            dirs::home_dir().unwrap_or_default()
+        } else if let Some(rest) = text.strip_prefix("~/") {
+            dirs::home_dir().unwrap_or_default().join(rest)
+        } else if as_path.is_absolute() || self.pane().is_virtual() {
+            as_path.to_path_buf()
+        } else {
+            self.pane().dir.join(text)
+        };
+        if path.is_dir() {
+            self.go(path, ctx);
+        } else if path.is_file() {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                let (parent, name) = (parent.to_path_buf(), name.to_string_lossy().into_owned());
+                self.go(parent, ctx);
+                self.pane_mut().select_when_loaded(name, false);
+            }
+        } else {
+            self.sh.say(format!("Can't find {text}"), true);
+        }
+    }
+
+    fn open_selected(&mut self, ctx: &egui::Context) {
+        if fsextra::is_trash(&self.pane().dir) {
+            self.sh.say("Restore it from the trash to open it", false);
+            return;
+        }
+        // While filtering, the highlighted best match wins over anything selected earlier.
+        let targets = match self.pane().cursor_entry() {
+            Some(entry) if !entry.selected => vec![entry.path.clone()],
+            _ => self.pane().selected_paths(),
+        };
+        self.open_paths(targets, ctx);
+    }
+
+    /// Folders are entered; everything else opens in its usual program.
+    pub fn open_paths(&mut self, targets: Vec<PathBuf>, ctx: &egui::Context) {
+        const MANY: usize = 20;
+        if targets.len() > MANY {
+            self.sh.say(format!("That's {} items. Select {MANY} or fewer to open them together.", targets.len()), true);
+            return;
+        }
+        let mut entered = false;
+        for target in targets {
+            if fsextra::is_virtual(&target) || (target.is_dir() && !fsops::is_package(&target)) {
+                if entered {
+                    self.add_tab(target, ctx);
+                } else {
+                    self.go(target, ctx);
+                    entered = true;
+                }
+            } else {
+                self.sh.remember_recent(&target);
+                if let Err(error) = open::that_detached(&target) {
+                    self.sh.say(format!("Couldn't open it: {error}"), true);
+                }
+            }
+        }
+        self.all_view_dirty();
+    }
+
+    fn open_selected_folders(&mut self, ctx: &egui::Context, target: FolderTarget) {
+        let pane = self.pane();
+        let chosen: Vec<PathBuf> = pane.selected_entries().map(|e| e.path.clone()).collect();
+        let chosen = if chosen.is_empty() { pane.cursor_entry().map(|e| e.path.clone()).into_iter().collect() } else { chosen };
+        // For a file, it's the folder holding it that opens.
+        let mut folders: Vec<PathBuf> = chosen
+            .into_iter()
+            .filter_map(|path| if path.is_dir() { Some(path) } else { path.parent().map(Path::to_path_buf) })
+            .collect();
+        folders.dedup();
+        if folders.is_empty() {
+            folders.push(self.pane().dir.clone());
+        }
+        for folder in folders {
+            match target {
+                FolderTarget::Tab => self.add_tab(folder, ctx),
+                FolderTarget::Split(below) => self.split_panel(below, Some(folder), ctx),
+                FolderTarget::Window => self.open_new_window(&folder),
+            }
+        }
+    }
+
+    fn new_item(&mut self, file: bool, ctx: &egui::Context) {
+        if self.refuse_if_virtual("something new") {
+            return;
+        }
+        let dir = self.pane().dir.clone();
+        let target = if file { fsextra::new_file_path(&dir) } else { fsops::new_folder_path(&dir) };
+        let result = if file { fsextra::create_empty_file(&target) } else { std::fs::create_dir(&target).map_err(|e| fsops::describe_error(&e)) };
+        match result {
+            Ok(()) => {
+                let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let pane = self.pane_mut();
+                pane.select_when_loaded(name, true);
+                pane.refresh(ctx);
+            }
+            Err(message) => self.sh.say(message, true),
+        }
+    }
+
+    /// Several selected items open the rename-many window; one renames in place.
+    fn start_rename(&mut self) {
+        if self.pane().is_virtual() {
+            return;
+        }
+        if self.pane().selected_count > 1 {
+            self.start_batch_rename();
+        } else {
+            self.start_inline_rename();
+        }
+    }
+
+    pub fn start_inline_rename(&mut self) {
+        let pane = self.pane();
+        let chosen = pane.cursor_entry().filter(|e| e.selected).or_else(|| pane.selected_entries().next()).or_else(|| pane.cursor_entry());
+        let Some(entry) = chosen else { return };
+        self.sh.rename = Some(RenameState {
+            path: entry.path.clone(),
+            text: entry.name.clone(),
+            age: 0,
+            drawn: false,
+            focused: false,
+            commit: None,
+            advance: 0,
+        });
+        let pane = self.pane_mut();
+        pane.scroll_to = pane.cursor;
+    }
+
+    fn start_batch_rename(&mut self) {
+        if self.pane().is_virtual() {
+            return;
+        }
+        let sources: Vec<RenameSource> = self
+            .pane()
+            .selected_entries()
+            .map(|e| RenameSource { path: e.path.clone(), created: e.created, modified: e.modified })
+            .collect();
+        if sources.is_empty() {
+            self.sh.say("Select the items to rename first", false);
+            return;
+        }
+        let pattern = if sources.len() > 1 { "{name} {n}{ext}" } else { "{name}{ext}" }.to_owned();
+        self.sh.modal = Some(Modal::BatchRename(BatchRename { sources, pattern, start: 1, case: LetterCase::Keep }));
+    }
+
+    pub fn finish_rename(&mut self, ctx: &egui::Context) {
+        let Some(state) = &mut self.sh.rename else { return };
+        state.age += 1;
+        // The row scrolled out of sight or the folder changed under it: nothing to confirm any more.
+        let abandoned = !state.drawn && state.age > 3;
+        state.drawn = false;
+        let decision = state.commit;
+        if abandoned {
+            self.sh.rename = None;
+            return;
+        }
+        let Some(commit) = decision else { return };
+        let Some(state) = self.sh.rename.take() else { return };
+        if !commit {
+            return;
+        }
+        let advance = state.advance;
+        match fsops::rename_safely(&state.path, state.text.trim()) {
+            Ok(renamed) => {
+                if let Some(old) = state.path.file_name() {
+                    self.sh.undo.push(fsops::UndoStep::Renamed(vec![(renamed.clone(), old.to_string_lossy().into_owned())]));
+                }
+                let name = renamed.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let pane = self.pane_mut();
+                if advance == 0 {
+                    pane.select_when_loaded(name, false);
+                } else {
+                    // Carry straight on to the neighbour; its place in the list is unchanged until the refresh.
+                    pane.move_cursor(advance, false);
+                    self.start_inline_rename();
+                }
+                self.pane_mut().refresh(ctx);
+            }
+            Err(message) => self.sh.say(message, true),
+        }
+    }
+
+    fn set_clip(&mut self, cut: bool) {
+        if self.pane().is_virtual() {
+            return;
+        }
+        let paths = self.pane().selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        // On the real system clipboard, so Explorer or Finder can paste them too.
+        let on_clipboard = self.sh.clipboard.as_mut().is_some_and(|c| c.set().file_list(&paths).is_ok());
+        if !on_clipboard {
+            self.sh.say("Files are only copied inside this app: the system clipboard refused them", true);
+        }
+        let count = paths.len();
+        self.sh.clip = Clip { paths: paths.into_iter().collect(), cut };
+        if on_clipboard {
+            let verb = if cut { "Cut" } else { "Copied" };
+            self.sh.say(format!("{verb} {count} — go to a folder and paste"), false);
+        }
+    }
+
+    /// What to paste: the system clipboard's files, marked as a move if we cut those same files.
+    pub(crate) fn clipboard_files(&mut self) -> (Vec<PathBuf>, bool) {
+        let from_system = self.sh.clipboard.as_mut().and_then(|c| c.get().file_list().ok()).unwrap_or_default();
+        if from_system.is_empty() {
+            return (self.sh.clip.paths.iter().cloned().collect(), self.sh.clip.cut);
+        }
+        let same = from_system.len() == self.sh.clip.paths.len() && from_system.iter().all(|p| self.sh.clip.paths.contains(p));
+        (from_system, same && self.sh.clip.cut)
+    }
+
+    fn paste(&mut self, as_shortcut: bool) {
+        if self.refuse_if_virtual("a place to paste") {
+            return;
+        }
+        let dest = self.pane().dir.clone();
+        let (sources, cut) = self.clipboard_files();
+        if sources.is_empty() {
+            self.sh.say("There are no files on the clipboard", false);
+            return;
+        }
+        if as_shortcut {
+            self.sh.worker.submit(Job::new(JobKind::Link, sources, Some(dest)));
+            return;
+        }
+        if cut && sources.iter().all(|source| source.parent() == Some(dest.as_path())) {
+            self.sh.say("These are already in this folder", false);
+            return;
+        }
+        let kind = if cut { JobKind::Move } else { JobKind::Copy };
+        self.sh.worker.submit(Job::new(kind, sources, Some(dest)));
+        if cut {
+            self.sh.clip = Clip::default();
+        }
+    }
+
+    fn send_to_panel(&mut self, step: isize, kind: JobKind) {
+        let order = self.panel_order();
+        if order.len() < 2 {
+            self.sh.say("Split the window to have another panel to send to", false);
+            return;
+        }
+        let at = order.iter().position(|id| *id == self.sh.active_panel).unwrap_or(0) as isize;
+        let target = order[(at + step).rem_euclid(order.len() as isize) as usize];
+        let dest = self.panels[self.panel_index(target)].pane().dir.clone();
+        if fsextra::is_virtual(&dest) {
+            self.sh.say("The other panel isn't showing a real folder", false);
+            return;
+        }
+        let sources = self.pane().selected_paths();
+        if !sources.is_empty() {
+            self.sh.worker.submit(Job::new(kind, sources, Some(dest)));
+        }
+    }
+
+    fn purge_or_confirm(&mut self) {
+        let items: Vec<_> = self.pane().selected_entries().filter_map(|e| e.trash.clone()).collect();
+        if !items.is_empty() {
+            let sources = self.pane().selected_paths();
+            self.sh.modal = Some(Modal::ConfirmDelete(sources));
+        }
+    }
+
+    fn remember_view(&mut self, subfolders: bool) {
+        let (dir, view) = (self.pane().dir.clone(), self.pane().view_settings.clone());
+        if fsextra::is_virtual(&dir) {
+            return;
+        }
+        self.sh.folder_views.insert(dir, SavedView { view, subfolders });
+        self.pane_mut().view_is_special = true;
+        let scope = if subfolders { "this folder and its subfolders" } else { "this folder" };
+        self.sh.say(format!("View saved for {scope}"), false);
+    }
+
+    pub fn open_folder_dropdown(&mut self, dir: PathBuf, at: egui::Pos2) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let list_dir = dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ui::subfolders_of(&list_dir));
+        });
+        self.sh.modal = Some(Modal::FolderDropdown { dir, children: None, rx: Some(rx), query: String::new(), selected: 0, fresh: true, at });
+    }
+
+    pub fn apply_requests(&mut self, ctx: &egui::Context) {
+        for action in std::mem::take(&mut self.sh.pending) {
+            self.run(action, ctx);
+        }
+        for request in std::mem::take(&mut self.sh.requests) {
+            match request {
+                Request::ContextMenu { target, at, extended } => self.open_context_menu(target, at, extended, ctx),
+                Request::ContentZoom(zoom) => self.set_content_zoom(zoom),
+                Request::Bookmark(path) => {
+                    if !self.sh.bookmarks.contains(&path) {
+                        self.sh.bookmarks.push(path);
+                    }
+                }
+                Request::ConnectShare(address, user) => {
+                    let mut state = ConnectState::new(address, user);
+                    state.start(ctx);
+                    self.sh.modal = Some(Modal::Connect(state));
+                }
+                Request::DisconnectShare(address) => self.disconnect_share(&address, ctx),
+                Request::ForgetShare(address) => {
+                    let key = address.to_lowercase();
+                    self.sh.shares.retain(|share| share.address.to_lowercase() != key);
+                    self.sh.mounted.remove(&key);
+                }
+                Request::RefreshVolumes => self.sh.scan_volumes(ctx),
+                Request::Open(path) => self.open_paths(vec![path], ctx),
+                Request::OpenTab(path) => self.add_tab(path, ctx),
+                Request::OpenSplit(path, below) => self.split_panel(below, Some(path), ctx),
+                Request::Navigate(path) => self.go(path, ctx),
+                Request::OpenPathText(text) => self.open_path_text(&text, ctx),
+                Request::LoadLayout(name) => {
+                    if let Some(layout) = self.sh.layouts.iter().find(|(n, _)| *n == name).map(|(_, l)| l.clone()) {
+                        self.load_layout(&layout, ctx);
+                    }
+                }
+                Request::Drop { paths, dest, how } => {
+                    // Files dropped from outside the app land in the current folder.
+                    let dest = if dest.as_os_str().is_empty() { self.pane().dir.clone() } else { dest };
+                    if fsextra::is_virtual(&dest) {
+                        self.sh.say("That isn't a folder that can hold files", true);
+                        continue;
+                    }
+                    let kind = match how {
+                        DropHow::Copy => JobKind::Copy,
+                        DropHow::Move => JobKind::Move,
+                        DropHow::Link => JobKind::Link,
+                    };
+                    self.sh.worker.submit(Job::new(kind, paths, Some(dest)));
+                }
+                Request::Unbookmark(path) => self.sh.bookmarks.retain(|b| *b != path),
+                Request::ForgetRecent(path) => {
+                    self.sh.recents.retain(|p| *p != path);
+                    self.sh.recents_set.remove(&path);
+                }
+                Request::ActivateTab(panel, index) => {
+                    self.sh.active_panel = panel;
+                    let at = self.panel_index(panel);
+                    self.panels[at].active = index.min(self.panels[at].tabs.len() - 1);
+                }
+                Request::CloseTab(panel, index) => self.close_tab(panel, index),
+                Request::TabAction(panel, index, action) => {
+                    self.sh.active_panel = panel;
+                    let at = self.panel_index(panel);
+                    self.panels[at].active = index.min(self.panels[at].tabs.len() - 1);
+                    self.run(action, ctx);
+                }
+                Request::MoveTab(from_panel, index, to_panel) => {
+                    let from = self.panel_index(from_panel);
+                    if from_panel != to_panel && index < self.panels[from].tabs.len() {
+                        let tab = self.panels[from].tabs.remove(index);
+                        let emptied = self.panels[from].tabs.is_empty();
+                        if !emptied {
+                            let panel = &mut self.panels[from];
+                            panel.active = panel.active.min(panel.tabs.len() - 1);
+                        }
+                        let to = self.panel_index(to_panel);
+                        self.panels[to].tabs.push(tab);
+                        self.panels[to].active = self.panels[to].tabs.len() - 1;
+                        self.sh.active_panel = to_panel;
+                        if emptied && self.layout.remove(from_panel) {
+                            self.panels.retain(|panel| panel.id != from_panel);
+                        }
+                    }
+                }
+                Request::ReopenClosedTab(index) => {
+                    if index < self.sh.closed_tabs.len() {
+                        let closed = self.sh.closed_tabs.remove(index);
+                        self.add_tab(closed.path, ctx);
+                    }
+                }
+                Request::SaveViewFor(subfolders) => self.remember_view(subfolders),
+                Request::ForgetViewForFolder => {
+                    let dir = self.pane().dir.clone();
+                    self.sh.folder_views.remove(&dir);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FolderTarget {
+    Tab,
+    Split(bool),
+    Window,
+}
+
+/// Pictures zoom by adding to the scale rather than multiplying it.
+fn stepped_scale(scale: ImageScale, step: f32) -> ImageScale {
+    let current = if let ImageScale::Custom(value) = scale { value } else { 1.0 };
+    ImageScale::Custom((current + step).clamp(0.05, 32.0))
+}
+
+fn reveal(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Process::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Process::new("open").arg("-R").arg(path).spawn()?;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        open::that_detached(path.parent().unwrap_or(path))?;
+    }
+    Ok(())
+}
+
+fn open_terminal(dir: &Path) -> std::io::Result<()> {
+    if cfg!(windows) {
+        Process::new("cmd").args(["/c", "start", "cmd"]).current_dir(dir).spawn()?;
+    } else if cfg!(target_os = "macos") {
+        Process::new("open").args(["-a", "Terminal"]).arg(dir).spawn()?;
+    } else {
+        Process::new("x-terminal-emulator").current_dir(dir).spawn()?;
+    }
+    Ok(())
+}

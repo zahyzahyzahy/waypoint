@@ -1,0 +1,685 @@
+//! The tab strip and navigation bar of each panel, and the status bar.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+use eframe::egui::{
+    self, pos2, vec2, Align, Color32, CornerRadius, Frame, Key, Layout, Modifiers, Popup, Rect, RichText, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, UiBuilder,
+};
+
+use super::{check_item, drop_target, gid, icon_button, menu_item, paint_centered_y, small_icon_button, text_galley, tip_for};
+use crate::app::{Action, Modal, Panel, Request, Shared};
+use crate::fsextra;
+use crate::fsops::{self, FolderOrder, SortKey};
+use crate::settings;
+use crate::theme::{draw_folder, draw_icon, Icon};
+use crate::view::{GroupKey, ViewMode};
+
+pub const TAB_BAR_H: f32 = 32.0;
+pub const NAV_BAR_H: f32 = 40.0;
+
+#[derive(Clone, Copy)]
+struct TabDrag {
+    panel: u64,
+    index: usize,
+}
+
+pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
+    let p = sh.palette;
+    ui.painter().rect_filled(full, 0.0, p.side);
+    let count = panel.tabs.len();
+    let room = full.width() - 44.0;
+    let top = full.top() + 4.0;
+
+    let mac = crate::theme::mac_window();
+    // With no sidebar to hold them, the Mac's window buttons sit at the start of the tabs.
+    let gap = if mac && !sh.show_sidebar && full.left() < 1.0 && full.top() < 1.0 { crate::theme::MAC_BUTTONS_W / ui.ctx().zoom_factor() } else { 0.0 };
+    let room = room - gap;
+    let tab_w = (room / count as f32).clamp(70.0, 200.0);
+    let start = full.left() + 6.0 + gap;
+    let strip = ui.interact(full, gid(("tab-strip", panel.id)), if mac { Sense::click_and_drag() } else { Sense::click() });
+    super::window_drag_area(ui, &strip);
+    if strip.double_clicked() && !mac {
+        sh.active_panel = panel.id;
+        sh.pending.push(Action::NewTab);
+    }
+    if let Some(payload) = strip.dnd_release_payload::<TabDrag>() {
+        sh.requests.push(Request::MoveTab(payload.panel, payload.index, panel.id));
+    }
+    if strip.dnd_hover_payload::<TabDrag>().is_some() {
+        ui.painter().rect_stroke(full, 0.0, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+    }
+
+    for index in 0..count {
+        let rect = Rect::from_min_max(
+            pos2(start + index as f32 * tab_w, top),
+            pos2(start + (index + 1) as f32 * tab_w, full.bottom()),
+        );
+        let response = ui.interact(rect, gid(("tab", panel.id, index)), Sense::click_and_drag());
+        response.dnd_set_drag_payload(TabDrag { panel: panel.id, index });
+        let active = index == panel.active;
+        let fill = if active {
+            p.bar
+        } else if response.hovered() {
+            p.hover
+        } else {
+            p.side
+        };
+        let corner = p.radius as u8 + 1;
+        ui.painter().rect_filled(rect.shrink2(vec2(1.0, 0.0)), CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }, fill);
+
+        let label = panel.tabs[index].title();
+        let color = if active { p.text } else { p.dim };
+        let icon = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(13.0, 13.0));
+        if panel.tabs[index].is_virtual() {
+            let which = if fsextra::is_trash(&panel.tabs[index].dir) { Icon::Trash } else { Icon::Computer };
+            draw_icon(ui.painter(), icon, which, p.dim);
+        } else {
+            draw_folder(ui.painter(), icon, p.folder);
+        }
+        let galley = text_galley(ui, &label, 12.5, color, rect.width() - 48.0);
+        paint_centered_y(ui, rect, rect.left() + 26.0, galley);
+
+        if active || ui.rect_contains_pointer(rect) {
+            let close_rect = Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(16.0, 16.0));
+            let close = ui.interact(close_rect, gid(("tab-close", panel.id, index)), Sense::click());
+            if close.hovered() {
+                ui.painter().rect_filled(close_rect, p.radius, p.border);
+            }
+            draw_icon(ui.painter(), close_rect.shrink(3.5), Icon::Close, p.dim);
+            if close.clicked() {
+                sh.requests.push(Request::CloseTab(panel.id, index));
+            }
+        }
+        if response.clicked() {
+            sh.requests.push(Request::ActivateTab(panel.id, index));
+        }
+        if response.middle_clicked() {
+            sh.requests.push(Request::CloseTab(panel.id, index));
+        }
+        let panel_id = panel.id;
+        response.context_menu(|ui| tab_menu(ui, sh, panel_id, index));
+    }
+
+    let plus = Rect::from_center_size(pos2(start + count as f32 * tab_w + 16.0, (top + full.bottom()) / 2.0), vec2(22.0, 22.0));
+    let plus_tip = tip_for(sh, "New tab", Action::NewTab);
+    let plus_response = ui.interact(plus, gid(("tab-new", panel.id)), Sense::click()).on_hover_text(plus_tip);
+    if plus_response.hovered() {
+        ui.painter().rect_filled(plus, p.radius, p.hover);
+    }
+    draw_icon(ui.painter(), plus.shrink(5.0), Icon::Plus, p.dim);
+    if plus_response.clicked() {
+        sh.active_panel = panel.id;
+        sh.pending.push(Action::NewTab);
+    }
+}
+
+fn tab_menu(ui: &mut Ui, sh: &mut Shared, panel: u64, index: usize) {
+    let items: &[(&str, Action)] = &[
+        ("Duplicate tab", Action::DuplicateTab),
+        ("Duplicate to a new window", Action::TabToWindow),
+        ("Move tab left", Action::TabLeft),
+        ("Move tab right", Action::TabRight),
+        ("Close tab", Action::CloseTab),
+        ("Close other tabs", Action::CloseOtherTabs),
+        ("Close tabs to the left", Action::CloseLeftTabs),
+        ("Close tabs to the right", Action::CloseRightTabs),
+        ("Close panel and all its tabs", Action::CloseAllTabs),
+        ("Reopen closed tab", Action::ReopenTab),
+        ("Search tabs", Action::SearchTabs),
+    ];
+    for (label, action) in items {
+        let button = egui::Button::new(*label).shortcut_text(sh.keymap.label_for(*action));
+        if ui.add(button).clicked() {
+            sh.requests.push(Request::TabAction(panel, index, *action));
+        }
+    }
+}
+
+pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
+    let p = sh.palette;
+    ui.painter().rect_filled(full, 0.0, p.bar);
+    let inner = full.shrink2(vec2(6.0, 6.0));
+    let mut bar = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    bar.spacing_mut().item_spacing = vec2(1.0, 0.0);
+    let is_active = sh.active_panel == panel.id;
+
+    let (can_back, can_forward, can_up) = {
+        let pane = panel.pane();
+        (!pane.back.is_empty(), !pane.forward.is_empty(), pane.can_go_up())
+    };
+    let buttons = [
+        (Icon::Back, "Back", Action::Back, can_back),
+        (Icon::Forward, "Forward", Action::Forward, can_forward),
+        (Icon::Up, "Parent folder", Action::Up, can_up),
+        (Icon::Reload, "Refresh", Action::Reload, true),
+    ];
+    let wide = full.width() > 760.0;
+    let very_wide = full.width() > 980.0;
+    for (icon, tip, action, enabled) in buttons {
+        if !wide && action == Action::Forward {
+            continue;
+        }
+        if icon_button(&mut bar, &p, icon, &tip_for(sh, tip, action), enabled, false).clicked() {
+            sh.active_panel = panel.id;
+            sh.pending.push(action);
+        }
+    }
+    bar.add_space(4.0);
+
+    // Right-hand controls are placed first so the path bar can take whatever is left.
+    bar.with_layout(Layout::right_to_left(Align::Center), |bar| {
+        bar.spacing_mut().item_spacing = vec2(1.0, 0.0);
+        let menu = icon_button(bar, &p, Icon::Menu, "Menu", true, false);
+        Popup::menu(&menu).show(|ui| main_menu(ui, sh));
+
+        let inspecting = panel.inspector.open;
+        let tip = tip_for(sh, "Inspector", Action::ToggleInspector);
+        if icon_button(bar, &p, Icon::Preview, &tip, true, inspecting).clicked() {
+            sh.active_panel = panel.id;
+            sh.pending.push(Action::ToggleInspector);
+        }
+        let view_icon = match panel.pane().view_settings.mode {
+            ViewMode::Details => Icon::List,
+            ViewMode::Tree => Icon::Tree,
+            ViewMode::List => Icon::Sort,
+            _ => Icon::Grid,
+        };
+        let view_button = icon_button(bar, &p, view_icon, "View, sorting and groups", true, false);
+        if view_button.clicked() {
+            sh.active_panel = panel.id;
+        }
+        Popup::menu(&view_button).show(|ui| view_menu(ui, panel, sh));
+
+        if wide {
+            let tip = tip_for(sh, "Split right", Action::SplitRight);
+            if icon_button(bar, &p, Icon::Split, &tip, true, false).clicked() {
+                sh.active_panel = panel.id;
+                sh.pending.push(Action::SplitRight);
+            }
+        }
+        if very_wide {
+            let tip = tip_for(sh, "Split below", Action::SplitBottom);
+            if icon_button(bar, &p, Icon::SplitDown, &tip, true, false).clicked() {
+                sh.active_panel = panel.id;
+                sh.pending.push(Action::SplitBottom);
+            }
+            view_state_button(bar, panel, sh);
+            let bookmarked = sh.bookmarks.contains(&panel.pane().dir);
+            let tip = tip_for(sh, "Bookmark this folder", Action::ToggleBookmark);
+            if icon_button(bar, &p, Icon::Star, &tip, !panel.pane().is_virtual(), bookmarked).clicked() {
+                sh.active_panel = panel.id;
+                sh.pending.push(Action::ToggleBookmark);
+            }
+        }
+        bar.add_space(3.0);
+        if wide {
+            let types_on = !panel.pane().hidden_types.is_empty();
+            let tip = tip_for(sh, "Show or hide file types", Action::TypesPopup);
+            if icon_button(bar, &p, Icon::Funnel, &tip, true, types_on).clicked() {
+                sh.active_panel = panel.id;
+                sh.pending.push(Action::TypesPopup);
+            }
+            let deep = panel.pane().deep;
+            let tip = tip_for(sh, "Include all subfolders", Action::ToggleSubfolders);
+            if icon_button(bar, &p, Icon::Layers, &tip, !panel.pane().is_virtual(), deep).clicked() {
+                sh.active_panel = panel.id;
+                sh.pending.push(Action::ToggleSubfolders);
+            }
+        }
+        filter_box(bar, panel, sh);
+        bar.add_space(4.0);
+        let width = bar.available_width();
+        bar.with_layout(Layout::left_to_right(Align::Center), |bar| {
+            bar.set_width(width);
+            path_bar(bar, panel, sh, is_active);
+        });
+    });
+}
+
+/// Shows whether this folder's view is saved, and offers to change that.
+fn view_state_button(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
+    let p = sh.palette;
+    let dir = panel.pane().dir.clone();
+    let state = settings::view_for(&sh.folder_views, &dir).map(|(saved, inherited)| (saved.view == panel.pane().view_settings, saved.subfolders, inherited));
+    let tip = match state {
+        None => "No saved view for this folder".to_owned(),
+        Some((true, false, _)) => "View saved for this folder".to_owned(),
+        Some((true, true, false)) => "View saved for this folder and subfolders".to_owned(),
+        Some((true, _, true)) => "View comes from a parent folder".to_owned(),
+        Some((false, _, _)) => "View changed since it was saved".to_owned(),
+    };
+    let button = icon_button(ui, &p, Icon::Save, &tip, !panel.pane().is_virtual(), state.is_some());
+    Popup::menu(&button).show(|ui| {
+        let own = sh.folder_views.get(&dir).map(|saved| saved.subfolders);
+        ui.label(RichText::new(tip).color(p.dim).size(12.0));
+        ui.separator();
+        if ui.add(egui::Button::new("Don't save").selected(own.is_none())).clicked() {
+            sh.requests.push(Request::ForgetViewForFolder);
+        }
+        if ui.add(egui::Button::new("This folder").selected(own == Some(false))).clicked() {
+            sh.requests.push(Request::SaveViewFor(false));
+        }
+        if ui.add(egui::Button::new("This folder and subfolders").selected(own == Some(true))).clicked() {
+            sh.requests.push(Request::SaveViewFor(true));
+        }
+        ui.separator();
+        menu_item(ui, sh, "Restore the saved view", Action::RestoreView);
+        menu_item(ui, sh, "Make this view the default", Action::SetDefaultView);
+    });
+}
+
+fn view_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
+    let view = panel.pane().view_settings.clone();
+    ui.set_min_width(220.0);
+    for (mode, action) in [
+        (ViewMode::Details, Action::ViewDetails),
+        (ViewMode::Tree, Action::ViewTree),
+        (ViewMode::List, Action::ViewList),
+        (ViewMode::Medium, Action::ViewMedium),
+        (ViewMode::Large, Action::ViewLarge),
+        (ViewMode::Huge, Action::ViewHuge),
+    ] {
+        check_item(ui, sh, mode.label(), action, view.mode == mode);
+    }
+    ui.separator();
+    ui.menu_button("Sort by", |ui| {
+        let sorts = [
+            ("Name", SortKey::Name, Action::SortName),
+            ("Date modified", SortKey::Modified, Action::SortModified),
+            ("Date created", SortKey::Created, Action::SortCreated),
+            ("Date accessed", SortKey::Accessed, Action::SortAccessed),
+            ("Type", SortKey::Kind, Action::SortType),
+            ("Size", SortKey::Size, Action::SortSize),
+            ("Number of items", SortKey::Items, Action::SortItems),
+        ];
+        for (label, key, action) in sorts {
+            check_item(ui, sh, label, action, view.sort == key);
+        }
+        if fsextra::is_trash(&panel.pane().dir) {
+            check_item(ui, sh, "Date deleted", Action::SortDeleted, view.sort == SortKey::Deleted);
+            check_item(ui, sh, "Original location", Action::SortOriginal, view.sort == SortKey::Original);
+        }
+        if fsextra::is_computer(&panel.pane().dir) {
+            check_item(ui, sh, "Free space", Action::SortFree, view.sort == SortKey::FreeSpace);
+            check_item(ui, sh, "File system", Action::SortFileSystem, view.sort == SortKey::FileSystem);
+            check_item(ui, sh, "How full", Action::SortPercent, view.sort == SortKey::PercentFull);
+        }
+        ui.separator();
+        let order = view.folder_order;
+        let label = match order {
+            FolderOrder::First => "Folders first",
+            FolderOrder::Last => "Folders last",
+            FolderOrder::Mixed => "Folders mixed in",
+        };
+        menu_item(ui, sh, label, Action::CycleFolderOrder);
+    });
+    ui.menu_button("Group by", |ui| {
+        let groups = [
+            ("None", GroupKey::None, Action::GroupNone),
+            ("Name", GroupKey::Name, Action::GroupName),
+            ("Size", GroupKey::Size, Action::GroupSize),
+            ("Date modified", GroupKey::Modified, Action::GroupModified),
+            ("Date created", GroupKey::Created, Action::GroupCreated),
+            ("Date accessed", GroupKey::Accessed, Action::GroupAccessed),
+            ("Type", GroupKey::Kind, Action::GroupType),
+            ("Number of items", GroupKey::Items, Action::GroupItems),
+        ];
+        for (label, key, action) in groups {
+            check_item(ui, sh, label, action, view.group == key);
+        }
+        if fsextra::is_trash(&panel.pane().dir) {
+            check_item(ui, sh, "Date deleted", Action::GroupDeleted, view.group == GroupKey::Deleted);
+            check_item(ui, sh, "Original location", Action::GroupOriginal, view.group == GroupKey::Original);
+        }
+        if fsextra::is_computer(&panel.pane().dir) {
+            check_item(ui, sh, "Free space", Action::GroupFree, view.group == GroupKey::FreeSpace);
+            check_item(ui, sh, "File system", Action::GroupFileSystem, view.group == GroupKey::FileSystem);
+            check_item(ui, sh, "How full", Action::GroupPercent, view.group == GroupKey::PercentFull);
+        }
+        ui.separator();
+        menu_item(ui, sh, "Close all groups", Action::CollapseGroups);
+        menu_item(ui, sh, "Open all groups", Action::ExpandGroups);
+    });
+    ui.separator();
+    check_item(ui, sh, "Folders", Action::ToggleFolders, view.show_folders);
+    check_item(ui, sh, "Files", Action::ToggleFiles, view.show_files);
+    let settings = sh.settings.clone();
+    check_item(ui, sh, "Hidden files", Action::ToggleHidden, settings.show_hidden);
+    check_item(ui, sh, "System files", Action::ToggleSystem, settings.show_system);
+    check_item(ui, sh, "File extensions", Action::ToggleExtension, settings.show_extension);
+    ui.separator();
+    menu_item(ui, sh, "Bigger icons", Action::ZoomIn);
+    menu_item(ui, sh, "Smaller icons", Action::ZoomOut);
+    let pinned = panel.pane().pin_filter;
+    check_item(ui, sh, "Keep filter when changing folder", Action::TogglePinFilter, pinned);
+}
+
+fn main_menu(ui: &mut Ui, sh: &mut Shared) {
+    ui.set_min_width(240.0);
+    menu_item(ui, sh, "All commands", Action::Commands);
+    menu_item(ui, sh, "Quick commands", Action::QuickCommands);
+    menu_item(ui, sh, "Go to a folder", Action::GoTo);
+    menu_item(ui, sh, "Settings", Action::Options);
+    menu_item(ui, sh, "Connect to a shared folder", Action::ConnectShare);
+    ui.separator();
+    menu_item(ui, sh, "New folder", Action::NewFolder);
+    menu_item(ui, sh, "New file", Action::NewFile);
+    menu_item(ui, sh, "Include all subfolders", Action::ToggleSubfolders);
+    menu_item(ui, sh, "Show or hide file types", Action::TypesPopup);
+    ui.separator();
+    menu_item(ui, sh, "Split right", Action::SplitRight);
+    menu_item(ui, sh, "Split below", Action::SplitBottom);
+    menu_item(ui, sh, "Make all panels equal", Action::EvenPanels);
+    menu_item(ui, sh, "Save this layout", Action::SaveLayout);
+    menu_item(ui, sh, "Load a layout", Action::LoadLayout);
+    ui.separator();
+    menu_item(ui, sh, "Bookmark this folder", Action::ToggleBookmark);
+    menu_item(ui, sh, "Remember this view for this folder", Action::CycleFolderView);
+    menu_item(ui, sh, "Open terminal here", Action::OpenTerminal);
+    menu_item(ui, sh, "Show in system file manager", Action::Reveal);
+    ui.separator();
+    menu_item(ui, sh, "Show all drives", Action::OpenComputer);
+    menu_item(ui, sh, "Show the trash", Action::OpenTrash);
+}
+
+fn filter_box(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
+    let p = sh.palette;
+    let ctx = ui.ctx().clone();
+    let id = gid(("filter", panel.id));
+    if sh.focus_filter == Some(panel.id) {
+        sh.focus_filter = None;
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    let pane = panel.pane_mut();
+    let count = pane.view.len();
+    let hint = if pane.deep { "Search below here…".to_owned() } else { format!("Filter {count} items…") };
+    let size = vec2((ui.available_width() * 0.36).clamp(90.0, 230.0), 28.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+    let active = pane.deep || !pane.filter.is_empty() || ctx.memory(|m| m.has_focus(id));
+    let stroke = if active { p.accent } else { p.border };
+    child.painter().rect(rect, p.radius, p.field, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    let icon = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
+    draw_icon(child.painter(), icon, Icon::Search, p.dim);
+    let edit_rect = Rect::from_min_max(pos2(rect.left() + 25.0, rect.top() + 4.0), pos2(rect.right() - 6.0, rect.bottom() - 4.0));
+    let response = child.put(
+        edit_rect,
+        TextEdit::singleline(&mut pane.filter).id(id).hint_text(hint).frame(Frame::NONE).desired_width(edit_rect.width()),
+    );
+    if response.changed() {
+        pane.filter_changed(&ctx);
+    }
+    if response.lost_focus() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if pane.deep {
+            pane.filter.clear();
+            pane.set_deep(false, &ctx);
+        } else if !pane.filter.is_empty() {
+            pane.filter.clear();
+            pane.filter_changed(&ctx);
+        }
+    }
+    // Down arrow hands the keyboard back to the list.
+    if response.has_focus() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+        response.surrender_focus();
+        pane.move_cursor(1, false);
+    }
+}
+
+/// `C:\Users\me` becomes clickable pieces `C:`, `Users`, `me`.
+fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
+    if fsextra::is_computer(dir) {
+        return vec![("Computer".to_owned(), dir.to_path_buf())];
+    }
+    if fsextra::is_trash(dir) {
+        return vec![("Trash".to_owned(), dir.to_path_buf())];
+    }
+    let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
+    let mut so_far = PathBuf::new();
+    let mut pending_prefix = None;
+    for component in dir.components() {
+        so_far.push(component);
+        match component {
+            Component::Prefix(prefix) => {
+                pending_prefix = Some(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => {
+                let label = pending_prefix.take().unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") { "Macintosh HD".to_owned() } else { "/".to_owned() }
+                });
+                crumbs.push((label, so_far.clone()));
+            }
+            other => crumbs.push((other.as_os_str().to_string_lossy().into_owned(), so_far.clone())),
+        }
+    }
+    crumbs
+}
+
+/// With compact paths on, a path inside the home folder starts from there.
+fn trim_to_home(crumbs: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
+    let Some(home) = dirs::home_dir() else { return crumbs };
+    match crumbs.iter().position(|(_, path)| *path == home) {
+        Some(at) => crumbs.into_iter().skip(at).collect(),
+        None => crumbs,
+    }
+}
+
+fn path_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, is_active: bool) {
+    let p = sh.palette;
+    let ctx = ui.ctx().clone();
+    let panel_id = panel.id;
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0));
+    let rect = Rect::from_center_size(pos2(rect.center().x, ui.max_rect().center().y), rect.size());
+    ui.allocate_rect(rect, Sense::hover());
+    let border = if is_active { p.border } else { p.border.gamma_multiply(0.6) };
+    ui.painter().rect(rect, p.radius, p.field, Stroke::new(1.0, border), StrokeKind::Inside);
+
+    if sh.path_edit.as_ref().is_some_and(|(id, _)| *id == panel_id) {
+        let Some((_, mut text)) = sh.path_edit.take() else { return };
+        let inner = rect.shrink2(vec2(9.0, 4.0));
+        let edit = TextEdit::singleline(&mut text).id(gid(("path-edit", panel_id))).frame(Frame::NONE).desired_width(inner.width());
+        let response = ui.put(inner, edit);
+        if !response.has_focus() && !response.lost_focus() {
+            response.request_focus();
+        }
+        if response.lost_focus() {
+            if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                sh.active_panel = panel_id;
+                sh.requests.push(Request::OpenPathText(text));
+            }
+            return; // Closes the box.
+        }
+        sh.path_edit = Some((panel_id, text));
+        return;
+    }
+
+    // Clicking the empty part of the bar switches to typing a path.
+    let background = ui.interact(rect, gid(("path-background", panel_id)), Sense::click());
+    if background.clicked() {
+        sh.active_panel = panel_id;
+        sh.pending.push(Action::FocusPath);
+    }
+
+    let dir = panel.pane().dir.clone();
+    let mut crumbs = crumbs_of(&dir);
+    if sh.settings.compact_paths {
+        crumbs = trim_to_home(crumbs);
+    }
+    let current_count = crumbs.len();
+    // Folders below this one that were visited, faintly, so stepping back in is one click.
+    if sh.settings.breadcrumb_trail {
+        if let Some(rest) = panel.pane().trail.as_deref().and_then(|trail| trail.strip_prefix(&dir).ok()) {
+            let mut path = dir.clone();
+            for part in rest.components() {
+                path.push(part);
+                crumbs.push((part.as_os_str().to_string_lossy().into_owned(), path.clone()));
+            }
+        }
+    }
+
+    let galleys: Vec<_> = crumbs
+        .iter()
+        .enumerate()
+        .map(|(index, (label, _))| text_galley(ui, label, 13.0, if index < current_count { p.text } else { p.faint }, 240.0))
+        .collect();
+    const CHEVRON: f32 = 13.0;
+    const PAD: f32 = 6.0;
+    // When the path is too long, the end of it is what matters.
+    let available = rect.width() - 22.0;
+    let widths: Vec<f32> = galleys.iter().map(|galley| galley.size().x + PAD * 2.0 + CHEVRON).collect();
+    let shown_end = current_count.min(widths.len());
+    let mut used: f32 = widths[..shown_end].iter().sum();
+    let mut first = 0;
+    while used > available && first + 1 < shown_end {
+        used -= widths[first];
+        first += 1;
+    }
+    let last = (shown_end..widths.len()).fold(shown_end, |end, index| {
+        used += widths[index];
+        if used <= available { index + 1 } else { end }
+    });
+
+    let mut x = rect.left() + 3.0;
+    let center = rect.center().y;
+    if first > 0 {
+        let dots = text_galley(ui, "…", 13.0, p.dim, 30.0);
+        x += 5.0;
+        ui.painter().galley(pos2(x, center - dots.size().y / 2.0), dots, Color32::PLACEHOLDER);
+        x += 13.0;
+    }
+    for index in first..last {
+        let (_, path) = &crumbs[index];
+        let galley = galleys[index].clone();
+        let width = (galley.size().x + PAD * 2.0).min((rect.right() - x - 3.0).max(1.0));
+        let crumb = Rect::from_min_size(pos2(x, center - 11.0), vec2(width, 22.0));
+        let response = ui.interact(crumb, gid(("crumb", panel_id, index)), Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(crumb, p.radius, p.hover);
+        }
+        drop_target(ui, &response, path, sh, crumb);
+        ui.painter().galley(pos2(x + PAD, center - galley.size().y / 2.0), galley, Color32::PLACEHOLDER);
+        if response.clicked() && index + 1 != current_count {
+            sh.active_panel = panel_id;
+            sh.requests.push(Request::Navigate(path.clone()));
+        }
+        x += width;
+        // The arrow after each piece lists what's inside it.
+        if !fsextra::is_virtual(path) && x + CHEVRON < rect.right() {
+            let arrow = Rect::from_min_size(pos2(x, center - 9.0), vec2(CHEVRON, 18.0));
+            let arrow_response = ui.interact(arrow, gid(("crumb-arrow", panel_id, index)), Sense::click());
+            let color = if arrow_response.hovered() { p.text } else { p.faint };
+            if arrow_response.hovered() {
+                ui.painter().rect_filled(arrow, p.radius, p.hover);
+            }
+            draw_icon(ui.painter(), Rect::from_center_size(arrow.center(), vec2(10.0, 10.0)), Icon::Forward, color);
+            if arrow_response.clicked() {
+                let at = pos2(arrow.left(), rect.bottom() + 2.0);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let list_dir = path.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(super::subfolders_of(&list_dir));
+                });
+                sh.active_panel = panel_id;
+                sh.modal = Some(Modal::FolderDropdown { dir: path.clone(), children: None, rx: Some(rx), query: String::new(), selected: 0, fresh: true, at });
+            }
+            x += CHEVRON;
+        }
+    }
+}
+
+/// The view's name and the zoom slider, at the right of the status bar.
+fn zoom_controls(ui: &mut Ui, app: &mut crate::app::App) {
+    let p = app.sh.palette;
+    let view = &app.pane().view_settings;
+    let (mode, mut zoom) = (view.mode, view.content_zoom);
+    ui.add_space(8.0);
+    ui.label(RichText::new(format!("{:.0}%", zoom * 100.0)).size(12.0).color(p.dim));
+    ui.spacing_mut().slider_width = 90.0;
+    if ui.add(egui::Slider::new(&mut zoom, 0.0..=1.0).show_value(false)).on_hover_text("Zoom: pinch, or Cmd or Ctrl with the scroll wheel").changed() {
+        app.sh.requests.push(Request::ContentZoom(zoom));
+    }
+    ui.add_space(4.0);
+    let button = ui.add(egui::Button::new(RichText::new(super::settings_page::view_name(mode)).size(12.0)).frame(false));
+    let sh = &mut app.sh;
+    Popup::menu(&button).show(|ui| {
+        for (choice, action) in [
+            (ViewMode::Details, Action::ViewDetails),
+            (ViewMode::Tree, Action::ViewTree),
+            (ViewMode::List, Action::ViewList),
+            (ViewMode::Medium, Action::ViewMedium),
+            (ViewMode::Large, Action::ViewLarge),
+            (ViewMode::Huge, Action::ViewHuge),
+        ] {
+            check_item(ui, sh, choice.label(), action, mode == choice);
+        }
+    });
+    ui.add_space(8.0);
+}
+
+pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
+    let p = app.sh.palette;
+    ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+    ui.horizontal_centered(|ui| {
+        let pane = app.pane();
+        let mut text = if pane.loading && pane.deep {
+            format!("Searching… {} found", pane.view.len())
+        } else if pane.loading {
+            format!("Loading… {}", pane.view.len())
+        } else {
+            let noun = if pane.view.len() == 1 { "item" } else { "items" };
+            format!("{} {noun}", pane.view.len())
+        };
+        if pane.selected_count > 0 {
+            text.push_str(&format!("   ·   {} selected", pane.selected_count));
+            if pane.selected_size > 0 {
+                text.push_str(&format!(", {}", fsops::format_size(pane.selected_size)));
+            }
+        }
+        if pane.hidden_count > 0 {
+            text.push_str(&format!("   ·   {} hidden", pane.hidden_count));
+        }
+        ui.label(RichText::new(text).size(12.0).color(p.dim));
+
+        let (running, done, total, label) = {
+            let state = app.sh.worker.progress.lock().unwrap();
+            (state.running, state.done, state.total, state.label.clone())
+        };
+        if running {
+            let fraction = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            ui.add(egui::ProgressBar::new(fraction).desired_width(140.0).desired_height(6.0));
+            ui.label(RichText::new(label).size(12.0).color(p.dim));
+            if ui.small_button("Stop").clicked() {
+                app.sh.worker.cancel.store(true, Ordering::Relaxed);
+            }
+        } else if let Some(toast) = &app.sh.toast {
+            let color = if toast.is_error { p.danger } else { p.dim };
+            ui.add(egui::Label::new(RichText::new(&toast.text).size(12.0).color(color)).truncate());
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+            let tip = tip_for(&app.sh, "Settings", Action::Options);
+            if small_icon_button(ui, &p, Icon::Gear, &tip, false).clicked() {
+                app.sh.pending.push(Action::Options);
+            }
+            let (icon, tip) = if p.dark { (Icon::Sun, "Switch to light") } else { (Icon::Moon, "Switch to dark") };
+            if small_icon_button(ui, &p, icon, tip, false).clicked() {
+                app.sh.pending.push(Action::ToggleTheme);
+            }
+            let tip = tip_for(&app.sh, "Show hidden files", Action::ToggleHidden);
+            let hidden_on = app.sh.settings.show_hidden;
+            if small_icon_button(ui, &p, Icon::Hidden, &tip, hidden_on).clicked() {
+                app.sh.pending.push(Action::ToggleHidden);
+            }
+            let tip = tip_for(&app.sh, "Sidebar", Action::ToggleSidebar);
+            let sidebar_on = app.sh.show_sidebar;
+            if small_icon_button(ui, &p, Icon::List, &tip, sidebar_on).clicked() {
+                app.sh.pending.push(Action::ToggleSidebar);
+            }
+            if ui.available_width() > 320.0 {
+                zoom_controls(ui, app);
+            }
+        });
+    });
+}

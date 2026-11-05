@@ -1,0 +1,622 @@
+//! More disk work: folder sizes, drives, the trash, shortcuts and renaming many files at once.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+#[cfg(not(target_os = "macos"))]
+use std::time::{Duration, UNIX_EPOCH};
+
+use eframe::egui;
+
+use crate::fsops::{describe_error, CancelOnDrop, Entry, Kind, ListMsg, Place};
+
+/// Listing these names shows drives and the trash rather than a real folder.
+pub const COMPUTER: &str = "computer:";
+pub const TRASH: &str = "trash:";
+
+pub fn is_virtual(path: &Path) -> bool {
+    path == Path::new(COMPUTER) || path == Path::new(TRASH)
+}
+
+pub fn is_trash(path: &Path) -> bool {
+    path == Path::new(TRASH)
+}
+
+pub fn is_computer(path: &Path) -> bool {
+    path == Path::new(COMPUTER)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Folder sizes
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct DirStats {
+    pub size: u64,
+    pub files: u64,
+    pub folders: u64,
+    /// Subfolders that couldn't be read, which makes the totals a lower bound.
+    pub unreadable: u64,
+}
+
+impl DirStats {
+    pub fn add(&mut self, other: &DirStats) {
+        self.size += other.size;
+        self.files += other.files;
+        self.folders += other.folders;
+        self.unreadable += other.unreadable;
+    }
+}
+
+/// Adds up everything below a folder. Links aren't followed, so a loop can't trap it.
+pub fn scan_dir_stats(root: &Path, stop: &AtomicBool) -> DirStats {
+    let mut stats = DirStats::default();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(read) = fs::read_dir(&dir) else {
+            stats.unreadable += 1;
+            continue;
+        };
+        for item in read.flatten() {
+            let Ok(meta) = item.metadata() else { continue };
+            if meta.is_dir() {
+                stats.folders += 1;
+                pending.push(item.path());
+            } else {
+                stats.files += 1;
+                stats.size += meta.len();
+            }
+        }
+    }
+    stats
+}
+
+fn stats_cache() -> &'static Mutex<HashMap<PathBuf, DirStats>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, DirStats>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn cached_stats(path: &Path) -> Option<DirStats> {
+    stats_cache().lock().unwrap().get(path).copied()
+}
+
+pub fn forget_stats(paths: &[PathBuf]) {
+    let mut cache = stats_cache().lock().unwrap();
+    for path in paths {
+        cache.remove(path);
+    }
+}
+
+/// Works through the folders one at a time; dropping the guard stops it.
+pub fn spawn_stats(dirs: Vec<PathBuf>, ctx: egui::Context) -> (Receiver<(PathBuf, DirStats)>, CancelOnDrop) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        for dir in dirs {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let stats = scan_dir_stats(&dir, &stop);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            stats_cache().lock().unwrap().insert(dir.clone(), stats);
+            if tx.send((dir, stats)).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (rx, CancelOnDrop(cancel))
+}
+
+// ------------------------------------------------------------------------------------------------
+// Drives
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub file_system: String,
+    pub total: u64,
+    pub free: u64,
+    pub removable: bool,
+}
+
+impl DriveInfo {
+    pub fn percent_full(&self) -> u64 {
+        (self.total.saturating_sub(self.free) * 100).checked_div(self.total).unwrap_or(0)
+    }
+}
+
+#[derive(Clone)]
+pub struct Volume {
+    pub place: Place,
+    pub info: DriveInfo,
+}
+
+fn is_user_volume(mount: &Path) -> bool {
+    if cfg!(target_os = "macos") {
+        // A Mac mounts many system helpers; people only think of the main disk and /Volumes.
+        return mount == Path::new("/") || mount.starts_with("/Volumes");
+    }
+    if cfg!(windows) {
+        return true;
+    }
+    let text = mount.to_string_lossy();
+    !["/proc", "/sys", "/dev", "/run", "/snap", "/boot"].iter().any(|skip| text.starts_with(skip))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiskClass {
+    HardDisk,
+    Network,
+    Other,
+}
+
+/// What kind of disk a folder is on. The list of disks is read once and kept.
+pub fn disk_class(path: &Path) -> DiskClass {
+    static DISKS: std::sync::OnceLock<Vec<(PathBuf, DiskClass)>> = std::sync::OnceLock::new();
+    let disks = DISKS.get_or_init(|| {
+        let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else { return Vec::new() };
+        disks.iter().map(|disk| {
+            let system = disk.file_system().to_string_lossy().to_lowercase();
+            let class = if ["nfs", "smb", "cifs", "afp", "webdav", "9p"].iter().any(|name| system.contains(name)) {
+                DiskClass::Network
+            } else if disk.kind() == sysinfo::DiskKind::HDD {
+                DiskClass::HardDisk
+            } else {
+                DiskClass::Other
+            };
+            (disk.mount_point().to_path_buf(), class)
+        }).collect()
+    });
+    if path.to_string_lossy().starts_with(r"\\") {
+        return DiskClass::Network;
+    }
+    disks.iter().filter(|(mount, _)| path.starts_with(mount)).max_by_key(|(mount, _)| mount.as_os_str().len()).map_or(DiskClass::Other, |(_, class)| *class)
+}
+
+/// A disconnected network drive can hang for seconds, so call this on a background thread.
+pub fn find_volumes() -> Vec<Volume> {
+    let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else { return Vec::new() };
+    let mut volumes: Vec<Volume> = Vec::new();
+    for disk in disks.iter() {
+        let mount = disk.mount_point().to_path_buf();
+        if !is_user_volume(&mount) || volumes.iter().any(|v| v.place.path == mount) {
+            continue;
+        }
+        let name = disk.name().to_string_lossy().into_owned();
+        let label = if cfg!(windows) {
+            let letter = mount.to_string_lossy().trim_end_matches('\\').to_owned();
+            let shown = if name.is_empty() { "Local disk".to_owned() } else { name };
+            format!("{shown} ({letter})")
+        } else if mount == Path::new("/") {
+            if cfg!(target_os = "macos") { "Macintosh HD".to_owned() } else { "Computer".to_owned() }
+        } else if name.is_empty() {
+            mount.file_name().map_or_else(|| mount.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+        } else {
+            name
+        };
+        let info = DriveInfo {
+            file_system: disk.file_system().to_string_lossy().to_uppercase(),
+            total: disk.total_space(),
+            free: disk.available_space(),
+            removable: disk.is_removable(),
+        };
+        volumes.push(Volume { place: Place { label, path: mount }, info });
+    }
+    volumes.sort_by(|a, b| a.place.path.cmp(&b.place.path));
+    volumes
+}
+
+/// Handles the locations that aren't real folders. Returns false for ordinary folders.
+pub(crate) fn list_virtual(dir: &Path, tx: &Sender<ListMsg>) -> bool {
+    if is_computer(dir) {
+        let drives = find_volumes().into_iter().map(|volume| {
+            let mut entry = Entry::virtual_item(volume.place.label, volume.place.path, true, Kind::Folder);
+            entry.size = volume.info.total;
+            entry.drive = Some(volume.info);
+            entry
+        });
+        let _ = tx.send(ListMsg::Batch(drives.collect()));
+        let _ = tx.send(ListMsg::Done(None));
+        return true;
+    }
+    if is_trash(dir) {
+        match list_trash() {
+            Ok(entries) => {
+                let _ = tx.send(ListMsg::Batch(entries));
+                let _ = tx.send(ListMsg::Done(None));
+            }
+            Err(message) => {
+                let _ = tx.send(ListMsg::Done(Some(message)));
+            }
+        }
+        return true;
+    }
+    false
+}
+
+// ------------------------------------------------------------------------------------------------
+// The trash
+
+/// What's needed to restore or remove something in the trash.
+#[cfg(not(target_os = "macos"))]
+pub type TrashRef = trash::TrashItem;
+
+/// A Mac offers no way to list the trash with original locations, so this is the file in ~/.Trash.
+#[cfg(target_os = "macos")]
+pub type TrashRef = PathBuf;
+
+#[cfg(not(target_os = "macos"))]
+fn list_trash() -> Result<Vec<Entry>, String> {
+    use trash::os_limited;
+    let items = os_limited::list().map_err(|e| e.to_string())?;
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.name.to_string_lossy().into_owned();
+        let path = item.original_parent.join(&item.name);
+        let lower = name.to_lowercase();
+        let meta = os_limited::metadata(&item).ok();
+        let is_dir = matches!(meta.as_ref().map(|m| &m.size), Some(trash::TrashItemSize::Entries(_)));
+        let mut entry = Entry::virtual_item(name, path, false, crate::fsops::kind_of(&lower, is_dir));
+        entry.is_dir = is_dir;
+        entry.is_file = false; // It isn't at its old location, so nothing may try to open it there.
+        if let Some(trash::TrashItemSize::Bytes(bytes)) = meta.map(|m| m.size) {
+            entry.size = bytes;
+        }
+        entry.deleted = Some(UNIX_EPOCH + Duration::from_secs(item.time_deleted.max(0) as u64));
+        entry.original = Some(item.original_parent.to_string_lossy().into_owned());
+        entry.trash = Some(item);
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+#[cfg(target_os = "macos")]
+fn list_trash() -> Result<Vec<Entry>, String> {
+    let dir = dirs::home_dir().ok_or("Can't find your home folder.")?.join(".Trash");
+    let read = fs::read_dir(&dir).map_err(|e| {
+        format!("{} A Mac asks you to allow Full Disk Access for this.", describe_error(&e))
+    })?;
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let Ok(meta) = item.metadata() else { continue };
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name == ".DS_Store" {
+            continue;
+        }
+        let mut entry = Entry::build(name, item.path(), &meta);
+        entry.trash = Some(item.path());
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn restore_items(items: Vec<TrashRef>) -> Result<(), String> {
+    trash::os_limited::restore_all(items).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn restore_items(_items: Vec<TrashRef>) -> Result<(), String> {
+    Err("A Mac only restores from the Trash through Finder: use Show in Finder, then Put Back.".to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn purge_items(items: Vec<TrashRef>) -> Result<(), String> {
+    trash::os_limited::purge_all(items).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn purge_items(items: Vec<TrashRef>) -> Result<(), String> {
+    for path in items {
+        let result = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        result.map_err(|e| describe_error(&e))?;
+    }
+    Ok(())
+}
+
+/// Everything in the trash, for emptying or restoring it all.
+pub fn all_trash_items() -> Result<Vec<TrashRef>, String> {
+    Ok(list_trash()?.into_iter().filter_map(|entry| entry.trash).collect())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Shortcuts and new files
+
+#[cfg(unix)]
+pub fn make_link(source: &Path, target: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(source, target).map_err(|e| describe_error(&e))
+}
+
+#[cfg(windows)]
+pub fn make_link(source: &Path, target: &Path) -> Result<(), String> {
+    let result = if source.is_dir() {
+        std::os::windows::fs::symlink_dir(source, target)
+    } else {
+        std::os::windows::fs::symlink_file(source, target)
+    };
+    result.map_err(|e| {
+        if e.raw_os_error() == Some(1314) {
+            "Windows only allows this with Developer Mode on or as an administrator.".to_owned()
+        } else {
+            describe_error(&e)
+        }
+    })
+}
+
+pub fn new_file_path(dir: &Path) -> PathBuf {
+    let first = dir.join("New file.txt");
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    (2u32..)
+        .map(|n| dir.join(format!("New file {n}.txt")))
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .expect("a free name always exists")
+}
+
+/// Fails rather than replacing anything already there.
+pub fn create_empty_file(path: &Path) -> Result<(), String> {
+    fs::OpenOptions::new().write(true).create_new(true).open(path).map(|_| ()).map_err(|e| describe_error(&e))
+}
+
+/// Puts quotes around a path only if it needs them to be used as one word.
+pub fn quote_if_needed(path: &str) -> String {
+    if path.contains(char::is_whitespace) {
+        format!("\"{path}\"")
+    } else {
+        path.to_owned()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Renaming many files at once
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LetterCase {
+    Keep,
+    Upper,
+    Lower,
+}
+
+pub struct RenameSource {
+    pub path: PathBuf,
+    pub created: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+}
+
+fn date_text(time: Option<SystemTime>) -> String {
+    let Some(time) = time else { return String::new() };
+    let date: chrono::DateTime<chrono::Local> = time.into();
+    date.format("%Y-%m-%d").to_string()
+}
+
+/// Fills in a pattern such as `Holiday {n}{ext}` for one file. `{n}` counts up from `start` and is
+/// padded to `width` digits, `{n:3}` pads it to three digits, and `{name}`, `{ext}`, `{date}`, `{created}` and `{modified}`
+/// stand for the old name, its extension and three dates.
+pub fn apply_pattern(pattern: &str, source: &RenameSource, number: u64, width: usize, case: LetterCase) -> String {
+    let stem = source.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = source.path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let token = &after[..close];
+        match token {
+            "name" => out.push_str(&stem),
+            "ext" => out.push_str(&ext),
+            "n" => out.push_str(&format!("{number:0width$}")),
+            "date" => out.push_str(&date_text(Some(SystemTime::now()))),
+            "created" => out.push_str(&date_text(source.created)),
+            "modified" => out.push_str(&date_text(source.modified)),
+            other => match other.strip_prefix("n:").and_then(|w| w.parse::<usize>().ok()) {
+                Some(width) => out.push_str(&format!("{number:0width$}")),
+                None => out.push_str(&rest[open..=open + 1 + close]),
+            },
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    match case {
+        LetterCase::Keep => out,
+        LetterCase::Upper => out.to_uppercase(),
+        LetterCase::Lower => out.to_lowercase(),
+    }
+}
+
+/// Works out every new name, and why the plan can't go ahead if it can't.
+pub fn plan_batch(sources: &[RenameSource], pattern: &str, start: u64, case: LetterCase) -> Result<Vec<(PathBuf, String)>, String> {
+    let moving: HashSet<&Path> = sources.iter().map(|s| s.path.as_path()).collect();
+    // Numbers are as wide as the count of files, so they sort properly: 01 to 12.
+    let width = sources.len().to_string().len();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut plan = Vec::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
+        let name = apply_pattern(pattern, source, start + index as u64, width, case);
+        if let Some(reason) = crate::fsops::invalid_name_reason(&name) {
+            return Err(reason.to_owned());
+        }
+        let parent = source.path.parent().ok_or("This can't be renamed.")?;
+        let target = parent.join(&name);
+        if !seen.insert(comparable(&target)) {
+            return Err(format!("Two files would both be called \"{name}\". Try adding {{n}}."));
+        }
+        if !moving.contains(target.as_path()) && fs::symlink_metadata(&target).is_ok() {
+            return Err(format!("\"{name}\" already exists."));
+        }
+        plan.push((source.path.clone(), name));
+    }
+    Ok(plan)
+}
+
+/// Case-insensitive disks treat `A.txt` and `a.txt` as the same file.
+fn comparable(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Renames in two steps through temporary names, so that swapping `a` and `b` works.
+/// If a step fails, everything already renamed goes back.
+pub fn run_batch(plan: &[(PathBuf, String)]) -> Result<usize, String> {
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.len());
+    let undo = |staged: &[(PathBuf, PathBuf)]| {
+        for (from, to) in staged {
+            let _ = fs::rename(to, from);
+        }
+    };
+    for (index, (from, _)) in plan.iter().enumerate() {
+        let parent = from.parent().ok_or("This can't be renamed.")?;
+        let temporary = parent.join(format!(".waypoint-renaming-{}-{index}", std::process::id()));
+        if let Err(error) = fs::rename(from, &temporary) {
+            undo(&staged);
+            return Err(describe_error(&error));
+        }
+        staged.push((from.clone(), temporary));
+    }
+    let mut placed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.len());
+    for ((from, name), (_, temporary)) in plan.iter().zip(&staged) {
+        let target = from.parent().unwrap_or(Path::new("")).join(name);
+        if let Err(error) = fs::rename(temporary, &target) {
+            for (temp, final_path) in &placed {
+                let _ = fs::rename(final_path, temp);
+            }
+            undo(&staged);
+            return Err(describe_error(&error));
+        }
+        placed.push((temporary.clone(), target));
+    }
+    Ok(plan.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sandbox(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("waypoint-extra-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn source(path: PathBuf) -> RenameSource {
+        RenameSource { path, created: None, modified: None }
+    }
+
+    #[test]
+    fn folder_stats_add_up_everything_below() {
+        let dir = sandbox("stats");
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("one.txt"), "12345").unwrap();
+        fs::write(dir.join("a/b/two.txt"), "123").unwrap();
+        let stats = scan_dir_stats(&dir, &AtomicBool::new(false));
+        assert_eq!(stats, DirStats { size: 8, files: 2, folders: 2, unreadable: 0 });
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_scan_ends_straight_away() {
+        let dir = sandbox("stats-stop");
+        fs::write(dir.join("one.txt"), "12345").unwrap();
+        let stats = scan_dir_stats(&dir, &AtomicBool::new(true));
+        assert_eq!(stats.files, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn patterns_fill_in_names_numbers_and_case() {
+        let file = source(PathBuf::from("/x/Photo One.JPG"));
+        assert_eq!(apply_pattern("{name}{ext}", &file, 1, 1, LetterCase::Keep), "Photo One.JPG");
+        assert_eq!(apply_pattern("Trip {n:3}{ext}", &file, 7, 1, LetterCase::Keep), "Trip 007.JPG");
+        assert_eq!(apply_pattern("{n}-{name}", &file, 12, 1, LetterCase::Lower), "12-photo one");
+        assert_eq!(apply_pattern("{n}", &file, 7, 3, LetterCase::Keep), "007");
+        assert_eq!(apply_pattern("{name}", &file, 1, 1, LetterCase::Upper), "PHOTO ONE");
+        assert_eq!(apply_pattern("keep {unknown} {open", &file, 1, 1, LetterCase::Keep), "keep {unknown} {open");
+    }
+
+    #[test]
+    fn a_batch_plan_refuses_clashes() {
+        let dir = sandbox("plan");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        fs::write(dir.join("taken.txt"), "keep").unwrap();
+        let sources = vec![source(a), source(b)];
+
+        assert!(plan_batch(&sources, "same.txt", 1, LetterCase::Keep).is_err());
+        assert!(plan_batch(&sources, "bad/{n}", 1, LetterCase::Keep).is_err());
+        assert!(plan_batch(&sources[..1], "taken.txt", 1, LetterCase::Keep).is_err());
+        assert_eq!(plan_batch(&sources, "new {n}{ext}", 5, LetterCase::Keep).unwrap()[1].1, "new 6.txt");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_batch_can_swap_two_names() {
+        let dir = sandbox("swap");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, "was a").unwrap();
+        fs::write(&b, "was b").unwrap();
+        let plan = vec![(a.clone(), "b.txt".to_owned()), (b.clone(), "a.txt".to_owned())];
+        assert_eq!(run_batch(&plan).unwrap(), 2);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "was b");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "was a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_batch_puts_everything_back() {
+        let dir = sandbox("undo");
+        let a = dir.join("a.txt");
+        fs::write(&a, "a").unwrap();
+        let missing = dir.join("missing.txt");
+        let plan = vec![(a.clone(), "c.txt".to_owned()), (missing, "d.txt".to_owned())];
+        assert!(run_batch(&plan).is_err());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn new_files_never_replace_anything() {
+        let dir = sandbox("newfile");
+        let first = new_file_path(&dir);
+        create_empty_file(&first).unwrap();
+        assert!(create_empty_file(&first).is_err());
+        let second = new_file_path(&dir);
+        assert_ne!(first, second);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paths_are_quoted_only_when_needed() {
+        assert_eq!(quote_if_needed("C:\\a\\b"), "C:\\a\\b");
+        assert_eq!(quote_if_needed("/a b/c"), "\"/a b/c\"");
+    }
+
+    #[test]
+    fn drive_fullness_handles_an_empty_total() {
+        let drive = |total, free| DriveInfo { file_system: String::new(), total, free, removable: false };
+        assert_eq!(drive(0, 0).percent_full(), 0);
+        assert_eq!(drive(200, 50).percent_full(), 75);
+    }
+}

@@ -1,0 +1,373 @@
+use super::*;
+use crate::fsops::FolderOrder;
+
+fn no_recents() -> &'static HashSet<PathBuf> {
+    static EMPTY: std::sync::OnceLock<HashSet<PathBuf>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(HashSet::new)
+}
+
+fn opts() -> ListOptions<'static> {
+    ListOptions { show_hidden: false, show_system: false, sort_recents: false, folder_sizes: false, folder_sizes_hard_disk: true, folder_sizes_network: true, recents: no_recents() }
+}
+
+fn sandbox() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("waypoint-pane-{}-{id}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn wait(pane: &mut Pane, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (pane.loading || !pane.tree_rx.is_empty()) && Instant::now() < deadline {
+        pane.poll(&opts(), ctx, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pane.poll(&opts(), ctx, false);
+    pane.rebuild_view(&opts());
+}
+
+fn pane_with(names: &[&str]) -> (Pane, egui::Context) {
+    let ctx = egui::Context::default();
+    let dir = sandbox();
+    for name in names {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if name.ends_with('/') {
+            std::fs::create_dir_all(&path).unwrap();
+        } else {
+            std::fs::write(path, "x").unwrap();
+        }
+    }
+    let mut pane = Pane::new(dir, &ctx);
+    wait(&mut pane, &ctx);
+    (pane, ctx)
+}
+
+fn cleanup(pane: &Pane) {
+    let _ = std::fs::remove_dir_all(&pane.dir);
+}
+
+fn visible(pane: &Pane) -> Vec<String> {
+    pane.view.iter().map(|&i| pane.entries[i as usize].name.clone()).collect()
+}
+
+#[test]
+fn items_hidden_by_a_filter_are_never_acted_on() {
+    let (mut pane, _ctx) = pane_with(&["apple.txt", "banana.txt", "cherry.txt"]);
+    pane.select_all();
+    assert_eq!(pane.selected_paths().len(), 3);
+
+    pane.filter = "ban".into();
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["banana.txt"]);
+    let selected = pane.selected_paths();
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].ends_with("banana.txt"));
+    cleanup(&pane);
+}
+
+#[test]
+fn range_selection_and_invert_follow_the_visible_order() {
+    let (mut pane, _ctx) = pane_with(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+    pane.select_only(1);
+    pane.select_range_to(3);
+    assert_eq!(pane.selected_count, 3);
+    pane.select_range_to(0);
+    assert_eq!(pane.selected_count, 2);
+    pane.invert_selection();
+    assert_eq!(pane.selected_count, 2);
+    pane.toggle(0);
+    assert_eq!(pane.selected_count, 3);
+    pane.select_none();
+    assert_eq!(pane.selected_count, 0);
+    cleanup(&pane);
+}
+
+#[test]
+fn cursor_stops_at_the_ends_of_the_list() {
+    let (mut pane, _ctx) = pane_with(&["a.txt", "b.txt"]);
+    pane.move_cursor(1, false);
+    assert_eq!(pane.cursor, Some(0));
+    pane.move_cursor(10, false);
+    assert_eq!(pane.cursor, Some(1));
+    pane.move_cursor(-10, false);
+    assert_eq!(pane.cursor, Some(0));
+    assert_eq!(pane.selected_count, 1);
+    cleanup(&pane);
+}
+
+#[test]
+fn moving_the_cursor_alone_leaves_the_selection_alone() {
+    let (mut pane, _ctx) = pane_with(&["a.txt", "b.txt", "c.txt"]);
+    pane.select_only(0);
+    pane.move_cursor_only(2);
+    assert_eq!(pane.cursor, Some(2));
+    assert_eq!(pane.selected_count, 1);
+    pane.toggle(2);
+    assert_eq!(pane.selected_count, 2);
+    cleanup(&pane);
+}
+
+#[test]
+fn a_refresh_keeps_the_selection_and_lands_on_a_neighbour_after_a_delete() {
+    let (mut pane, ctx) = pane_with(&["a.txt", "b.txt", "c.txt"]);
+    pane.select_only(1);
+    std::fs::remove_file(pane.dir.join("b.txt")).unwrap();
+    pane.refresh(&ctx);
+    wait(&mut pane, &ctx);
+    assert_eq!(visible(&pane), ["a.txt", "c.txt"]);
+    assert_eq!(pane.cursor_entry().map(|e| e.name.as_str()), Some("c.txt"));
+    assert_eq!(pane.selected_count, 1);
+    cleanup(&pane);
+}
+
+#[test]
+fn going_up_selects_the_folder_we_came_from() {
+    assert_eq!(child_name_within(Path::new("/a/b/c"), Path::new("/a")).as_deref(), Some("b"));
+    assert_eq!(child_name_within(Path::new("/x/y"), Path::new("/a")), None);
+}
+
+#[test]
+fn folders_can_go_first_last_or_mixed() {
+    let (mut pane, _ctx) = pane_with(&["b-folder/", "a.txt", "c.txt"]);
+    assert_eq!(visible(&pane), ["b-folder", "a.txt", "c.txt"]);
+    pane.view_settings.folder_order = FolderOrder::Last;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["a.txt", "c.txt", "b-folder"]);
+    pane.view_settings.folder_order = FolderOrder::Mixed;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["a.txt", "b-folder", "c.txt"]);
+    cleanup(&pane);
+}
+
+#[test]
+fn folders_files_and_types_can_be_hidden() {
+    let (mut pane, _ctx) = pane_with(&["sub/", "a.txt", "b.png"]);
+    pane.view_settings.show_folders = false;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["a.txt", "b.png"]);
+    pane.hidden_types.insert("png".to_owned());
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["a.txt"]);
+    assert_eq!(pane.type_counts(), [("png".to_owned(), 1), ("txt".to_owned(), 1)]);
+    pane.view_settings.show_files = false;
+    pane.view_settings.show_folders = true;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["sub"]);
+    cleanup(&pane);
+}
+
+#[test]
+fn groups_gather_items_and_can_be_closed() {
+    let (mut pane, _ctx) = pane_with(&["apple.txt", "avocado.txt", "zebra.txt"]);
+    pane.view_settings.group = GroupKey::Name;
+    pane.rebuild_view(&opts());
+    assert_eq!(pane.groups.len(), 2);
+    assert_eq!(pane.groups[0].label, "A to H");
+    assert_eq!(pane.groups[0].len, 2);
+
+    pane.layout_rows(1, 26.0, 28.0);
+    assert_eq!(pane.rows.len(), 5);
+    assert_eq!(pane.content_height(), 28.0 * 2.0 + 26.0 * 3.0);
+    let zebra = pane.row_of(2).unwrap();
+    assert_eq!(zebra.top, 28.0 + 26.0 * 2.0 + 28.0);
+
+    pane.toggle_group("A to H");
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["zebra.txt"]);
+    assert_eq!(pane.groups[0].total, 2);
+    pane.layout_rows(1, 26.0, 28.0);
+    assert_eq!(pane.rows.len(), 3);
+
+    pane.select_all();
+    assert_eq!(pane.selected_paths().len(), 1, "closed groups aren't acted on");
+    cleanup(&pane);
+}
+
+#[test]
+fn rows_wrap_to_the_number_of_columns() {
+    let (mut pane, _ctx) = pane_with(&["a", "b", "c", "d", "e"]);
+    pane.layout_rows(2, 100.0, 28.0);
+    assert_eq!(pane.rows.len(), 3);
+    assert_eq!(pane.row_of(4).unwrap().top, 200.0);
+    assert!(pane.row_of(5).is_none());
+    cleanup(&pane);
+}
+
+#[test]
+fn the_tree_opens_and_closes_folders_in_place() {
+    let (mut pane, ctx) = pane_with(&["top/inner/deep.txt", "top/file.txt", "zed.txt"]);
+    pane.view_settings.mode = ViewMode::Tree;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["top", "zed.txt"]);
+
+    let top = pane.dir.join("top");
+    pane.expand(top.clone(), 0, &ctx);
+    wait(&mut pane, &ctx);
+    assert_eq!(visible(&pane), ["top", "inner", "file.txt", "zed.txt"]);
+    assert_eq!(pane.entries[pane.view[1] as usize].depth, 1);
+
+    pane.collapse(&top);
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["top", "zed.txt"]);
+    cleanup(&pane);
+}
+
+#[test]
+fn the_tree_can_open_everything_below_a_folder() {
+    let (mut pane, ctx) = pane_with(&["top/inner/deep.txt"]);
+    pane.view_settings.mode = ViewMode::Tree;
+    pane.expand_all_below(pane.dir.join("top"), 0, &ctx);
+    wait(&mut pane, &ctx);
+    assert_eq!(visible(&pane), ["top", "inner", "deep.txt"]);
+    assert_eq!(pane.entries[pane.view[2] as usize].depth, 2);
+    pane.collapse_below(&pane.dir.join("top"));
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["top"]);
+    cleanup(&pane);
+}
+
+#[test]
+fn including_subfolders_lists_everything_below() {
+    let (mut pane, ctx) = pane_with(&["one/two/deep.txt", "top.txt"]);
+    pane.set_deep(true, &ctx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (pane.loading || pane.deep_start_at.is_some()) && Instant::now() < deadline {
+        pane.poll(&opts(), &ctx, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pane.rebuild_view(&opts());
+    let mut names = visible(&pane);
+    names.sort();
+    assert_eq!(names, ["deep.txt", "one", "top.txt", "two"]);
+    cleanup(&pane);
+}
+
+#[test]
+fn rows_never_point_past_a_list_that_was_emptied() {
+    let (mut pane, ctx) = pane_with(&["a.txt", "b.txt", "c.txt"]);
+    pane.view_settings.group = GroupKey::Name;
+    pane.rebuild_view(&opts());
+    pane.layout_rows(1, 26.0, 28.0);
+    assert!(!pane.rows.is_empty());
+
+    // Including subfolders empties the list while the new one is gathered.
+    pane.set_deep(true, &ctx);
+    pane.poll(&opts(), &ctx, false);
+    pane.layout_rows(1, 26.0, 28.0);
+    for row in &pane.rows {
+        match row.kind {
+            RowKind::Items { start, len } => assert!(start + len <= pane.view.len()),
+            RowKind::Group(index) => assert!(index < pane.groups.len()),
+        }
+    }
+    cleanup(&pane);
+}
+
+#[test]
+fn folder_sizes_arrive_and_can_sort_the_list() {
+    let (mut pane, ctx) = pane_with(&["big/a.txt", "big/b.txt", "small/c.txt"]);
+    let sizes = ListOptions { folder_sizes: true, ..opts() };
+    pane.view_settings.sort = SortKey::Size;
+    pane.view_settings.ascending = false;
+    pane.refresh_stats(None, &sizes, &ctx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pane.stats_rx.is_some() && Instant::now() < deadline {
+        pane.poll(&sizes, &ctx, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pane.rebuild_view(&sizes);
+    assert_eq!(visible(&pane), ["big", "small"]);
+    let big = &pane.entries[pane.view[0] as usize];
+    assert_eq!(big.effective_size(), 2);
+    assert_eq!(big.stats.unwrap().files, 2);
+    cleanup(&pane);
+}
+
+#[test]
+fn recently_used_items_can_sort_to_the_top() {
+    let (mut pane, _ctx) = pane_with(&["a.txt", "z.txt"]);
+    let recents: HashSet<PathBuf> = [pane.dir.join("z.txt")].into_iter().collect();
+    let with_recents = ListOptions { sort_recents: true, recents: &recents, ..opts() };
+    pane.rebuild_view(&with_recents);
+    assert_eq!(visible(&pane), ["z.txt", "a.txt"]);
+    cleanup(&pane);
+}
+
+#[test]
+fn typing_jumps_to_the_matching_name() {
+    let (mut pane, _ctx) = pane_with(&["apple.txt", "banana.txt", "blueberry.txt"]);
+    pane.jump_to_typed("b");
+    assert_eq!(pane.cursor, Some(1));
+    pane.jump_to_typed("l");
+    assert_eq!(pane.cursor, Some(2));
+    assert_eq!(pane.selected_count, 1);
+    cleanup(&pane);
+}
+
+#[test]
+fn a_rectangle_selects_only_what_it_covers() {
+    let (mut pane, _ctx) = pane_with(&["a", "b", "c"]);
+    pane.select_only(0);
+    pane.select_positions(1..3, false);
+    assert_eq!(visible(&pane).len(), 3);
+    assert_eq!(pane.selected_count, 2);
+    pane.select_positions(0..1, true);
+    assert_eq!(pane.selected_count, 3);
+    cleanup(&pane);
+}
+
+#[test]
+fn up_from_the_top_of_a_drive_shows_all_drives() {
+    let ctx = egui::Context::default();
+    let root = if cfg!(windows) { PathBuf::from("C:\\") } else { PathBuf::from("/") };
+    let mut pane = Pane::new(root, &ctx);
+    pane.go_up(&ctx);
+    assert!(fsextra::is_computer(&pane.dir));
+    assert!(!pane.can_go_up());
+    assert_eq!(pane.title(), "Computer");
+}
+
+/// Measures a large folder. Run with: WAYPOINT_BENCH_DIR=<folder> cargo test --release -- --ignored --nocapture
+#[test]
+#[ignore]
+fn speed_on_a_huge_folder() {
+    let dir = PathBuf::from(std::env::var_os("WAYPOINT_BENCH_DIR").expect("WAYPOINT_BENCH_DIR"));
+    let ctx = egui::Context::default();
+    let started = Instant::now();
+    let mut pane = Pane::new(dir, &ctx);
+    while pane.loading {
+        pane.poll(&opts(), &ctx, false);
+    }
+    println!("read and sorted {} items: {:?}", pane.view.len(), started.elapsed());
+
+    for (label, needle) in [("filter 'doc'", "doc"), ("filter '99999'", "99999"), ("filter 'zzz'", "zzz")] {
+        pane.filter = needle.into();
+        let started = Instant::now();
+        pane.rebuild_view(&opts());
+        println!("{label}: {} matches in {:?}", pane.view.len(), started.elapsed());
+    }
+    pane.filter.clear();
+
+    pane.view_settings.sort = SortKey::Size;
+    pane.view_settings.ascending = false;
+    let started = Instant::now();
+    pane.rebuild_view(&opts());
+    println!("re-sort by size: {:?}", started.elapsed());
+
+    pane.view_settings.group = GroupKey::Modified;
+    let started = Instant::now();
+    pane.rebuild_view(&opts());
+    println!("group by date: {:?}", started.elapsed());
+    pane.view_settings.group = GroupKey::None;
+    pane.rebuild_view(&opts());
+
+    let started = Instant::now();
+    pane.select_all();
+    println!("select all: {:?}", started.elapsed());
+    let started = Instant::now();
+    pane.move_cursor(1, false);
+    println!("arrow key with everything selected: {:?}", started.elapsed());
+}
