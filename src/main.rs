@@ -6,6 +6,8 @@ mod commands;
 mod fsextra;
 mod fsops;
 mod github;
+#[cfg(target_os = "macos")]
+mod macfinder;
 mod rename;
 mod resize;
 mod keys;

@@ -94,6 +94,26 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] Click the star in the path bar: the folder is bookmarked in the sidebar
 - [ ] In tree view, the arrows and checkboxes no longer crowd each other. The space is under Settings, Files and folders, Tree arrow spacing
 
+**More of Finder**
+- [ ] Apps in /Applications show their own icons, and files show the icons Finder gives them. If not, tell me which
+- [ ] Right-click a file, open Open with: its apps are listed with icons and the default marked, and choosing one opens the file in it. Other… asks for an app
+- [ ] Right-click, Share…: the Mac's share menu appears near the pointer, and sending with one of its choices works
+- [ ] Right-click, Tags, Red: the tag shows in Finder. Doing it again takes it off
+- [ ] If you've installed Quick Actions, they're under Quick Actions in the menu, and one runs on the selection
+- [ ] Select two files, right-click, New folder with selection: they move into a new folder, ready to be named
+- [ ] Cmd+I shows Get Info, Cmd+Shift+G goes to a folder, Cmd+Shift+H, D, O and A go to Home, Desktop, Documents and Applications
+- [ ] iCloud Drive is under Places, if you use it
+- [ ] Make a Finder alias to a folder and open it: it opens in Waypoint, not Finder
+- [ ] Turn on Return renames under Settings, Mouse and keyboard: Return starts renaming, Cmd+Down opens
+- [ ] Change the accent colour in System Settings and restart: selections use it
+- [ ] Open a folder the Mac blocks, such as ~/Library/Mail: the message says how to allow it, and Help, Privacy Settings opens the right page
+
+**Right-click menu and sizes**
+- [ ] Highlight a menu command and click the eye beside it: it goes. It comes back under Settings, Right-click menu
+- [ ] The same page has separate lists for files and for inside folders
+- [ ] On a network or hard drive, click a folder's size or count (--): it shows … then the size, for that folder only
+- [ ] The star is just after Refresh, and the folder order button is at the bottom right, in words
+
 **Movement**
 - [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open
 - [ ] Nothing feels slow or late. If it does, say which part. Settings can turn animations off

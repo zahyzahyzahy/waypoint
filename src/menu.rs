@@ -96,6 +96,37 @@ pub enum PlaceKind {
     Recent,
 }
 
+/// Which set of choices a menu follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuScope {
+    Files,
+    Folders,
+}
+
+/// The menu's own way to reach its settings, which can't be hidden.
+pub const SETTINGS_ITEM: &str = "MenuSettings";
+
+/// Takes out what's hidden, at any depth, along with groups left empty. A dividing line on
+/// something removed passes to the next thing still there.
+pub fn remove_hidden(items: &mut Vec<MenuItem>, is_hidden: &dyn Fn(&str) -> bool) {
+    let mut owed_line = false;
+    let old = std::mem::take(items);
+    for mut item in old {
+        let was_group = !item.children.is_empty();
+        remove_hidden(&mut item.children, is_hidden);
+        if is_hidden(&item.id) || (was_group && item.children.is_empty()) {
+            owed_line |= item.starts_group;
+            continue;
+        }
+        item.starts_group |= owed_line;
+        owed_line = false;
+        items.push(item);
+    }
+    if let Some(first) = items.first_mut() {
+        first.starts_group = false;
+    }
+}
+
 #[derive(Clone)]
 pub enum MenuTarget {
     /// The selected items in the list.
@@ -115,6 +146,10 @@ pub struct MenuState {
     pub at: Pos2,
     /// Filtering looks inside every group, so they all get read the first time.
     pub read_everything: bool,
+    pub scope: Option<MenuScope>,
+    /// What the menu is about, for system lists read only when a group opens.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub paths: Vec<PathBuf>,
     /// When it opened, for easing it in.
     pub born: std::time::Instant,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -132,6 +167,8 @@ impl MenuState {
             selected: 0,
             at,
             read_everything: false,
+            scope: None,
+            paths: Vec::new(),
             born: std::time::Instant::now(),
             ctx: ctx.clone(),
             #[cfg(windows)]
@@ -306,6 +343,26 @@ mod tests {
     fn a_command_inside_a_group_can_be_pinned() {
         let shown = rows(&sample(), &HashSet::new(), &["Mail".to_owned()], "");
         assert_eq!(shown[0].path, [1, 1]);
+    }
+
+    #[test]
+    fn hidden_items_go_at_any_depth_and_lines_are_kept() {
+        let mut items = sample();
+        remove_hidden(&mut items, &|id| id == "Desktop");
+        assert_eq!(items[1].children.len(), 1);
+        remove_hidden(&mut items, &|id| id == "Mail");
+        assert_eq!(items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Open", "Properties"]);
+        assert!(items[1].starts_group);
+        // Nothing is left to divide from at the top.
+        remove_hidden(&mut items, &|id| id == "Open");
+        assert!(!items[0].starts_group);
+    }
+
+    #[test]
+    fn a_group_that_reads_its_contents_later_stays_until_it_does() {
+        let mut items = vec![MenuItem { lazy_children: Some(1), ..MenuItem::new("Later", "Later", None) }];
+        remove_hidden(&mut items, &|_| false);
+        assert_eq!(items.len(), 1);
     }
 
     #[test]

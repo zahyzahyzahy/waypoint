@@ -25,6 +25,8 @@ const ICON_SIZE: f32 = 16.0;
 const MIN_NAME_W: f32 = 140.0;
 const LIST_CELL_W: f32 = 260.0;
 const TREE_INDENT: f32 = 16.0;
+const ROW_ICON_PIXELS: u32 = 64;
+const GRID_ICON_PIXELS: u32 = 256;
 
 /// What happened to an item this frame, applied once drawing no longer borrows it.
 
@@ -423,7 +425,9 @@ fn list_body(ui: &mut Ui, pane: &mut Pane, sh: &mut Shared, body: Rect, is_activ
                         let response = ui.interact(cell, ui.scope_id().with(("item", &entry.path)), Sense::click_and_drag());
                         let highlighted = pane.cursor == Some(at) && is_active;
                         let dimmed = entry.hidden || entry.system || (sh.clip.cut && sh.clip.paths.contains(&entry.path));
-                        let cx = ItemCx { at, highlighted, dimmed, needle: &needle };
+                        let is_virtual = pane.is_virtual();
+                        let calculating = entry.is_dir && entry.stats.is_none() && pane.is_calculating(&entry.path);
+                        let cx = ItemCx { at, highlighted, dimmed, needle: &needle, calculating, is_virtual };
                         match mode {
                             ViewMode::Details | ViewMode::Tree => {
                                 let open = pane.expanded.contains(&entry.path);
@@ -544,6 +548,25 @@ fn collect_row_input(response: &Response, menu_click: bool, at: usize, entry: &E
     }
 }
 
+/// On a Mac: an app's own icon, and the system's icon for each kind of file. Files share one per
+/// extension, so a huge folder asks for very few. False means there isn't one, or not yet.
+fn paint_system_icon(ui: &Ui, rect: Rect, entry: &Entry, sh: &mut Shared, dimmed: bool, pixels: u32) -> bool {
+    if !cfg!(target_os = "macos") || !sh.settings.system_icons || entry.drive.is_some() || entry.trash.is_some() || crate::github::is_github(&entry.path) {
+        return false;
+    }
+    let key = if fsops::is_package(&entry.path) {
+        format!("{}path:{}", crate::preview::SYSTEM_ICON, entry.path.display())
+    } else if entry.is_dir {
+        return false;
+    } else {
+        format!("{}type:{}", crate::preview::SYSTEM_ICON, entry.extension())
+    };
+    let Some(texture) = sh.loader.image(std::path::Path::new(&key), pixels, None) else { return false };
+    let tint = if dimmed { Color32::from_white_alpha(115) } else { Color32::WHITE };
+    ui.painter().image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+    true
+}
+
 pub(crate) fn draw_entry_icon(ui: &Ui, rect: Rect, entry: &Entry, p: &Palette, dimmed: bool) {
     if entry.drive.is_some() {
         draw_icon(ui.painter(), rect, Icon::Drive, p.dim);
@@ -575,6 +598,8 @@ struct ItemCx<'a> {
     highlighted: bool,
     dimmed: bool,
     needle: &'a str,
+    calculating: bool,
+    is_virtual: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,7 +664,9 @@ fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &It
                 }
                 recent_mark(ui, pos2(x - 1.0, rect.center().y), entry, sh);
                 let icon = Rect::from_center_size(pos2(x + 10.0, rect.center().y), vec2(ICON_SIZE, ICON_SIZE));
-                draw_entry_icon(ui, icon, entry, &p, cx.dimmed);
+                if !paint_system_icon(ui, icon, entry, sh, cx.dimmed, ROW_ICON_PIXELS) {
+                    draw_entry_icon(ui, icon, entry, &p, cx.dimmed);
+                }
                 let name_left = x + 24.0;
                 if sh.rename.as_ref().is_some_and(|r| r.path == entry.path) {
                     let area = Rect::from_min_max(pos2(name_left - 4.0, rect.top() + 2.0), pos2(right, rect.bottom() - 2.0));
@@ -676,7 +703,16 @@ fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &It
                 }
             }
             _ => {
-                let text = view::cell_text(entry, kind);
+                // A folder with no size yet: click to work it out, even on a network or hard drive.
+                let sizable = entry.is_dir && !entry.is_link && entry.stats.is_none() && entry.drive.is_none() && !cx.is_virtual && matches!(kind, ColumnKind::Size | ColumnKind::Folders | ColumnKind::Files | ColumnKind::Items);
+                if sizable {
+                    let spot = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
+                    let click = ui.interact(spot, ui.scope_id().with(("size-cell", &entry.path, kind.label())), Sense::click()).on_hover_text("Click to work out this folder's size").on_hover_cursor(CursorIcon::PointingHand);
+                    if click.clicked() {
+                        sh.requests.push(Request::CalculateFolder(entry.path.clone()));
+                    }
+                }
+                let text = if sizable && cx.calculating { "…".to_owned() } else { view::cell_text(entry, kind) };
                 if !text.is_empty() {
                     let galley = text_galley(ui, &text, 12.5, p.dim, right - left);
                     if kind.right_aligned() {
@@ -695,7 +731,9 @@ fn draw_compact(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx:
     paint_item_background(ui, cell.shrink2(vec2(3.0, 1.0)), response, entry, cx, &p, p.radius.min(4.0), false);
     recent_mark(ui, pos2(cell.left() + 6.0, cell.center().y), entry, sh);
     let icon = Rect::from_center_size(pos2(cell.left() + 19.0, cell.center().y), vec2(ICON_SIZE, ICON_SIZE));
-    draw_entry_icon(ui, icon, entry, &p, cx.dimmed);
+    if !paint_system_icon(ui, icon, entry, sh, cx.dimmed, ROW_ICON_PIXELS) {
+        draw_entry_icon(ui, icon, entry, &p, cx.dimmed);
+    }
     let left = cell.left() + 33.0;
     if sh.rename.as_ref().is_some_and(|r| r.path == entry.path) {
         rename_box(ui, Rect::from_min_max(pos2(left - 4.0, cell.top() + 2.0), pos2(cell.right() - 6.0, cell.bottom() - 2.0)), sh);
@@ -727,7 +765,7 @@ fn draw_cell(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx: &I
         .flatten();
     if let Some(texture) = texture {
         paint_fitted(ui, picture, &texture);
-    } else {
+    } else if !paint_system_icon(ui, picture.shrink(side * 0.08), entry, sh, cx.dimmed, GRID_ICON_PIXELS) {
         draw_entry_icon(ui, picture.shrink(side * 0.08), entry, &p, cx.dimmed);
     }
     recent_mark(ui, cell.min + vec2(8.0, 8.0), entry, sh);

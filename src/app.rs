@@ -268,6 +268,13 @@ pub enum Request {
     SaveViewFor(bool),
     ResizeImages(crate::resize::ResizePreset),
     Eject(PathBuf),
+    CalculateFolder(PathBuf),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    OpenWithApp(PathBuf),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ToggleTag(String),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    QuickAction(String),
     ForgetViewForFolder,
 }
 

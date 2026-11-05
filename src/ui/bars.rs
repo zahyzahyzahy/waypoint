@@ -174,6 +174,13 @@ pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
             sh.pending.push(action);
         }
     }
+    let bookmarked = sh.bookmarks.contains(&panel.pane().dir);
+    let label = if bookmarked { "Remove this folder's bookmark" } else { "Bookmark this folder" };
+    let tip = tip_for(sh, label, Action::ToggleBookmark);
+    if icon_button(&mut bar, &p, Icon::Star, &tip, !panel.pane().is_virtual(), bookmarked).clicked() {
+        sh.active_panel = panel.id;
+        sh.pending.push(Action::ToggleBookmark);
+    }
     bar.add_space(4.0);
 
     // Right-hand controls are placed first so the path bar can take whatever is left.
@@ -215,16 +222,9 @@ pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
                 sh.pending.push(Action::SplitBottom);
             }
         }
-        // These two stay until the window is very narrow, unlike the splits.
+        // This stays until the window is very narrow, unlike the splits.
         if full.width() > NARROW_NAV {
             view_state_button(bar, panel, sh);
-            let bookmarked = sh.bookmarks.contains(&panel.pane().dir);
-            let label = if bookmarked { "Remove this folder's bookmark" } else { "Bookmark this folder" };
-            let tip = tip_for(sh, label, Action::ToggleBookmark);
-            if icon_button(bar, &p, Icon::Star, &tip, !panel.pane().is_virtual(), bookmarked).clicked() {
-                sh.active_panel = panel.id;
-                sh.pending.push(Action::ToggleBookmark);
-            }
         }
         bar.add_space(3.0);
         if wide {
@@ -737,14 +737,21 @@ fn count_button(ui: &mut Ui, p: &crate::theme::Palette, kind: CountKind, count: 
     response.on_hover_text(tip)
 }
 
-/// One button for the order: a little folder and file in the order they're listed.
+/// One button for the order: a little folder and file in the order they're listed, and its name.
 fn order_button(ui: &mut Ui, p: &crate::theme::Palette, order: FolderOrder, tip: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+    let name = match order {
+        FolderOrder::First => "Folders first",
+        FolderOrder::Last => "Files first",
+        FolderOrder::Mixed => "Mixed",
+    };
+    let galley = text_galley(ui, name, 12.0, p.dim, 100.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 34.0, 22.0), Sense::click());
     let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
     if lit > 0.0 {
         ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(lit));
     }
-    let center = rect.center();
+    paint_centered_y(ui, rect, rect.left() + 28.0, galley);
+    let center = pos2(rect.left() + 14.0, rect.center().y);
     let page = Color32::from_gray(if p.dark { 112 } else { 200 });
     let (folder, file) = match order {
         FolderOrder::First => (center + vec2(0.0, -4.0), center + vec2(0.0, 4.0)),
@@ -764,7 +771,7 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
             ui.spacing_mut().item_spacing.x = 2.0;
             let pane = app.pane();
             let (folders, files) = (pane.listed_folders, pane.listed_files);
-            let (folders_on, files_on, order) = (pane.view_settings.show_folders, pane.view_settings.show_files, pane.view_settings.folder_order);
+            let (folders_on, files_on) = (pane.view_settings.show_folders, pane.view_settings.show_files);
             let label = if folders_on { format!("{folders} folders listed. Click to hide folders and show only files") } else { "Folders are hidden. Click to show them".to_owned() };
             let tip = tip_for(&app.sh, &label, Action::ToggleFolders);
             if count_button(ui, &p, CountKind::Folders, folders, folders_on, &tip).clicked() {
@@ -774,15 +781,6 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
             let tip = tip_for(&app.sh, &label, Action::ToggleFiles);
             if count_button(ui, &p, CountKind::Files, files, files_on, &tip).clicked() {
                 app.sh.pending.push(Action::ToggleFiles);
-            }
-            let label = match order {
-                FolderOrder::First => "Folders first. Click for files first",
-                FolderOrder::Last => "Files first. Click to mix them",
-                FolderOrder::Mixed => "Folders and files mixed. Click for folders first",
-            };
-            let tip = tip_for(&app.sh, label, Action::CycleFolderOrder);
-            if order_button(ui, &p, order, &tip).clicked() {
-                app.sh.pending.push(Action::CycleFolderOrder);
             }
             ui.spacing_mut().item_spacing.x = 10.0;
         }
@@ -842,6 +840,18 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
             let sidebar_on = app.sh.show_sidebar;
             if small_icon_button(ui, &p, Icon::List, &tip, sidebar_on).clicked() {
                 app.sh.pending.push(Action::ToggleSidebar);
+            }
+            if !fsextra::is_computer(&app.pane().dir) && ui.available_width() > 200.0 {
+                let order = app.pane().view_settings.folder_order;
+                let label = match order {
+                    FolderOrder::First => "Folders first. Click for files first",
+                    FolderOrder::Last => "Files first. Click to mix them",
+                    FolderOrder::Mixed => "Folders and files mixed. Click for folders first",
+                };
+                let tip = tip_for(&app.sh, label, Action::CycleFolderOrder);
+                if order_button(ui, &p, order, &tip).clicked() {
+                    app.sh.pending.push(Action::CycleFolderOrder);
+                }
             }
             if ui.available_width() > 320.0 {
                 zoom_controls(ui, app);

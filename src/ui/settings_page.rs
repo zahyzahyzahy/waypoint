@@ -10,7 +10,7 @@ use crate::commands::COMMANDS;
 use crate::fsops;
 use crate::network;
 use crate::resize::ResizeFit;
-use crate::settings::{CharacterKeys, TREE_GAP_RANGE, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
+use crate::settings::{CharacterKeys, MenuChoices, TREE_GAP_RANGE, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
 use crate::theme::{self, ACCENTS, CUSTOM_COLORS, SCHEMES};
 use crate::view::ViewMode;
 
@@ -21,6 +21,7 @@ pub enum Page {
     Sidebar,
     Files,
     Pictures,
+    Menu,
     Mouse,
     Panels,
     Shortcuts,
@@ -35,6 +36,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Sidebar, "Sidebar"),
     (Page::Files, "Files and folders"),
     (Page::Pictures, "Resizing pictures"),
+    (Page::Menu, "Right-click menu"),
     (Page::Mouse, "Mouse and keyboard"),
     (Page::Panels, "Panels and startup"),
     (Page::Shortcuts, "Keyboard shortcuts"),
@@ -332,6 +334,46 @@ fn pictures_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     });
 }
 
+/// One kind of menu: everything it's known to hold, each with a switch.
+fn menu_section(ui: &mut Ui, cx: &Cx, title: &str, choices: &mut MenuChoices, seeds: &[(&str, &str)]) {
+    heading(ui, title, cx.accent);
+    let mut items: Vec<(String, String)> = seeds.iter().map(|(id, label)| ((*id).to_owned(), (*label).to_owned())).collect();
+    for (id, label) in &choices.known {
+        if let Some(seen) = items.iter_mut().find(|(known, _)| known == id) {
+            seen.1.clone_from(label);
+        } else {
+            items.push((id.clone(), label.clone()));
+        }
+    }
+    // Hidden from inside a submenu, so not among the top level commands seen.
+    for id in &choices.hidden {
+        if !items.iter().any(|(known, _)| known == id) {
+            items.push((id.clone(), id.clone()));
+        }
+    }
+    for (id, label) in items {
+        let mut on = !choices.is_hidden(&id);
+        if cx.toggle(ui, &label, "", &mut on) {
+            choices.set_hidden(&id, !on);
+        }
+    }
+    if !choices.hidden.is_empty() && ui.button("Show everything").clicked() {
+        choices.hidden.clear();
+    }
+}
+
+fn menu_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    let s = &mut app.sh.settings;
+    ui.add_space(10.0);
+    ui.label(RichText::new("Choose what each right-click menu shows. Commands other programs add appear here once you've seen them in a menu. You can also hide one from the menu itself, with the eye beside it.").size(11.5).color(cx.dim));
+    let mut file_items: Vec<(&str, &str)> = super::context_menu::FILE_ITEMS.to_vec();
+    if cfg!(target_os = "macos") {
+        file_items.extend_from_slice(super::context_menu::MAC_FILE_ITEMS);
+    }
+    menu_section(ui, cx, "On files and folders", &mut s.menu_files, &file_items);
+    menu_section(ui, cx, "Inside a folder", &mut s.menu_folders, super::context_menu::FOLDER_ITEMS);
+}
+
 fn sidebar_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     heading(ui, "Sidebar", cx.accent);
     cx.toggle(ui, "Show the sidebar", "", &mut app.sh.show_sidebar);
@@ -356,6 +398,9 @@ fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
     fx.relist |= cx.toggle(ui, "Show system files", "Files the system marks as its own.", &mut s.show_system);
     cx.toggle(ui, "Thumbnails", "Small previews of pictures in icon views.", &mut s.thumbnails);
     cx.toggle(ui, "Thumbnails on network drives", "Slower, because each picture has to be fetched.", &mut s.thumbnails_network);
+    if cfg!(target_os = "macos") {
+        cx.toggle(ui, "System icons", "The Mac's own icons for apps and files.", &mut s.system_icons);
+    }
     cx.toggle(ui, "Compact paths", "Starts paths at your home folder.", &mut s.compact_paths);
     cx.toggle(ui, "Path trail", "Keeps subfolders you visited in the path bar.", &mut s.breadcrumb_trail);
     row(ui, cx.query, "Tree arrow spacing", "Space between a tree's arrows and the checkboxes.", cx.dim, |ui| ui.add(Slider::new(&mut s.tree_gap, TREE_GAP_RANGE).step_by(1.0)).changed());
@@ -387,6 +432,7 @@ fn mouse_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     cx.choice(ui, "When typing letters", "", &mut s.character_keys, &[(CharacterKeys::Filter, "Filter the folder"), (CharacterKeys::Jump, "Jump to the typed name"), (CharacterKeys::Hotkeys, "Use them as shortcuts")]);
     if cfg!(target_os = "macos") {
         cx.toggle(ui, "Space bar opens Quick Look", "Turn off to have it open the inspector instead.", &mut s.space_quick_look);
+        cx.toggle(ui, "Return renames, as in Finder", "Cmd and Down still opens things.", &mut s.return_renames);
     }
 }
 
@@ -559,6 +605,7 @@ fn draw_page(page: Page, app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut Settin
         Page::Sidebar => sidebar_page(app, ui, cx),
         Page::Files => files_page(app, ui, cx, fx),
         Page::Pictures => pictures_page(app, ui, cx),
+        Page::Menu => menu_page(app, ui, cx),
         Page::Mouse => mouse_page(app, ui, cx),
         Page::Panels => panels_page(app, ui, cx),
         Page::Shortcuts => shortcuts_page(app, ui, cx),

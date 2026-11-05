@@ -45,6 +45,35 @@ pub enum StoreRecents {
     Always,
 }
 
+/// What one kind of right-click menu leaves out, and everything it's been seen to hold, which
+/// includes commands other programs add to the system's menu.
+#[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MenuChoices {
+    pub hidden: Vec<String>,
+    pub known: Vec<(String, String)>,
+}
+
+impl MenuChoices {
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.iter().any(|hidden| hidden == id)
+    }
+
+    pub fn set_hidden(&mut self, id: &str, hidden: bool) {
+        self.hidden.retain(|old| old != id);
+        if hidden {
+            self.hidden.push(id.to_owned());
+        }
+    }
+
+    pub fn note(&mut self, id: &str, label: &str) {
+        const MOST_REMEMBERED: usize = 300;
+        if self.known.len() < MOST_REMEMBERED && !self.known.iter().any(|(known, _)| known == id) {
+            self.known.push((id.to_owned(), label.to_owned()));
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -105,6 +134,13 @@ pub struct Settings {
     /// Leaves pictures alone that are already smaller than the size chosen.
     pub resize_shrink_only: bool,
     pub resize_jpeg_quality: u8,
+    /// What's left out of the right-click menus.
+    pub menu_files: MenuChoices,
+    pub menu_folders: MenuChoices,
+    /// On a Mac, the system's icons for apps and files.
+    pub system_icons: bool,
+    /// On a Mac, Return renames as it does in Finder. Cmd and Down still opens.
+    pub return_renames: bool,
     pub startup: Startup,
     pub new_tab: NewTabPlace,
 }
@@ -191,6 +227,10 @@ impl Default for Settings {
             resize_fit: ResizeFit::Fit,
             resize_shrink_only: true,
             resize_jpeg_quality: 90,
+            menu_files: MenuChoices::default(),
+            menu_folders: MenuChoices::default(),
+            system_icons: true,
+            return_renames: false,
             startup: Startup::LastSession,
             new_tab: NewTabPlace::Current,
         }
@@ -300,6 +340,20 @@ mod tests {
 
     fn saved(subfolders: bool) -> SavedView {
         SavedView { view: ViewSettings::default(), subfolders }
+    }
+
+    #[test]
+    fn menu_choices_remember_what_was_hidden_and_seen() {
+        let mut choices = MenuChoices::default();
+        choices.note("Copy", "Copy");
+        choices.note("Copy", "Copy again");
+        assert_eq!(choices.known.len(), 1);
+        choices.set_hidden("Copy", true);
+        choices.set_hidden("Copy", true);
+        assert!(choices.is_hidden("Copy"));
+        assert_eq!(choices.hidden.len(), 1);
+        choices.set_hidden("Copy", false);
+        assert!(!choices.is_hidden("Copy"));
     }
 
     #[test]

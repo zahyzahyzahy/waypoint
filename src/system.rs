@@ -40,6 +40,43 @@ fn shell_verb(paths: &[PathBuf], verb: &str) -> Result<(), String> {
     shell.invoke_verb(verb)
 }
 
+#[cfg(target_os = "macos")]
+pub use crate::macfinder::{open_privacy_settings, open_with_app, resolve_alias, run_quick_action, share, toggle_tag};
+
+#[cfg(not(target_os = "macos"))]
+mod not_a_mac {
+    use std::path::{Path, PathBuf};
+
+    const ONLY_ON_A_MAC: &str = "That's only on a Mac";
+
+    pub fn open_privacy_settings() -> Result<(), String> {
+        Err(ONLY_ON_A_MAC.to_owned())
+    }
+
+    pub fn open_with_app(_paths: &[PathBuf], _app: &Path) -> Result<(), String> {
+        Err(ONLY_ON_A_MAC.to_owned())
+    }
+
+    pub fn resolve_alias(_path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn run_quick_action(_name: &str, _paths: &[PathBuf]) -> Result<(), String> {
+        Err(ONLY_ON_A_MAC.to_owned())
+    }
+
+    pub fn share(_paths: &[PathBuf]) -> Result<(), String> {
+        Err(ONLY_ON_A_MAC.to_owned())
+    }
+
+    pub fn toggle_tag(_paths: &[PathBuf], _tag: &str) -> Result<(), String> {
+        Err(ONLY_ON_A_MAC.to_owned())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub use not_a_mac::{open_privacy_settings, open_with_app, resolve_alias, run_quick_action, share, toggle_tag};
+
 /// Whether a drive letter is on a USB connection. Only asks about the disk, and opens nothing on it.
 #[cfg(windows)]
 pub fn is_usb_drive(mount: &Path) -> bool {

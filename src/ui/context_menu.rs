@@ -9,7 +9,7 @@ use crate::app::{Action, App, Modal, Request};
 use crate::commands::Keymap;
 use crate::fsextra;
 use crate::fsops::SortKey;
-use crate::menu::{self, insert_after, insert_before, MenuCommand, MenuItem, MenuState, MenuTarget, PlaceKind, Row};
+use crate::menu::{self, insert_after, insert_before, MenuCommand, MenuItem, MenuScope, MenuState, MenuTarget, PlaceKind, Row};
 use crate::theme::{draw_icon, Icon, Palette};
 use crate::view::{GroupKey, ViewMode};
 
@@ -26,6 +26,55 @@ const MOST_OF_WINDOW: f32 = 0.9;
 
 // ------------------------------------------------------------------------------------------------
 // What's in it
+
+/// What the file menu holds before it's first been opened, for Settings. The second is the label.
+pub const FILE_ITEMS: &[(&str, &str)] = &[
+    ("Open", "Open"),
+    ("Open in", "Open in"),
+    ("Reveal", "Show in file manager"),
+    ("Resize pictures", "Resize pictures"),
+    ("Cut", "Cut"),
+    ("Copy", "Copy"),
+    ("CopyName", "Copy name"),
+    ("SelectSameType", "Select same type"),
+    ("CopyToNextPanel", "Copy to next panel"),
+    ("MoveToNextPanel", "Move to next panel"),
+    ("Duplicate", "Duplicate"),
+    ("MakeShortcut", "Make a shortcut"),
+    ("Trash", "Move to trash"),
+    ("DeleteForever", "Delete permanently"),
+    ("Rename", "Rename"),
+    ("BatchRename", "Rename many at once"),
+    ("FindReplaceNames", "Find and replace in names"),
+    ("NewFolderWithSelection", "New folder with selection"),
+    ("CopyPath", "Copy path"),
+    ("ToggleBookmark", "Bookmark"),
+    ("RefreshStats", "Refresh folder size"),
+    ("Properties", "Properties"),
+];
+
+/// The same for the Mac's extra commands.
+pub const MAC_FILE_ITEMS: &[(&str, &str)] = &[("Open with", "Open with"), ("QuickLook", "Quick Look"), ("ShareFiles", "Share"), ("Tags", "Tags"), ("Quick Actions", "Quick Actions"), ("Compress", "Compress")];
+
+/// The same for the empty space in a folder.
+pub const FOLDER_ITEMS: &[(&str, &str)] = &[
+    ("View", "View"),
+    ("Sort by", "Sort by"),
+    ("Group by", "Group by"),
+    ("Reload", "Refresh"),
+    ("Paste", "Paste"),
+    ("PasteShortcut", "Paste shortcut"),
+    ("New", "New"),
+    ("CopyPath", "Copy path"),
+    ("ToggleBookmark", "Bookmark this folder"),
+    ("OpenTerminal", "Open terminal here"),
+    ("SplitRight", "Split right"),
+    ("SplitBottom", "Split below"),
+    ("RefreshStats", "Refresh folder sizes"),
+    ("Undo", "Undo"),
+    ("ComparePanels", "Compare with next panel"),
+    ("Properties", "Properties"),
+];
 
 fn view_group(keymap: &Keymap, current: ViewMode) -> MenuItem {
     let choices = [
@@ -109,15 +158,17 @@ fn properties_name() -> &'static str {
 /// items from different folders, such as search results.
 fn plain_selection(keymap: &Keymap, files_can_change: bool) -> Vec<MenuItem> {
     let mut items = vec![MenuItem::action(keymap, "Open", Action::Open)];
-    if cfg!(any(windows, target_os = "macos")) {
-        items.push(MenuItem::action(keymap, "Open with…", Action::OpenWith));
-    }
     if cfg!(target_os = "macos") {
+        // Its apps are only looked up when it's opened.
+        items.push(MenuItem { lazy_children: Some(1), enabled: files_can_change, ..MenuItem::new("Open with", "Open with", None) });
         items.push(MenuItem::action(keymap, "Quick Look", Action::QuickLook));
+    } else if cfg!(windows) {
+        items.push(MenuItem::action(keymap, "Open with…", Action::OpenWith));
     }
     items.push(MenuItem::action(keymap, file_manager_name(), Action::Reveal));
     if cfg!(target_os = "macos") {
-        items.push(MenuItem::action(keymap, "Compress", Action::Compress).starting_group().enabled_if(files_can_change));
+        items.push(MenuItem::action(keymap, "Share…", Action::ShareFiles).starting_group().enabled_if(files_can_change));
+        items.push(MenuItem::action(keymap, "Compress", Action::Compress).enabled_if(files_can_change));
     }
     items.push(MenuItem::action(keymap, "Cut", Action::Cut).starting_group().enabled_if(files_can_change));
     items.push(MenuItem::action(keymap, "Copy", Action::Copy).enabled_if(files_can_change));
@@ -157,6 +208,10 @@ fn add_our_selection_items(items: &mut Vec<MenuItem>, app: &App, any_folder: boo
     insert_after(items, "Copy", MenuItem::action(keymap, "Copy name", Action::CopyName));
     insert_after(items, "CopyName", MenuItem::action(keymap, "Select same type", Action::SelectSameType));
     let can_change = !pane.is_virtual();
+    if can_change && many {
+        insert_after(items, "Rename", MenuItem::action(keymap, "New folder with selection", Action::NewFolderWithSelection));
+    }
+    add_finder_items(items, app, can_change);
     insert_after(items, "Rename", MenuItem::action(keymap, "Find and replace in names…", Action::FindReplaceNames).enabled_if(can_change));
     if can_change && pane.selected_entries().any(|entry| entry.is_file && crate::resize::can_resize(&entry.path)) {
         let mut sizes: Vec<MenuItem> = app.sh.settings.resize_presets.iter().map(|preset| MenuItem::request(&format!("{}  ({} × {})", preset.name, preset.width, preset.height), Request::ResizeImages(preset.clone()))).collect();
@@ -177,6 +232,31 @@ fn add_our_selection_items(items: &mut Vec<MenuItem>, app: &App, any_folder: boo
         insert_before(items, before, extras);
     }
 }
+
+/// Tags and Quick Actions, as in Finder's menu.
+#[cfg(target_os = "macos")]
+fn add_finder_items(items: &mut Vec<MenuItem>, app: &App, can_change: bool) {
+    use crate::macfinder;
+    if !can_change {
+        return;
+    }
+    let paths = app.pane().selected_paths();
+    let quick_actions = macfinder::quick_actions();
+    if !quick_actions.is_empty() {
+        let children = quick_actions.iter().map(|name| MenuItem::request(name, Request::QuickAction(name.clone()))).collect();
+        insert_after(items, "Compress", MenuItem::group("Quick Actions", children));
+    }
+    // Asking every file would be slow with thousands selected, and these only show whether it's on.
+    let sample: Vec<Vec<String>> = paths.iter().take(50).map(|path| macfinder::tags_of(path)).collect();
+    let children = macfinder::TAGS
+        .iter()
+        .map(|tag| MenuItem::request(tag, Request::ToggleTag((*tag).to_owned())).choice(!sample.is_empty() && sample.iter().all(|tags| tags.iter().any(|name| name == tag))))
+        .collect();
+    insert_after(items, "Compress", MenuItem::group("Tags", children));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn add_finder_items(_items: &mut Vec<MenuItem>, _app: &App, _can_change: bool) {}
 
 fn selection_menu(app: &App, state: &mut MenuState, _extended: bool) {
     let pane = app.pane();
@@ -202,6 +282,7 @@ fn selection_menu(app: &App, state: &mut MenuState, _extended: bool) {
     let many = paths.len() > 1;
     let first = paths.first().map(std::path::PathBuf::as_path);
     let files_can_change = !pane.is_virtual();
+    state.paths.clone_from(&paths);
 
     #[cfg(windows)]
     {
@@ -404,6 +485,28 @@ fn system_items(state: &MenuState, keymap: &Keymap, for_items: bool, disable_app
 /// Reads the contents of a system submenu the first time it's needed.
 #[allow(unused_variables)]
 fn read_children(state: &mut MenuState, path: &[usize], keymap: &Keymap) {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::macfinder;
+        if menu::item_at(&state.items, path).is_none_or(|item| item.lazy_children.is_none()) {
+            return;
+        }
+        let mut children: Vec<MenuItem> = state.paths.first().map_or_else(Vec::new, |first| macfinder::apps_for(first)).into_iter().map(|app| {
+            let label = if app.is_default { format!("{} (default)", app.name) } else { app.name.clone() };
+            let mut item = MenuItem::request(&label, Request::OpenWithApp(app.path.clone()));
+            if let Some(picture) = macfinder::icon_for_path(&app.path, 32) {
+                let rgba = picture.to_rgba8();
+                let image = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                item.picture = Some(state.ctx.load_texture(format!("app-{}", app.name), image, egui::TextureOptions::LINEAR));
+            }
+            item
+        }).collect();
+        children.push(MenuItem::action(keymap, "Other…", Action::OpenWith).starting_group());
+        if let Some(item) = menu::item_at_mut(&mut state.items, path) {
+            item.children = children;
+            item.lazy_children = None;
+        }
+    }
     #[cfg(windows)]
     {
         let Some(handle) = menu::item_at(&state.items, path).and_then(|item| item.lazy_children) else { return };
@@ -443,13 +546,44 @@ fn read_all_children(state: &mut MenuState, keymap: &Keymap) {
     }
 }
 
+fn apply_choices(state: &mut MenuState, settings: &crate::settings::Settings) {
+    let choices = match state.scope {
+        Some(MenuScope::Files) => &settings.menu_files,
+        Some(MenuScope::Folders) => &settings.menu_folders,
+        None => return,
+    };
+    menu::remove_hidden(&mut state.items, &|id| choices.is_hidden(id));
+}
+
 impl App {
+    fn menu_choices(&mut self, scope: MenuScope) -> &mut crate::settings::MenuChoices {
+        match scope {
+            MenuScope::Files => &mut self.sh.settings.menu_files,
+            MenuScope::Folders => &mut self.sh.settings.menu_folders,
+        }
+    }
+
     pub fn open_context_menu(&mut self, target: MenuTarget, at: Pos2, extended: bool, ctx: &Context) {
         let mut state = MenuState::new(at, ctx);
         match target {
-            MenuTarget::Selection => selection_menu(self, &mut state, extended),
-            MenuTarget::Background => background_menu(self, &mut state, extended),
+            MenuTarget::Selection => {
+                state.scope = Some(MenuScope::Files);
+                selection_menu(self, &mut state, extended);
+            }
+            MenuTarget::Background => {
+                state.scope = Some(MenuScope::Folders);
+                background_menu(self, &mut state, extended);
+            }
             MenuTarget::Place(path, kind) => place_menu(self, &mut state, &path, kind, extended),
+        }
+        if let Some(scope) = state.scope {
+            let choices = self.menu_choices(scope);
+            for item in &state.items {
+                choices.note(&item.id, &item.label);
+            }
+            apply_choices(&mut state, &self.sh.settings);
+            let footer = MenuItem::action(&self.sh.keymap, "Customize this menu…", Action::MenuSettings);
+            state.items.push(MenuItem { id: menu::SETTINGS_ITEM.to_owned(), ..footer }.starting_group());
         }
         if !state.items.is_empty() {
             self.sh.modal = Some(Modal::ContextMenu(Box::new(state)));
@@ -464,8 +598,8 @@ fn row_width(ui: &Ui, row: &Row, item: &MenuItem) -> f32 {
     let label = row.text.as_deref().unwrap_or(&item.label);
     let text = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(13.5), Color32::PLACEHOLDER).size().x;
     let keys: f32 = item.keys.iter().map(|key| ui.painter().layout_no_wrap(key.clone(), FontId::proportional(12.5), Color32::PLACEHOLDER).size().x + 14.0).sum();
-    // Room for the picture on the left and the star or arrow on the right.
-    TEXT_LEFT + row.depth as f32 * INDENT + text + keys + 56.0
+    // Room for the picture on the left and the star, eye or arrow on the right.
+    TEXT_LEFT + row.depth as f32 * INDENT + text + keys + 78.0
 }
 
 /// A row's text, with matching letters picked out while filtering.
@@ -486,11 +620,12 @@ fn row_job(row: &Row, label: &str, color: Color32, accent: Color32, width: f32) 
 struct RowOutcome {
     clicked: bool,
     star_clicked: bool,
+    hide_clicked: bool,
     hovered: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_row(ui: &mut Ui, row: &Row, item: &MenuItem, selected: bool, group_open: bool, width: f32, scroll_here: bool, p: &Palette) -> RowOutcome {
+fn draw_row(ui: &mut Ui, row: &Row, item: &MenuItem, selected: bool, group_open: bool, width: f32, scroll_here: bool, can_hide: bool, p: &Palette) -> RowOutcome {
     if row.starts_group {
         let (line, _) = ui.allocate_exact_size(vec2(width, GROUP_GAP), Sense::hover());
         let y = line.center().y;
@@ -545,6 +680,16 @@ fn draw_row(ui: &mut Ui, row: &Row, item: &MenuItem, selected: bool, group_open:
         draw_icon(ui.painter(), star, Icon::Star, if row.pinned || click.hovered() { p.accent } else { color });
         right -= 22.0;
     }
+    // The highlighted command can also be taken out of the menu.
+    let mut hide_clicked = false;
+    if can_hide && selected {
+        let eye = Rect::from_center_size(pos2(right - 7.0, center_y), vec2(15.0, 15.0));
+        let click = ui.interact(eye.expand(3.0), ui.scope_id().with(("menu-hide", &row.path)), Sense::click());
+        hide_clicked = click.clicked();
+        let click = click.on_hover_text("Hide from this menu. Bring it back under Settings, Right-click menu");
+        draw_icon(ui.painter(), eye, Icon::Hidden, if click.hovered() { p.accent } else { color });
+        right -= 22.0;
+    }
     let key_color = if selected { p.on_selected } else if item.enabled { p.dim } else { p.faint };
     for key in item.keys.iter().rev() {
         let galley = ui.painter().layout_no_wrap(key.clone(), FontId::proportional(12.5), key_color);
@@ -557,7 +702,7 @@ fn draw_row(ui: &mut Ui, row: &Row, item: &MenuItem, selected: bool, group_open:
     let left = rect.left() + TEXT_LEFT + indent;
     let galley = ui.painter().layout_job(row_job(row, label, color, p.accent, right - left));
     paint_centered_y(ui, rect, left, galley);
-    RowOutcome { clicked: response.clicked(), star_clicked, hovered: response.hovered() }
+    RowOutcome { clicked: response.clicked(), star_clicked, hide_clicked, hovered: response.hovered() }
 }
 
 pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Option<Modal> {
@@ -566,6 +711,7 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
     if !state.query.trim().is_empty() && !state.read_everything {
         state.read_everything = true;
         read_all_children(&mut state, &app.sh.keymap);
+        apply_choices(&mut state, &app.sh.settings);
     }
     let list = menu::rows(&state.items, &state.open, &app.sh.menu_pins, &state.query);
     let (down, up, enter, escape, _) = list_keys(&ctx);
@@ -600,6 +746,8 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
     let mut close = false;
     let mut activate: Option<Vec<usize>> = None;
     let mut toggle_pin: Option<String> = None;
+    let mut hide: Option<(String, String)> = None;
+    let scope = state.scope;
     let mut hovered_row: Option<usize> = None;
     let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     let filter_id = gid("context-menu-filter");
@@ -636,11 +784,14 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
                     let Some(item) = menu::item_at(&state.items, &row.path) else { continue };
                     let selected = index == state.selected;
                     let group_open = state.open.contains(&row.path);
-                    let outcome = draw_row(ui, row, item, selected, group_open, width, selected && moved_by_keys, &p);
+                    let can_hide = scope.is_some() && item.id != menu::SETTINGS_ITEM;
+                    let outcome = draw_row(ui, row, item, selected, group_open, width, selected && moved_by_keys, can_hide, &p);
                     if outcome.hovered && pointer_moved {
                         hovered_row = Some(index);
                     }
-                    if outcome.star_clicked {
+                    if outcome.hide_clicked {
+                        hide = Some((item.id.clone(), item.label.clone()));
+                    } else if outcome.star_clicked {
                         toggle_pin = Some(item.id.clone());
                     } else if outcome.clicked {
                         activate = Some(row.path.clone());
@@ -656,6 +807,16 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
 
     if let Some(index) = hovered_row {
         state.selected = index;
+    }
+    if let (Some((id, label)), Some(scope)) = (hide, scope) {
+        let choices = app.menu_choices(scope);
+        choices.note(&id, &label);
+        choices.set_hidden(&id, true);
+        apply_choices(&mut state, &app.sh.settings);
+        // Places in the tree have shifted.
+        state.open.clear();
+        state.selected = 0;
+        return Some(Modal::ContextMenu(state));
     }
     if let Some(id) = toggle_pin {
         if let Some(at) = app.sh.menu_pins.iter().position(|pin| *pin == id) {
@@ -687,6 +848,12 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
         let Some(item) = menu::item_at(&state.items, &path) else { return Some(Modal::ContextMenu(state)) };
         if item.is_group() {
             read_children(&mut state, &path, &app.sh.keymap);
+            if let Some(scope) = scope {
+                let choices = app.menu_choices(scope).clone();
+                if let Some(item) = menu::item_at_mut(&mut state.items, &path) {
+                    menu::remove_hidden(&mut item.children, &|id| choices.is_hidden(id));
+                }
+            }
             if !state.open.remove(&path) {
                 state.open.insert(path);
             }

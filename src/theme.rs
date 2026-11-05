@@ -245,6 +245,14 @@ pub fn palette_for(settings: &Settings, ctx: &egui::Context) -> Palette {
     if !settings.round_corners {
         palette.radius = 0.0;
     }
+    // The Mac schemes follow the accent colour chosen in System Settings.
+    #[cfg(target_os = "macos")]
+    if preview.as_deref().unwrap_or(name).starts_with("Mac") {
+        if let Some([r, g, b]) = crate::macfinder::accent_color() {
+            palette.accent = Color32::from_rgb(r, g, b);
+            palette.selected = palette.accent;
+        }
+    }
     for (color, value) in &settings.custom_colors {
         if let Some(slot) = custom_slot(&mut palette, color) {
             *slot = Color32::from_rgb(value[0], value[1], value[2]);

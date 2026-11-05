@@ -193,7 +193,30 @@ fn load_svg(path: &Path, size: u32) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], pixmap.data()))
 }
 
+/// Starts the name of an image that's a system icon rather than a file: `type:` then an extension,
+/// or `path:` then a path.
+pub const SYSTEM_ICON: &str = "system-icon:";
+
+#[cfg(target_os = "macos")]
+fn load_system_icon(key: &str, size: u32) -> Option<egui::ColorImage> {
+    let picture = match key.split_once(':')? {
+        ("path", path) => crate::macfinder::icon_for_path(Path::new(path), size)?,
+        ("type", extension) => crate::macfinder::icon_for_extension(extension, size)?,
+        _ => return None,
+    };
+    let rgba = picture.to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_system_icon(_key: &str, _size: u32) -> Option<egui::ColorImage> {
+    None
+}
+
 fn load_image(path: &Path, size: u32) -> Option<egui::ColorImage> {
+    if let Some(key) = path.to_str().and_then(|text| text.strip_prefix(SYSTEM_ICON)) {
+        return load_system_icon(key, size);
+    }
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_IMAGE_FILE {
         return None;

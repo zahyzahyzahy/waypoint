@@ -350,6 +350,9 @@ pub fn spawn_deep_search(root: PathBuf, query: String, ctx: egui::Context) -> (R
 
 pub fn describe_error(err: &io::Error) -> String {
     match err.kind() {
+        io::ErrorKind::PermissionDenied if cfg!(target_os = "macos") => {
+            "The Mac is keeping Waypoint out of here. Allow it under System Settings, Privacy & Security, Files and Folders or Full Disk Access.".into()
+        }
         io::ErrorKind::PermissionDenied => "You don't have permission to open this.".into(),
         io::ErrorKind::NotFound => "This no longer exists.".into(),
         io::ErrorKind::AlreadyExists => "Something with that name already exists.".into(),
@@ -1184,6 +1187,7 @@ pub fn standard_places() -> Vec<Place> {
     add(if cfg!(target_os = "macos") { "Movies" } else { "Videos" }, dirs::video_dir());
     if cfg!(target_os = "macos") {
         add("Applications", Some(PathBuf::from("/Applications")));
+        add("iCloud Drive", dirs::home_dir().map(|home| home.join("Library/Mobile Documents/com~apple~CloudDocs")));
     }
     places
 }

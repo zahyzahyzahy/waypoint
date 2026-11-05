@@ -287,6 +287,28 @@ fn folder_sizes_arrive_and_can_sort_the_list() {
 }
 
 #[test]
+fn clicking_a_size_works_out_only_that_folder_even_with_sizes_off() {
+    let (mut pane, ctx) = pane_with(&["one/a.txt", "two/b.txt"]);
+    let off = opts();
+    assert!(!off.folder_sizes);
+    pane.rebuild_view(&off);
+    assert!(pane.entries.iter().all(|entry| entry.stats.is_none()));
+
+    let one = pane.entries.iter().find(|entry| entry.name == "one").unwrap().path.clone();
+    pane.calculate_folder(one.clone(), &off, &ctx);
+    assert!(pane.is_calculating(&one));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pane.stats_rx.is_some() && Instant::now() < deadline {
+        pane.poll(&off, &ctx, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let of = |name: &str| pane.entries.iter().find(|entry| entry.name == name).unwrap().stats;
+    assert_eq!(of("one").unwrap().files, 1);
+    assert!(of("two").is_none());
+    cleanup(&pane);
+}
+
+#[test]
 fn recently_used_items_can_sort_to_the_top() {
     let (mut pane, _ctx) = pane_with(&["a.txt", "m.txt", "z.txt"]);
     let recents: HashMap<PathBuf, u32> = [(pane.dir.join("z.txt"), 1), (pane.dir.join("m.txt"), 0)].into_iter().collect();

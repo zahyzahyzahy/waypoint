@@ -85,6 +85,8 @@ pub struct Pane {
     pub filter_kept: bool,
     /// This folder has a saved view, but the default one was asked for.
     pub use_default_view: bool,
+    /// Folders someone clicked the size of, worked out even where sizes are normally left alone.
+    stats_requested: HashSet<PathBuf>,
     /// What's listed right now, for the buttons in the status bar.
     pub listed_folders: usize,
     pub listed_files: usize,
@@ -189,6 +191,7 @@ impl Pane {
             filter_start: None,
             filter_kept: false,
             use_default_view: false,
+            stats_requested: HashSet::new(),
             listed_folders: 0,
             listed_files: 0,
         };
@@ -220,6 +223,7 @@ impl Pane {
             self.filter_start = None;
             self.filter_kept = false;
             self.use_default_view = false;
+            self.stats_requested.clear();
         }
         self.dir = dir.clone();
         self.entries.clear();
@@ -357,6 +361,17 @@ impl Pane {
         self.start_stats(true, opts, ctx);
     }
 
+    /// Works out one folder's size, wherever it is.
+    pub fn calculate_folder(&mut self, path: PathBuf, opts: &ListOptions, ctx: &egui::Context) {
+        self.stats_requested.insert(path);
+        self.start_stats(false, opts, ctx);
+    }
+
+    /// Being worked out right now.
+    pub fn is_calculating(&self, path: &Path) -> bool {
+        self.stats_rx.is_some() && self.stats_index.contains_key(path)
+    }
+
     fn start_stats(&mut self, even_if_off: bool, opts: &ListOptions, ctx: &egui::Context) {
         let wanted = opts.folder_sizes
             && match fsextra::disk_class(&self.dir) {
@@ -364,13 +379,14 @@ impl Pane {
                 fsextra::DiskClass::Network => opts.folder_sizes_network,
                 fsextra::DiskClass::Other => true,
             };
-        if (!wanted && !even_if_off) || fsextra::is_virtual(&self.dir) {
+        let everything = wanted || even_if_off;
+        if (!everything && self.stats_requested.is_empty()) || fsextra::is_virtual(&self.dir) {
             return;
         }
         self.stats_index.clear();
         let mut missing = Vec::new();
         for (index, entry) in self.entries.iter_mut().enumerate() {
-            if !entry.is_dir || entry.is_link {
+            if !entry.is_dir || entry.is_link || !(everything || self.stats_requested.contains(&entry.path)) {
                 continue;
             }
             if let Some(stats) = fsextra::cached_stats(&entry.path) {

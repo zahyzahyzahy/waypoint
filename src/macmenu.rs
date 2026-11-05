@@ -113,6 +113,7 @@ impl MacMenu {
             Some(("New Tab", A::NewTab)),
             Some(("New Window", A::TabToWindow)),
             Some(("New Folder", A::NewFolder)),
+            Some(("New Folder with Selection", A::NewFolderWithSelection)),
             Some(("New File", A::NewFile)),
             None,
             Some(("Open", A::Open)),
@@ -126,6 +127,7 @@ impl MacMenu {
             Some(("Find and Replace in Names…", A::FindReplaceNames)),
             Some(("Compress", A::Compress)),
             Some(("Make Alias", A::MakeShortcut)),
+            Some(("Share…", A::ShareFiles)),
             Some(("Move to Trash", A::Trash)),
             Some(("Eject", A::EjectDrive)),
             None,
@@ -182,6 +184,11 @@ impl MacMenu {
             None,
             Some(("Go to Folder…", A::GoTo)),
             Some(("Computer", A::OpenComputer)),
+            Some(("Home", A::GoHome)),
+            Some(("Desktop", A::GoDesktop)),
+            Some(("Documents", A::GoDocuments)),
+            Some(("Downloads", A::GoDownloads)),
+            Some(("Applications", A::GoApplications)),
             Some(("Trash", A::OpenTrash)),
             Some(("GitHub", A::OpenGitHub)),
             None,
@@ -191,7 +198,7 @@ impl MacMenu {
         let _ = window.append(&PredefinedMenuItem::minimize(None));
         let _ = window.append(&PredefinedMenuItem::maximize(None));
         window.set_as_windows_menu_for_nsapp();
-        let help = build.submenu("Help", &[Some(("All Commands", A::Commands))]);
+        let help = build.submenu("Help", &[Some(("All Commands", A::Commands)), Some(("Privacy Settings…", A::OpenPrivacySettings))]);
         help.set_as_help_menu_for_nsapp();
 
         let _ = bar.append_items(&[&app_menu, &file, &edit, &view, &go, &window, &help]);

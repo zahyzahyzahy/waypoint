@@ -30,7 +30,7 @@ impl App {
         if github::is_github(&self.pane().dir)
             && matches!(
                 action,
-                A::NewFolder | A::NewFile | A::Rename | A::BatchRename | A::FindReplaceNames | A::ResizeCustom | A::Copy | A::Cut | A::Paste | A::PasteShortcut | A::Duplicate
+                A::NewFolder | A::NewFile | A::Rename | A::BatchRename | A::FindReplaceNames | A::ResizeCustom | A::ShareFiles | A::NewFolderWithSelection | A::Copy | A::Cut | A::Paste | A::PasteShortcut | A::Duplicate
                     | A::Trash | A::DeleteForever | A::CopyToNextPanel | A::CopyToPreviousPanel | A::MoveToNextPanel | A::MoveToPreviousPanel
                     | A::Reveal | A::OpenTerminal | A::Compress | A::MakeShortcut | A::OpenWith | A::Properties | A::QuickLook
             )
@@ -123,6 +123,22 @@ impl App {
                 }
             }
             A::OpenComputer => self.go(PathBuf::from(fsextra::COMPUTER), ctx),
+            A::GoHome => self.go_to_place(dirs::home_dir(), ctx),
+            A::GoDesktop => self.go_to_place(dirs::desktop_dir(), ctx),
+            A::GoDocuments => self.go_to_place(dirs::document_dir(), ctx),
+            A::GoDownloads => self.go_to_place(dirs::download_dir(), ctx),
+            A::GoApplications => self.go_to_place(Some(PathBuf::from("/Applications")), ctx),
+            A::OpenPrivacySettings => self.say_if_failed(crate::system::open_privacy_settings()),
+            A::ShareFiles => {
+                let paths = self.pane().selected_paths();
+                self.say_if_failed(crate::system::share(&paths));
+            }
+            A::NewFolderWithSelection => self.new_folder_with_selection(ctx),
+            A::MenuSettings => {
+                let mut state = crate::ui::settings_page::SettingsState::new(ctx);
+                state.page = crate::ui::settings_page::Page::Menu;
+                self.sh.modal = Some(Modal::Options(Box::new(state)));
+            }
             A::OpenTrash => self.go(PathBuf::from(fsextra::TRASH), ctx),
             A::OpenGitHub => self.go(PathBuf::from(github::ROOT), ctx),
             A::OpenOnGitHub | A::CopyGitHubLink => self.github_link(action),
@@ -1049,6 +1065,10 @@ impl App {
                     self.go(target, ctx);
                     entered = true;
                 }
+            } else if let Some(folder) = crate::system::resolve_alias(&target).filter(|folder| folder.is_dir()) {
+                // A Finder alias to a folder opens here, not in Finder.
+                self.go(folder, ctx);
+                entered = true;
             } else {
                 self.sh.remember_recent(&target);
                 if let Err(error) = open::that_detached(&target) {
@@ -1143,6 +1163,38 @@ impl App {
         }
         let pattern = if sources.len() > 1 { "{name} {n}{ext}" } else { "{name}{ext}" }.to_owned();
         self.sh.modal = Some(Modal::BatchRename(BatchRename { sources, pattern, start: 1, case: LetterCase::Keep }));
+    }
+
+    fn say_if_failed(&mut self, outcome: Result<(), String>) {
+        if let Err(message) = outcome {
+            self.sh.say(message, true);
+        }
+    }
+
+    fn go_to_place(&mut self, place: Option<PathBuf>, ctx: &egui::Context) {
+        match place.filter(|path| path.is_dir()) {
+            Some(path) => self.go(path, ctx),
+            None => self.sh.say("That folder isn't on this computer", false),
+        }
+    }
+
+    /// Makes a folder here and moves what's selected into it, ready to be named.
+    fn new_folder_with_selection(&mut self, ctx: &egui::Context) {
+        let sources = self.pane().selected_paths();
+        let dir = self.pane().dir.clone();
+        if sources.is_empty() || fsextra::is_virtual(&dir) {
+            self.sh.say("Select what should go in the new folder first", false);
+            return;
+        }
+        let folder = fsops::unique_path(&dir, std::ffi::OsStr::new("New Folder With Items"));
+        if let Err(error) = std::fs::create_dir(&folder) {
+            self.sh.say(fsops::describe_error(&error), true);
+            return;
+        }
+        let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.sh.worker.submit(Job::new(JobKind::Move, sources, Some(folder)));
+        self.pane_mut().select_when_loaded(name, true);
+        self.pane_mut().refresh(ctx);
     }
 
     fn start_find_replace(&mut self) {
@@ -1448,6 +1500,29 @@ impl App {
                 Request::SaveViewFor(subfolders) => self.remember_view(subfolders),
                 Request::ResizeImages(preset) => self.resize_selected(preset),
                 Request::Eject(path) => self.eject(path, ctx),
+                Request::CalculateFolder(path) => {
+                    let App { panels, sh, .. } = self;
+                    let active_panel = sh.active_panel;
+                    let opts = sh.list_options();
+                    if let Some(panel) = panels.iter_mut().find(|panel| panel.id == active_panel) {
+                        panel.pane_mut().calculate_folder(path, &opts, ctx);
+                    }
+                }
+                Request::OpenWithApp(app) => {
+                    let paths = self.pane().selected_paths();
+                    let outcome = crate::system::open_with_app(&paths, &app);
+                    self.say_if_failed(outcome);
+                }
+                Request::ToggleTag(tag) => {
+                    let paths = self.pane().selected_paths();
+                    let outcome = crate::system::toggle_tag(&paths, &tag);
+                    self.say_if_failed(outcome);
+                }
+                Request::QuickAction(name) => {
+                    let paths = self.pane().selected_paths();
+                    let outcome = crate::system::run_quick_action(&name, &paths);
+                    self.say_if_failed(outcome);
+                }
                 Request::ForgetViewForFolder => {
                     self.pane_mut().use_default_view = false;
                     let dir = self.pane().dir.clone();

@@ -53,7 +53,11 @@ impl App {
         let character_keys = self.sh.settings.character_keys;
         let mut dropped: Vec<PathBuf> = Vec::new();
 
+        let return_renames = cfg!(target_os = "macos") && self.sh.settings.return_renames;
         ctx.input_mut(|i| {
+            if return_renames && i.consume_key(Modifiers::NONE, Key::Enter) {
+                fired.push(Action::Rename);
+            }
             for (binding, action) in &self.sh.keymap.local {
                 // Unmodified letters only act as shortcuts if the person asked for that.
                 let plain_letter = binding.modifiers.is_none() && is_character_key(binding.key)

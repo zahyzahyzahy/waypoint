@@ -44,9 +44,13 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Find and replace in names:** with a live preview, regular expressions, letter case, numbering and dates.
   Works on what's selected, or everything listed if nothing is. Cmd/Ctrl+Shift+F2, and it can be undone.
 - **Status bar buttons:** click the folder count to hide folders and show only files, or the file count to do the
-  opposite. The button beside them changes the order: folders first, files first or mixed.
+  opposite. The button at the bottom right changes the order: folders first, files first or mixed.
 - **Folder views:** the save button in the path bar saves this folder's view, then switches between it and the
-  default view. Right-click it for more. The star beside it bookmarks the folder.
+  default view. Right-click it for more. The star just after Refresh bookmarks the folder.
+- **Folder sizes:** where sizes aren't worked out by themselves, such as network and hard drives, click a folder's
+  size or count to work out that folder.
+- **Right-click menu:** choose what it shows under Settings, Right-click menu, separately for files and for inside
+  folders, including commands other programs add. The eye beside a command hides it from the menu itself.
 - **Eject:** an eject button beside removable drives in the sidebar, or right-click the drive.
 - **Files:** copy, cut and paste through the system clipboard, duplicate, shortcuts, new file or folder,
   rename, rename many at once with a pattern, send to the next panel, drag and drop.
@@ -66,7 +70,10 @@ because it's signed for your own use rather than through an Apple developer acco
   and how clicks and typing behave. Open it with the gear at the bottom right, or Cmd/Ctrl+,.
 - **Zoom:** a slider in the status bar whose value can be clicked and typed, pinching, or Cmd/Ctrl with the scroll wheel, from details up to extra large icons.
 - **Undo:** take back the last rename, move or copy.
-- **On a Mac:** the space bar opens Quick Look, there's a proper menu bar, and the look follows the system's light or dark.
+- **On a Mac:** the space bar opens Quick Look, there's a proper menu bar, and the look follows the system's light or
+  dark and its accent colour. Apps and files show the system's icons. The right-click menu has Open with and its apps,
+  Share, Tags and Quick Actions, as in Finder. Finder's keys work, such as Cmd+I, Cmd+Shift+G, Cmd+Shift+H and
+  Cmd+Shift+A, and iCloud Drive is under Places. Finder aliases to folders open in place.
 - **Keys:** every command is in the palette, and any key can be reassigned there.
 
 ## Options
