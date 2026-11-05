@@ -212,6 +212,9 @@ pub struct FindReplaceState {
     pub fresh: bool,
 }
 
+/// Bookmarks that can't be opened, and why.
+pub type PlaceStates = HashMap<PathBuf, fsextra::PlaceState>;
+
 pub enum Modal {
     Palette(PaletteState),
     SearchTabs { query: String, selected: usize, fresh: bool },
@@ -221,6 +224,8 @@ pub enum Modal {
     ResizeCustom { width: u32, height: u32 },
     ConfirmDelete(Vec<PathBuf>),
     ConfirmEmptyTrash,
+    /// A bookmark that can't be opened: remove it?
+    ForgetPlace(PathBuf, fsextra::PlaceState),
     SaveLayout { name: String, fresh: bool },
     Types { query: String, fresh: bool },
     FolderDropdown { dir: PathBuf, children: Option<Vec<String>>, rx: Option<Receiver<Vec<String>>>, query: String, selected: usize, fresh: bool, at: egui::Pos2 },
@@ -300,6 +305,9 @@ pub struct Shared {
     pub volumes_rx: Option<Receiver<Vec<Volume>>>,
     pub show_sidebar: bool,
     pub show_transfers: bool,
+    /// Bookmarks that can't be opened now, checked in the background every few seconds.
+    pub place_states: HashMap<PathBuf, fsextra::PlaceState>,
+    place_check: Option<(Instant, Option<Receiver<PlaceStates>>)>,
     pub sync: Option<crate::ui::sync::SyncState>,
     pub checksums: Option<crate::ui::tools::ChecksumState>,
     pub duplicates: Option<crate::ui::tools::DuplicateState>,
@@ -361,6 +369,30 @@ pub struct Shared {
 
 impl Shared {
     /// Looks at the drives again, after one has come or gone.
+    /// Looks again at whether each bookmark can be opened, at most every few seconds.
+    pub fn check_places(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(5);
+        if let Some((_, Some(rx))) = &self.place_check {
+            if let Ok(states) = rx.try_recv() {
+                self.place_states = states;
+                self.place_check = Some((Instant::now(), None));
+            }
+            return;
+        }
+        if self.place_check.as_ref().is_some_and(|(at, _)| at.elapsed() < EVERY) {
+            ctx.request_repaint_after(EVERY);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (places, wake) = (self.bookmarks.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let states = places.into_iter().map(|path| (fsextra::place_state(&path), path)).filter(|(state, _)| *state != fsextra::PlaceState::Here).map(|(state, path)| (path, state)).collect();
+            let _ = tx.send(states);
+            wake.request_repaint();
+        });
+        self.place_check = Some((Instant::now(), Some(rx)));
+    }
+
     pub fn scan_volumes(&mut self, ctx: &egui::Context) {
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = ctx.clone();
@@ -493,6 +525,8 @@ impl App {
             volumes_rx: Some(volumes_rx),
             show_sidebar: true,
             show_transfers: false,
+            place_states: HashMap::new(),
+            place_check: None,
             sync: None,
             checksums: None,
             duplicates: None,
@@ -730,6 +764,7 @@ impl App {
     fn poll_everything(&mut self, ctx: &egui::Context) {
         self.sh.loader.poll(ctx);
         self.poll_compare();
+        self.sh.check_places(ctx);
         self.poll_mac_extras(ctx);
         if let Some(outcome) = self.sh.ejecting.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.sh.ejecting = None;

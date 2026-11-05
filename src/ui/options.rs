@@ -304,6 +304,48 @@ pub fn confirm_delete(app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option
     }
 }
 
+/// Clicking a bookmark that can't be opened asks whether to remove it, as the original asks of
+/// its Go-to entries (`0x140002170`), rather than failing to open it.
+pub fn forget_place(app: &mut App, ui: &mut Ui, path: PathBuf, state: fsextra::PlaceState) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    let p = app.sh.palette;
+    let mut decision = None;
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        decision = Some(false);
+    }
+    let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned());
+    let why = match state {
+        fsextra::PlaceState::Offline => format!("\"{name}\" is on a drive that isn't connected right now. Keep the bookmark if the drive will be back."),
+        _ => format!("\"{name}\" isn't where it was saved any more. It may have been moved, renamed or deleted."),
+    };
+    let frame = Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(18));
+    egui::Modal::new(gid("forget-place")).frame(frame).show(&ctx, |ui| {
+        ui.set_width(400.0);
+        ui.label(RichText::new("Remove this bookmark?").size(16.0).strong());
+        ui.add_space(4.0);
+        ui.label(why);
+        ui.label(RichText::new(path.to_string_lossy()).size(12.0).color(p.dim));
+        ui.add_space(8.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.add(Button::new(RichText::new("Remove bookmark").color(Color32::WHITE)).fill(p.danger)).clicked() {
+                decision = Some(true);
+            }
+            if ui.button("Keep it").clicked() {
+                decision = Some(false);
+            }
+        });
+    });
+    match decision {
+        Some(true) => {
+            app.sh.bookmarks.retain(|bookmark| *bookmark != path);
+            app.sh.place_states.remove(&path);
+            None
+        }
+        Some(false) => None,
+        None => Some(Modal::ForgetPlace(path, state)),
+    }
+}
+
 pub fn confirm_empty_trash(app: &mut App, ui: &mut Ui) -> Option<Modal> {
     let ctx = ui.ctx().clone();
     let p = app.sh.palette;

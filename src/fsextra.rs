@@ -310,6 +310,45 @@ pub fn disk_class(path: &Path) -> DiskClass {
     disks.iter().filter(|(mount, _)| path.starts_with(mount)).max_by_key(|(mount, _)| mount.as_os_str().len()).map_or(DiskClass::Other, |(_, class)| *class)
 }
 
+/// Whether a saved place can be opened, as the original sorts its Go-to entries
+/// (`0x140002170`: 2 missing, 3 on a disconnected drive, 4 on a different drive with that letter).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlaceState {
+    Here,
+    /// Its drive is there, but it isn't.
+    Missing,
+    /// Its drive (or network share) isn't connected.
+    Offline,
+}
+
+/// The drive or share a path lives on: `C:\`, `\\server\share`, `/Volumes/USB`, or `/`.
+pub fn root_of(path: &Path) -> PathBuf {
+    let mut root = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => root.push(part),
+            std::path::Component::Normal(name) if cfg!(target_os = "macos") && root == Path::new("/") && name == "Volumes" => root.push(name),
+            std::path::Component::Normal(name) if cfg!(target_os = "macos") && root == Path::new("/Volumes") => {
+                root.push(name);
+                break;
+            }
+            _ => break,
+        }
+    }
+    root
+}
+
+/// Asks the disk, so it can take seconds for a network share: call it off the UI thread.
+pub fn place_state(path: &Path) -> PlaceState {
+    if is_virtual(path) || fs::symlink_metadata(path).is_ok() {
+        PlaceState::Here
+    } else if fs::metadata(root_of(path)).is_ok() {
+        PlaceState::Missing
+    } else {
+        PlaceState::Offline
+    }
+}
+
 /// Room left on the drive holding `path`, if the system says.
 pub fn free_space(path: &Path) -> Option<u64> {
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
@@ -727,6 +766,25 @@ mod tests {
         fs::write(dir.join("a/b/two.txt"), "123").unwrap();
         let stats = scan_dir_stats(&dir, &AtomicBool::new(false));
         assert_eq!(stats, DirStats { size: 8, files: 2, folders: 2, unreadable: 0, denied: 0, took_ms: stats.took_ms });
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_places_are_told_apart_as_missing_or_offline() {
+        let dir = sandbox("places");
+        assert_eq!(place_state(&dir), PlaceState::Here);
+        assert_eq!(place_state(&dir.join("gone")), PlaceState::Missing);
+        if cfg!(windows) {
+            let free_letter = (b'D'..=b'Z').map(|letter| format!("{}:\\", letter as char)).find(|root| fs::metadata(root).is_err());
+            if let Some(root) = free_letter {
+                assert_eq!(place_state(&Path::new(&root).join("Photos")), PlaceState::Offline);
+            }
+            assert_eq!(root_of(Path::new(r"\\server\share\docs\a.txt")), Path::new(r"\\server\share\"));
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(root_of(Path::new("/Volumes/USB/Photos")), Path::new("/Volumes/USB"));
+            assert_eq!(place_state(Path::new("/Volumes/No Such Drive Here/x")), PlaceState::Offline);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

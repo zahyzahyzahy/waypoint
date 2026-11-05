@@ -47,6 +47,7 @@ pub fn modal(app: &mut App, ui: &mut Ui) {
         Modal::ResizeCustom { width, height } => super::options::resize_custom(app, ui, width, height),
         Modal::ConfirmDelete(paths) => super::options::confirm_delete(app, ui, paths),
         Modal::ConfirmEmptyTrash => super::options::confirm_empty_trash(app, ui),
+        Modal::ForgetPlace(path, state) => super::options::forget_place(app, ui, path, state),
         Modal::ContextMenu(state) => super::context_menu::context_menu(app, ui, state),
         Modal::Connect(state) => super::connect::connect_window(app, ui, state),
     };

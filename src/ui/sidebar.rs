@@ -59,7 +59,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if !matches(&label, "") {
                     continue;
                 }
-                let response = place_row(ui, sh, "Bookmarks", &label, &path, Some(Icon::Star), path == current);
+                let state = sh.place_states.get(&path).copied().unwrap_or(fsextra::PlaceState::Here);
+                let response = place_row(ui, sh, state, "Bookmarks", &label, &path, Some(Icon::Star), path == current);
                 place_menu(ui, &response, sh, &path, PlaceKind::Bookmark);
             }
         }
@@ -68,7 +69,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if section(ui, sh, "Storage") {
             let computer = PathBuf::from(fsextra::COMPUTER);
             if matches("Computer", "root drives this pc") {
-                let response = place_row(ui, sh, "Storage", "Computer", &computer, Some(Icon::Computer), computer == current);
+                let response = place_row(ui, sh, fsextra::PlaceState::Here, "Storage", "Computer", &computer, Some(Icon::Computer), computer == current);
                 place_menu(ui, &response, sh, &computer, PlaceKind::Plain);
             }
             for volume in sh.volumes.clone() {
@@ -76,7 +77,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let path = volume.place.path.clone();
-                let response = place_row(ui, sh, "Storage", &volume.place.label, &path, Some(Icon::Drive), path == current);
+                let response = place_row(ui, sh, fsextra::PlaceState::Here, "Storage", &volume.place.label, &path, Some(Icon::Drive), path == current);
                 let used = volume.info.percent_full() as f32 / 100.0;
                 let bar = Rect::from_min_size(pos2(response.rect.left() + 30.0, response.rect.bottom() - 4.0), vec2((response.rect.width() - 38.0).max(1.0), 2.5));
                 ui.painter().rect_filled(bar, 1.0, p.border);
@@ -149,7 +150,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if section(ui, sh, "GitHub") {
             let repositories = PathBuf::from(crate::github::ROOT);
             if matches("My repositories", "github git repo code") {
-                let response = place_row(ui, sh, "GitHub", "My repositories", &repositories, Some(Icon::Repo), current == repositories);
+                let response = place_row(ui, sh, fsextra::PlaceState::Here, "GitHub", "My repositories", &repositories, Some(Icon::Repo), current == repositories);
                 place_menu(ui, &response, sh, &repositories, PlaceKind::Plain);
             }
         }
@@ -161,13 +162,13 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let icon = (place.label == "Home").then_some(Icon::Home);
-                let response = place_row(ui, sh, "Places", &place.label, &place.path, icon, place.path == current);
+                let response = place_row(ui, sh, fsextra::PlaceState::Here, "Places", &place.label, &place.path, icon, place.path == current);
                 place_menu(ui, &response, sh, &place.path, PlaceKind::Plain);
             }
             let trash = PathBuf::from(fsextra::TRASH);
             let trash_name = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
             if matches(trash_name, "deleted") {
-                let response = place_row(ui, sh, "Places", trash_name, &trash, Some(Icon::Trash), trash == current);
+                let response = place_row(ui, sh, fsextra::PlaceState::Here, "Places", trash_name, &trash, Some(Icon::Trash), trash == current);
                 response.context_menu(|ui| {
                     menu_item(ui, sh, "Open", Action::OpenTrash);
                     menu_item(ui, sh, "Restore everything", Action::RestoreAll);
@@ -182,7 +183,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             let recents: Vec<PathBuf> = sh.recents.iter().filter(|path| matches(&name_of(path), "")).take(limit).cloned().collect();
             for path in recents {
                 let label = name_of(&path);
-                let response = place_row(ui, sh, "Recent", &label, &path, Some(Icon::Clock), path == current);
+                let response = place_row(ui, sh, fsextra::PlaceState::Here, "Recent", &label, &path, Some(Icon::Clock), path == current);
                 place_menu(ui, &response, sh, &path, PlaceKind::Recent);
             }
         }
@@ -264,7 +265,9 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
 }
 
 /// One sidebar row. With no icon given, it shows a folder.
-fn place_row(ui: &mut Ui, sh: &mut Shared, section: &str, label: &str, path: &Path, icon: Option<Icon>, current: bool) -> Response {
+#[allow(clippy::too_many_arguments)]
+fn place_row(ui: &mut Ui, sh: &mut Shared, state: fsextra::PlaceState, section: &str, label: &str, path: &Path, icon: Option<Icon>, current: bool) -> Response {
+    let away = state != fsextra::PlaceState::Here;
     let p = sh.palette;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     // The same folder can be in several sections, and each row needs an id of its own.
@@ -280,13 +283,19 @@ fn place_row(ui: &mut Ui, sh: &mut Shared, section: &str, label: &str, path: &Pa
     }
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(15.0, 15.0));
     match icon {
-        Some(icon) => draw_icon(ui.painter(), icon_rect, icon, if current { p.accent } else { p.dim }),
+        Some(icon) => draw_icon(ui.painter(), icon_rect, icon, if current { p.accent } else if away { p.faint } else { p.dim }),
         None => draw_folder(ui.painter(), icon_rect, p.folder),
     }
-    let galley = text_galley(ui, label, 13.0, p.text, rect.width() - 38.0);
+    let galley = text_galley(ui, label, 13.0, if away { p.faint } else { p.text }, rect.width() - 38.0);
     paint_centered_y(ui, rect, rect.left() + 30.0, galley);
-    if response.clicked() {
+    if response.clicked() && away {
+        sh.modal = Some(crate::app::Modal::ForgetPlace(path.to_path_buf(), state));
+    } else if response.clicked() {
         sh.requests.push(Request::Open(path.to_path_buf()));
+    }
+    if away {
+        let why = if state == fsextra::PlaceState::Offline { "Its drive isn't connected right now" } else { "It isn't where it was saved any more" };
+        return response.on_hover_text(format!("{why}\n{}", path.to_string_lossy()));
     }
     if response.middle_clicked() {
         sh.requests.push(Request::OpenTab(path.to_path_buf()));
