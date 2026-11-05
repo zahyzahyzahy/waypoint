@@ -53,6 +53,18 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Search whole drives:** once you start typing in the search box, the button at its end chooses where to look: this
   folder, its subfolders too, or whole drives (Ctrl+Alt+F, Cmd+Alt+F on a Mac). Tick the drives to search there. Every
   SSD is searched unless you choose others. On whole drives every word typed has to be in the name, and your home folder is looked through first.
+- **Search index (optional, off at first):** turn it on under Settings, Search index, and choose the folders and drives
+  to index (your home folder to begin with) and what to leave out (folder names or paths, and file endings). It reads
+  them gently in the background, at low priority on Windows, never follows links, and skips folders it can't read.
+  Then choose "The search index" from the button at the end of the search box (or the Search the index command), and
+  results across millions of names appear as you type, best match first. Every word has to be in the name or a folder
+  above it, and filters narrow things down: `ext:pdf`, `type:image` (or video, audio, document, code, archive, app,
+  folder, file), `size:>10mb`, `size:1mb..5mb`, `modified:<7d`, `modified:2024-03`, `in:C:\Work` or `in:photos`,
+  `-word` to leave something out, and `sort:name`, `date`, `size` or `location`; the same orders are in the button's
+  menu. The words inside small text and code files can be indexed too, for `content:word`. Changes are followed as
+  they happen; at start, and when a drive comes back, only folders that changed are read again. A drive that isn't
+  connected keeps its items, marked as not connected. The index is saved, compressed, in Waypoint's own data folder,
+  replaced whole each time; a damaged one is noticed and built again. Pause, resume and rebuild are on the same page.
 - **Right-click menu:** choose what it shows under Settings, Right-click menu, separately for files and for inside
   folders, including commands other programs add. The eye beside a command hides it from the menu itself.
 - **Eject:** an eject button beside removable drives in the sidebar, or right-click the drive.

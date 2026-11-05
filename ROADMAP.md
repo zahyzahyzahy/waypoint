@@ -26,16 +26,25 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - Browsing, previewing and extracting ZIP and TAR archives, and making ZIPs everywhere.
 - Sync catches same-size, same-time edits; extraction refuses bombs, crowds and too-big archives; a full disk or a
   vanished drive ends a job at once, leaving the rest to retry.
+- An optional search index of chosen folders and drives: names (and, if asked, the words in small text files) kept
+  compactly in memory and saved compressed, built gently in the background, kept up to date by a folder watcher and
+  by re-reading only changed folders at start, with filters for type, ending, size, date, folder and contents, five
+  orders, and drives that are away keeping their items. A million names search in well under a tenth of a second.
 
 ## Worth some thought
 
-- **Next, in this order:** an optional search index (names first, then contents), a history of operations kept between
-  runs inside Transfers with undo and retry, then richer previews (video, audio, code colours, JSON, CSV and PDF pages).
+- **Next, in this order:** a history of operations kept between runs inside Transfers with undo and retry, then richer
+  previews (video, audio, code colours, JSON, CSV and PDF pages).
+- **Search index, what's left:** words inside PDFs and Office files (only plain text and code files are read now);
+  low priority on Mac and Linux (only Windows lowers the thread's priority, elsewhere it's paced with short rests);
+  at start, a file edited in place in a folder whose own date didn't change is only caught once the watcher sees it
+  again; a folder renamed or moved is read again rather than moved inside the index; results come in the index's
+  order, so clicking a column header doesn't re-sort them; on Linux, very large trees can run out of the system's
+  folder watches, in which case changes are picked up at the next start. Saved searches in the sidebar would build
+  on it.
 
 - **7z archives:** need a 7z library, which would add weight, so they're left out for now.
 - **Making TAR archives:** only ZIPs are made at the moment.
-- **Instant search:** an optional index of the chosen drives, kept up to date by the folder watcher, with filters for
-  type, date, size and contents. Needs care so it never slows the computer down.
 - **Operation history:** keep the transfer list and its undo steps between runs, with undo for each. Not started.
 - **Known gaps in testing:** a full disk and a network drive dropping out mid-copy can't be made to happen in the
   self-checks; both go through the same error path that's tested (an unreadable file, a destination that isn't a
