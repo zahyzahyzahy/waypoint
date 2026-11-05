@@ -133,6 +133,8 @@ impl MacMenu {
             None,
             Some(("Connect to Shared Folder…", A::ConnectShare)),
             Some(("Transfers", A::ShowTransfers)),
+            Some(("Checksums…", A::Checksums)),
+            Some(("Find Duplicates…", A::FindDuplicates)),
             None,
             Some(("Close Tab", A::CloseTab)),
         ]);

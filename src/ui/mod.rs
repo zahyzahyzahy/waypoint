@@ -11,6 +11,7 @@ mod overlays;
 mod sidebar;
 mod transfers;
 pub mod sync;
+pub mod tools;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,6 +96,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     overlays::drag_ghost(app, ui);
     transfers::window(app, &ui.ctx().clone());
     sync::window(app, &ui.ctx().clone());
+    tools::checksum_window(app, &ui.ctx().clone());
+    tools::duplicate_window(app, &ui.ctx().clone());
     overlays::modal(app, ui);
 }
 

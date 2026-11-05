@@ -6,6 +6,7 @@ mod commands;
 mod fsextra;
 mod fsops;
 mod github;
+mod hashing;
 #[cfg(target_os = "macos")]
 mod macfinder;
 mod rename;

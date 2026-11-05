@@ -301,6 +301,8 @@ pub struct Shared {
     pub show_sidebar: bool,
     pub show_transfers: bool,
     pub sync: Option<crate::ui::sync::SyncState>,
+    pub checksums: Option<crate::ui::tools::ChecksumState>,
+    pub duplicates: Option<crate::ui::tools::DuplicateState>,
     /// A content comparison for "select what differs": the panel, its folder, and the run.
     pub compare_select: Option<(u64, PathBuf, crate::sync::CompareRun)>,
     pub sidebar_filter: String,
@@ -489,6 +491,8 @@ impl App {
             show_sidebar: true,
             show_transfers: false,
             sync: None,
+            checksums: None,
+            duplicates: None,
             compare_select: None,
             sidebar_filter: String::new(),
             focus_sidebar_filter: false,

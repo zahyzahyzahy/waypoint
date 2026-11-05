@@ -498,6 +498,28 @@ impl App {
                 }
             }
             A::ShowTransfers => self.sh.show_transfers = !self.sh.show_transfers,
+            A::Checksums => {
+                let chosen = self.pane().selected_paths();
+                let folder = self.pane().dir.clone();
+                if fsextra::is_virtual(&folder) {
+                    return self.sh.say("Checksums are only for files in real folders", false);
+                }
+                match crate::ui::tools::ChecksumState::new(folder, &chosen, ctx) {
+                    Ok(state) => self.sh.checksums = Some(state),
+                    Err(message) => self.sh.say(message, false),
+                }
+            }
+            A::FindDuplicates => {
+                let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+                let root = match &chosen[..] {
+                    [one] => one.clone(),
+                    _ => self.pane().dir.clone(),
+                };
+                if fsextra::is_virtual(&root) {
+                    return self.sh.say("Duplicates can only be looked for in real folders", false);
+                }
+                self.sh.duplicates = Some(crate::ui::tools::DuplicateState::new(root, ctx));
+            }
             A::SearchDrives => {
                 if !self.pane().is_virtual() {
                     let scope = if self.pane().everywhere { crate::pane::SearchScope::Folder } else { crate::pane::SearchScope::Drives };
