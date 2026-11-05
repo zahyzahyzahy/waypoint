@@ -64,13 +64,22 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Safe copies:** each file is written under a hidden temporary name and only takes its real name once it's whole,
   so a stop, a crash or a full disk never leaves a half-copied file. A copy or a move between drives that fails or is
   stopped takes its unfinished copy away again, and a move removes the original only once the copy is on the disk.
+- **Unfinished copies:** if a copy was cut off (a crash, a pulled drive), the folder says so in the status bar, and
+  Clean up unfinished copies moves the pieces to the trash or keeps them named "(unfinished)". A copy still running is
+  never touched.
+- **Archives:** open a .zip, .tar, .tar.gz or .tgz to browse it like a folder. Open or preview files inside, copy
+  things out, or use Extract in the right-click menu. Names that would land outside the destination are refused.
+  Compress makes ZIPs on every system. Archives are read only; 7z isn't supported.
 - **Transfers:** every copy, move and delete is listed in Transfers (Cmd/Ctrl+Shift+J, or click the progress in the
   status bar), with progress and speed. Pause, resume or stop the running one, stop waiting ones, and retry what
   failed or wasn't reached.
 - **Compare and sync:** "Select what differs from the next panel" compares the contents of files, not just names and
   sizes. Compare and sync (Cmd/Ctrl+Shift+Y) lists every difference between two panels' folders and what it will do:
   left to right, right to left or both ways, optionally moving what's only on the other side to the trash. Nothing
-  newer is replaced unless you choose it, conflicts wait for you, and replaced files go to the trash.
+  newer is replaced unless you choose it, conflicts wait for you, and replaced files go to the trash. Just before each
+  change, both sides are checked against the comparison: anything edited, removed or added since is left alone.
+- **Links and loops:** folder sizes, the space map, duplicates, comparison and search never follow links, so a folder
+  that links back to itself can't trap them, and a file with several names (a hard link) counts once.
 - **Checksums:** SHA-256 of the chosen files, compared with one you paste, saved as a `.sha256` file, or checked
   against a `.sha256` file you choose.
 - **Find duplicates:** files with the same contents below a folder, biggest savings first. Tick copies by hand or all

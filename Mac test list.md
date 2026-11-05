@@ -119,6 +119,12 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] Tick a USB stick in the same menu: it's searched as well, and nothing on it shows up twice
 - [ ] The pin at the end of the search box keeps what's typed when you open another folder; click it again and it's cleared
 
+**Archives and safety**
+- [ ] Double-click a .zip: it opens like a folder; a picture inside previews; Extract from the right-click menu puts the contents beside it
+- [ ] Open a .tar.gz the same way
+- [ ] Make a folder alias or link that points to its own parent, then look at folder sizes and What's using space: they finish, and nothing is counted twice
+- [ ] Compare two folders, edit one file in Finder, then Sync: that file is refused with "changed since the comparison"
+
 **Copies, sync and tools**
 - [ ] Copy a big file to a USB stick, press Pause in the status bar, then Resume: it carries on. Stop it: nothing is left on the stick
 - [ ] Cmd+Shift+J shows Transfers with what was done; Retry on a stopped copy finishes it

@@ -21,14 +21,21 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - Putting things back from the Mac Trash directly.
 - GitHub branches.
 - Self-checks and builds on Windows, macOS and Linux for every change.
+- Links can't cause loops or double counting; sync checks every change against its comparison; finished copies never
+  replace anything; unfinished copies can be cleaned up; duplicates report only what really went.
+- Browsing, previewing and extracting ZIP and TAR archives, and making ZIPs everywhere.
 
 ## Worth some thought
 
-- **Look inside archives:** open ZIP, TAR and 7z files like folders, reading only their table of contents, with
-  extraction through the transfer list. ZIP and TAR can be read without new libraries; 7z needs one.
+- **7z archives:** need a 7z library, which would add weight, so they're left out for now.
+- **Making TAR archives:** only ZIPs are made at the moment.
 - **Instant search:** an optional index of the chosen drives, kept up to date by the folder watcher, with filters for
   type, date, size and contents. Needs care so it never slows the computer down.
-- **Operation history:** keep the transfer list and its undo steps between runs, with undo for each.
+- **Operation history:** keep the transfer list and its undo steps between runs, with undo for each. Not started.
+- **Known gaps in testing:** a full disk and a network drive dropping out mid-copy can't be made to happen in the
+  self-checks; both go through the same error path that's tested (an unreadable file, a destination that isn't a
+  folder), but haven't been seen for real. On Windows, hard links in the space map and folder sizes are counted once
+  per name, since telling them apart would mean opening every file.
 - **Rules for tidying:** move or rename files that match a pattern, previewed first, then carried out as a job.
 - **Previews:** video and audio playback, syntax colours for code, and tables for JSON and CSV in the inspector.
 - **File details:** show and edit picture details (EXIF), dates and permissions.
