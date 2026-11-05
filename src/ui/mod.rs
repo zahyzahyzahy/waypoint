@@ -98,6 +98,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     sync::window(app, &ui.ctx().clone());
     tools::checksum_window(app, &ui.ctx().clone());
     tools::duplicate_window(app, &ui.ctx().clone());
+    tools::branch_window(app, &ui.ctx().clone());
     overlays::modal(app, ui);
 }
 

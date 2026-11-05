@@ -303,6 +303,7 @@ pub struct Shared {
     pub sync: Option<crate::ui::sync::SyncState>,
     pub checksums: Option<crate::ui::tools::ChecksumState>,
     pub duplicates: Option<crate::ui::tools::DuplicateState>,
+    pub branches: Option<crate::ui::tools::BranchPicker>,
     /// A content comparison for "select what differs": the panel, its folder, and the run.
     pub compare_select: Option<(u64, PathBuf, crate::sync::CompareRun)>,
     pub sidebar_filter: String,
@@ -493,6 +494,7 @@ impl App {
             sync: None,
             checksums: None,
             duplicates: None,
+            branches: None,
             compare_select: None,
             sidebar_filter: String::new(),
             focus_sidebar_filter: false,

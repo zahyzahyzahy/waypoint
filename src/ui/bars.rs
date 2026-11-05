@@ -182,6 +182,15 @@ pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         sh.active_panel = panel.id;
         sh.pending.push(Action::ToggleBookmark);
     }
+    // Inside a GitHub repository: which branch, and a way to change it.
+    if let Some((_, _, branch)) = crate::github::repo_of(&panel.pane().dir) {
+        let label = format!("Branch: {}", branch.as_deref().unwrap_or("default"));
+        let tip = tip_for(sh, "Choose another branch", Action::GitHubBranch);
+        if bar.add(egui::Button::new(RichText::new(label).size(12.0)).frame(false)).on_hover_text(tip).clicked() {
+            sh.active_panel = panel.id;
+            sh.pending.push(Action::GitHubBranch);
+        }
+    }
     bar.add_space(4.0);
 
     // Right-hand controls are placed first so the path bar can take whatever is left.

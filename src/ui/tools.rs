@@ -358,3 +358,81 @@ pub fn duplicate_window(app: &mut App, ctx: &egui::Context) {
         sh.duplicates = None;
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// GitHub branches
+
+type BranchList = Result<(String, Vec<String>), String>;
+
+pub struct BranchPicker {
+    panel: u64,
+    place: PathBuf,
+    current: Option<String>,
+    rx: Receiver<BranchList>,
+    found: Option<BranchList>,
+    query: String,
+}
+
+impl BranchPicker {
+    pub fn new(panel: u64, place: PathBuf, ctx: &egui::Context) -> Option<BranchPicker> {
+        let (owner, repo, current) = crate::github::repo_of(&place)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::github::branches(&owner, &repo));
+            wake.request_repaint();
+        });
+        Some(BranchPicker { panel, place, current, rx, found: None, query: String::new() })
+    }
+}
+
+pub fn branch_window(app: &mut App, ctx: &egui::Context) {
+    let p = app.sh.palette;
+    let sh = &mut app.sh;
+    let Some(picker) = sh.branches.as_mut() else { return };
+    if let Ok(found) = picker.rx.try_recv() {
+        picker.found = Some(found);
+    }
+    let mut open = true;
+    let mut chosen: Option<Option<String>> = None;
+    egui::Window::new("Branches")
+        .id(gid("branches-window"))
+        .open(&mut open)
+        .default_size([320.0, 380.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .collapsible(false)
+        .show(ctx, |ui| match &picker.found {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Asking GitHub for the branches…");
+                });
+            }
+            Some(Err(error)) => {
+                ui.label(RichText::new(error).color(p.danger));
+            }
+            Some(Ok((default, names))) => {
+                ui.add(TextEdit::singleline(&mut picker.query).hint_text(format!("Filter {} branches…", names.len())).desired_width(f32::INFINITY));
+                let needle = picker.query.trim().to_lowercase();
+                let current = picker.current.clone().unwrap_or_else(|| default.clone());
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for name in names.iter().filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle)) {
+                        let label = if name == default { format!("{name}  (default)") } else { name.clone() };
+                        if ui.selectable_label(*name == current, label).clicked() {
+                            chosen = Some((name != default).then(|| name.clone()));
+                        }
+                    }
+                });
+            }
+        });
+    if let Some(branch) = chosen {
+        let place = crate::github::on_branch(&picker.place, branch.as_deref());
+        sh.active_panel = picker.panel;
+        sh.requests.push(crate::app::Request::Navigate(place));
+        open = false;
+    }
+    if !open {
+        sh.branches = None;
+    }
+}

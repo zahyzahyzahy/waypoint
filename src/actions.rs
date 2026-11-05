@@ -498,6 +498,13 @@ impl App {
                 }
             }
             A::ShowTransfers => self.sh.show_transfers = !self.sh.show_transfers,
+            A::GitHubBranch => {
+                let place = self.pane().dir.clone();
+                match crate::ui::tools::BranchPicker::new(self.sh.active_panel, place, ctx) {
+                    Some(picker) => self.sh.branches = Some(picker),
+                    None => self.sh.say("Open a GitHub repository first", false),
+                }
+            }
             A::Checksums => {
                 let chosen = self.pane().selected_paths();
                 let folder = self.pane().dir.clone();

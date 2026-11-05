@@ -1,5 +1,6 @@
 //! Browsing GitHub like folders, read only. `github:` is your own repositories, `github:owner` is
-//! someone's, and `github:owner/repo/some/folder` is inside a repository.
+//! someone's, and `github:owner/repo/some/folder` is inside a repository, on its default branch.
+//! `github:owner/repo@branch/some/folder` is on another branch, with any `/` in its name as `%2F`.
 //!
 //! It talks to GitHub through the system's `curl`, which keeps the app small. The sign-in goes to
 //! curl through a pipe, where other programs can't see it.
@@ -41,8 +42,67 @@ pub fn parent(path: &Path) -> Option<PathBuf> {
     Some(path_of(rest))
 }
 
+/// A repository's piece of the path: its name, and the branch if one was chosen.
+fn split_branch(piece: &str) -> (String, Option<String>) {
+    match piece.split_once('@') {
+        Some((repo, branch)) if !branch.is_empty() => (repo.to_owned(), Some(branch.replace("%2F", "/").replace("%2f", "/").replace("%25", "%"))),
+        _ => (piece.trim_end_matches('@').to_owned(), None),
+    }
+}
+
+fn encode_branch(branch: &str) -> String {
+    branch.replace('%', "%25").replace('/', "%2F")
+}
+
+/// How a piece is shown: a repository on a branch reads "repo (branch)".
+fn shown(index: usize, piece: &str) -> String {
+    if index != 1 {
+        return piece.to_owned();
+    }
+    match split_branch(piece) {
+        (repo, Some(branch)) => format!("{repo} ({branch})"),
+        (repo, None) => repo,
+    }
+}
+
+/// The owner, the repository and the chosen branch, for a place inside a repository.
+pub fn repo_of(path: &Path) -> Option<(String, String, Option<String>)> {
+    if !is_github(path) {
+        return None;
+    }
+    let parts = parts(path);
+    let [owner, repo, ..] = parts.as_slice() else { return None };
+    let (repo, branch) = split_branch(repo);
+    Some((owner.clone(), repo, branch))
+}
+
+/// The same place on another branch, or on the default one.
+pub fn on_branch(path: &Path, branch: Option<&str>) -> PathBuf {
+    if !is_github(path) {
+        return path.to_path_buf();
+    }
+    let mut parts = parts(path);
+    if parts.len() < 2 {
+        return path.to_path_buf();
+    }
+    let (repo, _) = split_branch(&parts[1]);
+    parts[1] = match branch {
+        Some(branch) => format!("{repo}@{}", encode_branch(branch)),
+        None => repo,
+    };
+    path_of(&parts)
+}
+
+/// The API's address for something in a repository, on its branch.
+fn contents_url(parts: &[String]) -> String {
+    let (repo, branch) = split_branch(&parts[1]);
+    let on = branch.map(|branch| format!("?ref={}", crate::network::percent_encode(&branch))).unwrap_or_default();
+    format!("{API}/repos/{}/{}/contents/{}{on}", parts[0], repo, encode_path(&parts[2..]))
+}
+
 pub fn title(path: &Path) -> String {
-    parts(path).pop().unwrap_or_else(|| "GitHub".to_owned())
+    let parts = parts(path);
+    parts.last().map_or_else(|| "GitHub".to_owned(), |last| shown(parts.len() - 1, last))
 }
 
 /// The clickable pieces of the path bar.
@@ -50,7 +110,7 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
     let parts = parts(path);
     let mut crumbs = vec![("GitHub".to_owned(), PathBuf::from(ROOT))];
     for (index, part) in parts.iter().enumerate() {
-        crumbs.push((part.clone(), path_of(&parts[..=index])));
+        crumbs.push((shown(index, part), path_of(&parts[..=index])));
     }
     crumbs
 }
@@ -61,10 +121,14 @@ pub fn web_url(path: &Path, is_dir: bool) -> String {
     match parts.as_slice() {
         [] => WEB.to_owned(),
         [owner] => format!("{WEB}/{owner}"),
-        [owner, repo] => format!("{WEB}/{owner}/{repo}"),
-        [owner, repo, rest @ ..] => {
+        [owner, piece] => match split_branch(piece) {
+            (repo, Some(branch)) => format!("{WEB}/{owner}/{repo}/tree/{}", encode_path(&[branch])),
+            (repo, None) => format!("{WEB}/{owner}/{repo}"),
+        },
+        [owner, piece, rest @ ..] => {
             let kind = if is_dir { "tree" } else { "blob" };
-            format!("{WEB}/{owner}/{repo}/{kind}/HEAD/{}", encode_path(rest))
+            let (repo, branch) = split_branch(piece);
+            format!("{WEB}/{owner}/{repo}/{kind}/{}/{}", branch.as_deref().map_or_else(|| "HEAD".to_owned(), |branch| encode_path(&[branch.to_owned()])), encode_path(rest))
         }
     }
 }
@@ -80,11 +144,16 @@ pub fn from_text(text: &str) -> Option<PathBuf> {
     }
     let mut pieces: Vec<String> = rest.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
     // A link into a repository has `tree/branch` or `blob/branch` before the folders.
+    let mut branch = None;
     if pieces.len() >= 4 && (pieces[2] == "tree" || pieces[2] == "blob") {
+        branch = Some(pieces[3].clone()).filter(|branch| branch != "HEAD");
         pieces.drain(2..4);
     }
     if let Some(repo) = pieces.get_mut(1) {
         *repo = repo.trim_end_matches(".git").to_owned();
+        if let Some(branch) = branch {
+            *repo = format!("{repo}@{}", encode_branch(&branch));
+        }
     }
     Some(path_of(&pieces))
 }
@@ -320,8 +389,43 @@ fn list_repos(base: &str, owner_shown: bool) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+#[derive(serde::Deserialize)]
+struct Branch {
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RepoInfo {
+    default_branch: String,
+}
+
+/// A repository's default branch, and all its branch names with the default first.
+pub fn branches(owner: &str, repo: &str) -> Result<(String, Vec<String>), String> {
+    let base = format!("{API}/repos/{}/{}", crate::network::percent_encode(owner), crate::network::percent_encode(repo));
+    let (status, body) = request(&base, "application/vnd.github+json", None)?;
+    if status != 200 {
+        return Err(describe_status(status));
+    }
+    let info: RepoInfo = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+    let mut names = Vec::new();
+    for page in 1..=MOST_PAGES {
+        let (status, body) = request(&format!("{base}/branches?per_page={PER_PAGE}&page={page}"), "application/vnd.github+json", None)?;
+        if status != 200 {
+            return Err(describe_status(status));
+        }
+        let found: Vec<Branch> = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+        let last = found.len() < PER_PAGE;
+        names.extend(found.into_iter().map(|branch| branch.name));
+        if last {
+            break;
+        }
+    }
+    names.sort_by(|a, b| (*b == info.default_branch).cmp(&(*a == info.default_branch)).then_with(|| fsops::natural_cmp(a, b)));
+    Ok((info.default_branch, names))
+}
+
 fn list_inside(parts: &[String]) -> Result<Vec<Entry>, String> {
-    let url = format!("{API}/repos/{}/{}/contents/{}", parts[0], parts[1], encode_path(&parts[2..]));
+    let url = contents_url(parts);
     let (status, body) = request(&url, "application/vnd.github+json", None)?;
     if status != 200 {
         return Err(describe_status(status));
@@ -358,7 +462,7 @@ pub fn download(path: &Path) -> Result<PathBuf, String> {
     if let Some(folder) = target.parent() {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     }
-    let url = format!("{API}/repos/{}/{}/contents/{}", parts[0], parts[1], encode_path(&parts[2..]));
+    let url = contents_url(&parts);
     let (status, _) = request(&url, "application/vnd.github.raw+json", Some(&target))?;
     if status == 200 {
         Ok(target)
@@ -413,9 +517,35 @@ mod tests {
         assert_eq!(from_text("github:a/b"), Some(path("github:a/b")));
         assert_eq!(from_text("https://github.com/a/b"), Some(path("github:a/b")));
         assert_eq!(from_text("https://github.com/a/b.git"), Some(path("github:a/b")));
-        assert_eq!(from_text("https://github.com/a/b/tree/main/src/ui"), Some(path("github:a/b/src/ui")));
+        assert_eq!(from_text("https://github.com/a/b/tree/main/src/ui"), Some(path("github:a/b@main/src/ui")));
+        assert_eq!(from_text("https://github.com/a/b/blob/HEAD/x.rs"), Some(path("github:a/b/x.rs")));
         assert_eq!(from_text("https://github.community"), None);
         assert_eq!(from_text("/some/folder"), None);
+    }
+
+    #[test]
+    fn a_branch_travels_with_the_path() {
+        let here = path("github:me/tool@feature%2Fnew/src");
+        assert_eq!(repo_of(&here), Some(("me".to_owned(), "tool".to_owned(), Some("feature/new".to_owned()))));
+        assert_eq!(repo_of(&path("github:me/tool")), Some(("me".to_owned(), "tool".to_owned(), None)));
+        assert_eq!(repo_of(&path("github:me")), None);
+        assert_eq!(repo_of(&path(r"C:\Users\me\Documents")), None, "an ordinary folder isn't a repository");
+        assert_eq!(on_branch(&here, Some("main")), path("github:me/tool@main/src"));
+        assert_eq!(on_branch(&here, None), path("github:me/tool/src"));
+        assert_eq!(contents_url(&parts(&here)), "https://api.github.com/repos/me/tool/contents/src?ref=feature%2Fnew");
+        assert_eq!(contents_url(&parts(&path("github:me/tool/src"))), "https://api.github.com/repos/me/tool/contents/src");
+        assert_eq!(web_url(&here, true), "https://github.com/me/tool/tree/feature%2Fnew/src");
+        assert_eq!(crumbs(&here)[2].0, "tool (feature/new)");
+        assert_eq!(title(&path("github:me/tool@dev")), "tool (dev)");
+    }
+
+    /// Asks GitHub for a public repository's branches, so it needs the internet.
+    #[test]
+    #[ignore = "uses the internet"]
+    fn a_public_repositorys_branches_can_be_listed() {
+        let (default, names) = branches("rust-lang", "rust").unwrap();
+        assert_eq!(default, "main");
+        assert_eq!(names[0], "main");
     }
 
     #[test]
