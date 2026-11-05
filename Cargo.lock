@@ -3771,8 +3771,10 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "chrono",
+ "crc32fast",
  "dirs",
  "eframe",
+ "flate2",
  "image",
  "keyring",
  "muda",

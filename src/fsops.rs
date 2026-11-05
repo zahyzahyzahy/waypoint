@@ -938,6 +938,8 @@ pub enum JobKind {
     Resize,
     /// Copies and trashing worked out by comparing two folders.
     Sync,
+    /// Everything in each archive, into a folder beside it.
+    Extract,
 }
 
 /// What something looked like when two folders were compared, so a sync can tell whether it has
@@ -1081,6 +1083,7 @@ pub fn job_title(job: &Job) -> String {
         JobKind::Purge => format!("Removing {what} for good"),
         JobKind::Resize => format!("Resizing {what}"),
         JobKind::Sync => format!("Syncing {what}"),
+        JobKind::Extract => format!("Extracting {what}"),
     }
 }
 
@@ -1300,6 +1303,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     let total = match job.kind {
         JobKind::Copy | JobKind::Move | JobKind::Duplicate => job.sources.iter().map(|s| measure(s, stop)).sum(),
         JobKind::Trash | JobKind::Delete | JobKind::Link | JobKind::Resize => job.sources.len() as u64,
+        JobKind::Extract => job.sources.iter().map(|source| fs::metadata(source).map_or(0, |meta| meta.len())).sum(),
         JobKind::Restore | JobKind::Purge => job.items.len() as u64,
         JobKind::Sync => job
             .steps
@@ -1366,7 +1370,18 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             left.extend(job.sources[at..].iter().cloned());
             break;
         }
+        let label = source.file_name().unwrap_or_default().to_owned();
         let outcome = match job.kind {
+            // Out of an archive: what's copied is extracted.
+            JobKind::Copy if crate::archive::inside(source) => match crate::archive::split(source) {
+                Some((archive, inner)) => crate::archive::extract(&archive, &inner, job.dest.as_deref().unwrap(), run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target)),
+                None => Ok(()),
+            },
+            _ if crate::archive::inside(source) => Err("Archives are read only here. Copy things out of them first.".to_owned()),
+            JobKind::Extract => {
+                let dest = source.parent().unwrap_or(Path::new("."));
+                crate::archive::extract(source, "", dest, run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target))
+            }
             JobKind::Copy => copy_into(source, job.dest.as_deref().unwrap(), &mut run).map(|target| created.push(target)),
             JobKind::Move => move_into(source, job.dest.as_deref().unwrap(), &mut run).map(|target| {
                 if let (Some(target), Some(parent)) = (target, source.parent()) {
@@ -1439,6 +1454,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         JobKind::Purge => "Removed for good",
         JobKind::Resize => "Made resized copies of",
         JobKind::Sync => "Synced",
+        JobKind::Extract => "Extracted",
     };
     let cancelled = run.stopped();
     finished -= already_small;
@@ -1568,7 +1584,7 @@ fn copy_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<PathBuf, S
 
 /// After a copy fails or is stopped, nothing half-copied is left behind. The original is untouched,
 /// so the whole item can simply be tried again. Only ever called on a path the copy itself created.
-fn remove_unfinished(target: &Path) {
+pub(crate) fn remove_unfinished(target: &Path) {
     if fs::symlink_metadata(target).is_ok() {
         let _ = remove_path(target);
     }

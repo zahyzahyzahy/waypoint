@@ -350,7 +350,9 @@ pub fn compress(paths: &[PathBuf], directory: &Path) -> Result<String, String> {
     }
 }
 
+/// Makes a ZIP with Waypoint's own writer, since this system has no simple built-in one.
 #[cfg(not(target_os = "macos"))]
-pub fn compress(_paths: &[PathBuf], _directory: &Path) -> Result<String, String> {
-    Err("This system doesn't offer that".to_owned())
+pub fn compress(paths: &[PathBuf], directory: &Path) -> Result<String, String> {
+    let made = crate::archive::create_zip(paths, directory, &std::sync::atomic::AtomicBool::new(false))?;
+    Ok(format!("Made {}", made.file_name().unwrap_or_default().to_string_lossy()))
 }

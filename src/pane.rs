@@ -218,8 +218,10 @@ impl Pane {
         pane
     }
 
+    /// Not a real folder, so nothing may be put in it or changed: also true for the top of an
+    /// archive being browsed.
     pub fn is_virtual(&self) -> bool {
-        fsextra::is_virtual(&self.dir)
+        fsextra::is_virtual(&self.dir) || crate::archive::is_archive_file(&self.dir)
     }
 
     /// The tab's title.

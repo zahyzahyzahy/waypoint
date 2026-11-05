@@ -516,6 +516,23 @@ impl App {
                     Err(message) => self.sh.say(message, false),
                 }
             }
+            A::Extract => {
+                let pane = self.pane();
+                let chosen = pane.selected_paths();
+                let inside = crate::archive::split(&pane.dir).map(|(archive, _)| archive).or_else(|| crate::archive::is_archive_file(&pane.dir).then(|| pane.dir.clone()));
+                if let Some(archive) = inside {
+                    // Inside an archive: what's chosen, or everything, goes beside the archive.
+                    let folder = archive.parent().map(Path::to_path_buf).unwrap_or_default();
+                    let sources = if chosen.is_empty() { pane.entries.iter().map(|entry| entry.path.clone()).collect() } else { chosen };
+                    self.sh.worker.submit(Job::new(JobKind::Copy, sources, Some(folder)));
+                } else {
+                    let archives: Vec<PathBuf> = chosen.into_iter().filter(|path| crate::archive::is_archive_file(path)).collect();
+                    if archives.is_empty() {
+                        return self.sh.say("Choose ZIP or TAR files to extract", false);
+                    }
+                    self.sh.worker.submit(Job::new(JobKind::Extract, archives, None));
+                }
+            }
             A::CleanLeftovers => {
                 let dir = self.pane().dir.clone();
                 if fsextra::is_virtual(&dir) {
@@ -1153,6 +1170,30 @@ impl App {
         }
         let mut entered = false;
         for target in targets {
+            // A file inside an archive is copied out to the temporary folder, then opened.
+            let archived_file = crate::archive::inside(&target) && self.pane().entries.iter().any(|entry| entry.path == target && !entry.is_dir);
+            if archived_file {
+                self.sh.say(format!("Opening {} from the archive…", target.file_name().unwrap_or_default().to_string_lossy()), false);
+                let (tx, wake) = (self.sh.notes.0.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let opened = crate::archive::local_copy(&target).and_then(|file| open::that_detached(&file).map_err(|error| error.to_string()));
+                    if let Err(message) = opened {
+                        let _ = tx.send((message, true));
+                    }
+                    wake.request_repaint();
+                });
+                continue;
+            }
+            // An archive opens like a folder; Open with still hands it to another program.
+            if crate::archive::is_archive_file(&target) {
+                if entered {
+                    self.add_tab(target, ctx);
+                } else {
+                    self.go(target, ctx);
+                    entered = true;
+                }
+                continue;
+            }
             // A file on GitHub comes down first, then opens like any other.
             let github_file = github::is_github(&target) && self.pane().entries.iter().any(|entry| entry.path == target && !entry.is_dir);
             if github_file {

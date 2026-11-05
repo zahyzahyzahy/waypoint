@@ -141,6 +141,16 @@ impl Loader {
     }
 }
 
+/// Something inside an archive is previewed from a copy in the temporary folder.
+fn readable(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if crate::archive::inside(path) {
+        if let Ok(copy) = crate::archive::local_copy(path) {
+            return std::borrow::Cow::Owned(copy);
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Context) {
     let (lock, wake) = queue;
     loop {
@@ -155,11 +165,11 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
         };
         let loaded = match job {
             Job::Image(key) => {
-                let image = load_image(&key.0, key.1);
+                let image = load_image(&readable(&key.0), key.1);
                 Loaded::Image(key, image)
             }
             Job::Details(path) => {
-                let details = load_details(&path);
+                let details = load_details(&readable(&path));
                 Loaded::Details(path, details)
             }
         };

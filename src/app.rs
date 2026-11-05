@@ -935,7 +935,7 @@ fn restore_node(node: &SavedNode, panels: &mut Vec<Panel>, sh: &mut Shared, ctx:
     match node {
         SavedNode::Panel(saved) => {
             let id = sh.take_panel_id();
-            let usable = |dir: &&PathBuf| fsextra::is_virtual(dir) || dir.is_dir();
+            let usable = |dir: &&PathBuf| fsextra::is_virtual(dir) || dir.is_dir() || crate::archive::is_archive_file(dir);
             let mut tabs: Vec<Pane> = saved.tabs.iter().filter(usable).map(|dir| Pane::new(dir.clone(), ctx)).collect();
             if tabs.is_empty() {
                 let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));

@@ -170,6 +170,10 @@ fn plain_selection(keymap: &Keymap, files_can_change: bool) -> Vec<MenuItem> {
         items.push(MenuItem::action(keymap, "Share…", Action::ShareFiles).starting_group().enabled_if(files_can_change));
         items.push(MenuItem::action(keymap, "Compress", Action::Compress).enabled_if(files_can_change));
     }
+    if !cfg!(target_os = "macos") {
+        items.push(MenuItem::action(keymap, "Compress", Action::Compress).starting_group().enabled_if(files_can_change));
+    }
+    items.push(MenuItem::action(keymap, "Extract", Action::Extract));
     items.push(MenuItem::action(keymap, "Cut", Action::Cut).starting_group().enabled_if(files_can_change));
     items.push(MenuItem::action(keymap, "Copy", Action::Copy).enabled_if(files_can_change));
     items.push(MenuItem::action(keymap, "Duplicate", Action::Duplicate).enabled_if(files_can_change));

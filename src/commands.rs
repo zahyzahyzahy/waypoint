@@ -23,7 +23,7 @@ pub enum Action {
     SelectAll, SelectNone, InvertSelection, ToggleCursorSelection, CenterCursor,
     CopyPath, CopyPathSmart, Reveal, OpenTerminal,
     ToggleBookmark, ClearBookmarks, ClearRecents, ClearFolderViews, CycleFolderView, SetDefaultView, RestoreView,
-    FocusFilter, ToggleSubfolders, SearchDrives, ShowTransfers, SyncPanels, Checksums, FindDuplicates, GitHubBranch, DiskUsage, CleanLeftovers, FocusPath, GoTo, Commands, QuickCommands, Options, TypesPopup, FolderDropdown,
+    FocusFilter, ToggleSubfolders, SearchDrives, ShowTransfers, SyncPanels, Checksums, FindDuplicates, GitHubBranch, DiskUsage, CleanLeftovers, Extract, FocusPath, GoTo, Commands, QuickCommands, Options, TypesPopup, FolderDropdown,
     SaveLayout, LoadLayout, Minimize, Fullscreen, CloseWindow, FontBigger, FontSmaller, FontReset, SpacingMore, SpacingLess,
     SortName, SortModified, SortCreated, SortAccessed, SortType, SortSize, SortItems, SortDeleted, SortOriginal,
     SortFree, SortFileSystem, SortPercent,
@@ -133,6 +133,7 @@ pub const COMMANDS: &[Command] = &[
     c(A::CopyPath, "Files", "Copy path", "as text", &["Mod+Shift+C"]),
     c(A::GitHubBranch, "Go", "Choose a GitHub branch", "repository git branches switch", &[]),
     c(A::DiskUsage, "View", "What's using space", "disk space usage analyser analyzer treemap storage big files", &[]),
+    c(A::Extract, "Files", "Extract", "unzip untar unpack archive zip tar", &[]),
     c(A::CleanLeftovers, "Files", "Clean up unfinished copies", "partial leftover temporary recover stopped", &[]),
     c(A::Checksums, "Files", "Checksums", "sha256 sha-256 hash verify integrity check download", &[]),
     c(A::FindDuplicates, "Files", "Find duplicates", "same identical copies hash clean up free space", &[]),
@@ -140,7 +141,6 @@ pub const COMMANDS: &[Command] = &[
     c(A::CopyPathSmart, "Files", "Copy path, quoted if needed", "smart", &[]),
     c(A::Properties, "Files", "Properties", "get info details", &[]),
     c(A::MakeShortcut, "Files", "Make a shortcut here", "alias link symlink", &[]),
-    #[cfg(target_os = "macos")]
     c(A::Compress, "Files", "Compress", "zip archive", &[]),
     // Selecting
     c(A::SelectAll, "Select", "Select all", "", &["Mod+A"]),

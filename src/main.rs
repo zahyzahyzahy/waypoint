@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod archive;
 mod commands;
 mod diskuse;
 mod dsstore;
@@ -63,7 +64,7 @@ fn main() -> eframe::Result {
             return Ok(());
         } else {
             let path = PathBuf::from(arg);
-            if path.is_dir() {
+            if path.is_dir() || crate::archive::is_archive_file(&path) {
                 options.start_dir = Some(path);
             }
         }
