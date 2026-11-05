@@ -132,7 +132,7 @@ impl ColumnKind {
             ColumnKind::Name => 0.0,
             ColumnKind::Modified | ColumnKind::Created | ColumnKind::Accessed | ColumnKind::Deleted => 0.15,
             ColumnKind::Kind | ColumnKind::FileSystem | ColumnKind::Size | ColumnKind::FreeSpace => 0.10,
-            ColumnKind::Folders | ColumnKind::Files => 0.10,
+            ColumnKind::Folders | ColumnKind::Files => 0.075,
             ColumnKind::Items => 0.15,
             ColumnKind::Location => 0.25,
             ColumnKind::Original => 0.40,
@@ -142,7 +142,7 @@ impl ColumnKind {
     }
 
     pub fn right_aligned(self) -> bool {
-        matches!(self, ColumnKind::Size | ColumnKind::FreeSpace | ColumnKind::Folders | ColumnKind::Files | ColumnKind::Items)
+        matches!(self, ColumnKind::Size | ColumnKind::FreeSpace)
     }
 
     pub fn sort_key(self) -> SortKey {
@@ -175,7 +175,7 @@ fn columns_of(kinds: &[ColumnKind]) -> Vec<Column> {
 }
 
 pub fn default_columns() -> Vec<Column> {
-    columns_of(&[ColumnKind::Name, ColumnKind::Kind, ColumnKind::Modified, ColumnKind::Items, ColumnKind::Size])
+    columns_of(&[ColumnKind::Name, ColumnKind::Kind, ColumnKind::Modified, ColumnKind::Folders, ColumnKind::Files, ColumnKind::Size])
 }
 
 pub fn drive_columns() -> Vec<Column> {
@@ -346,6 +346,17 @@ pub fn group_of(entry: &Entry, key: GroupKey, today: NaiveDate) -> (i64, String)
     }
 }
 
+/// What a column shows when there's nothing to count.
+const NOTHING: &str = "--";
+
+fn count_text(count: u64) -> String {
+    if count == 0 {
+        NOTHING.to_owned()
+    } else {
+        fsops::format_count(count)
+    }
+}
+
 /// The text a column shows for an item. Share-of bars are drawn separately.
 pub fn cell_text(entry: &Entry, kind: ColumnKind) -> String {
     match kind {
@@ -356,16 +367,16 @@ pub fn cell_text(entry: &Entry, kind: ColumnKind) -> String {
         ColumnKind::Deleted => fsops::format_date(entry.deleted),
         ColumnKind::Kind => entry.kind_label(),
         ColumnKind::Size => {
-            if entry.is_dir && entry.stats.is_none() && entry.drive.is_none() {
-                String::new()
+            if entry.is_dir && entry.drive.is_none() && entry.effective_size() == 0 {
+                NOTHING.to_owned()
             } else {
                 let size = fsops::format_size(entry.effective_size());
                 if entry.stats.is_some_and(|s| s.unreadable > 0) { format!("~{size}") } else { size }
             }
         }
-        ColumnKind::Folders => entry.stats.map_or_else(String::new, |s| s.folders.to_string()),
-        ColumnKind::Files => entry.stats.map_or_else(String::new, |s| s.files.to_string()),
-        ColumnKind::Items => entry.stats.map_or_else(String::new, |s| (s.files + s.folders).to_string()),
+        ColumnKind::Folders => count_text(entry.stats.map_or(0, |s| s.folders)),
+        ColumnKind::Files => count_text(entry.stats.map_or(0, |s| s.files)),
+        ColumnKind::Items => count_text(entry.stats.map_or(0, |s| s.files + s.folders)),
         ColumnKind::Location => match &entry.location {
             Some(location) if location.is_empty() => ".".to_owned(),
             Some(location) => location.clone(),
@@ -406,7 +417,8 @@ mod tests {
     fn a_folder_of_unknown_size_says_so() {
         let folder = Entry::virtual_item("f".to_owned(), PathBuf::from("f"), true, Kind::Folder);
         assert_eq!(group_of(&folder, GroupKey::Size, today()).1, "Not known yet");
-        assert_eq!(cell_text(&folder, ColumnKind::Size), "");
+        assert_eq!(cell_text(&folder, ColumnKind::Size), "--");
+        assert_eq!(cell_text(&folder, ColumnKind::Files), "--");
     }
 
     #[test]

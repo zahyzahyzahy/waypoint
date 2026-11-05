@@ -1,9 +1,9 @@
 use super::*;
 use crate::fsops::FolderOrder;
 
-fn no_recents() -> &'static HashSet<PathBuf> {
-    static EMPTY: std::sync::OnceLock<HashSet<PathBuf>> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(HashSet::new)
+fn no_recents() -> &'static HashMap<PathBuf, u32> {
+    static EMPTY: std::sync::OnceLock<HashMap<PathBuf, u32>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(HashMap::new)
 }
 
 fn opts() -> ListOptions<'static> {
@@ -288,11 +288,11 @@ fn folder_sizes_arrive_and_can_sort_the_list() {
 
 #[test]
 fn recently_used_items_can_sort_to_the_top() {
-    let (mut pane, _ctx) = pane_with(&["a.txt", "z.txt"]);
-    let recents: HashSet<PathBuf> = [pane.dir.join("z.txt")].into_iter().collect();
+    let (mut pane, _ctx) = pane_with(&["a.txt", "m.txt", "z.txt"]);
+    let recents: HashMap<PathBuf, u32> = [(pane.dir.join("z.txt"), 1), (pane.dir.join("m.txt"), 0)].into_iter().collect();
     let with_recents = ListOptions { sort_recents: true, recents: &recents, ..opts() };
     pane.rebuild_view(&with_recents);
-    assert_eq!(visible(&pane), ["z.txt", "a.txt"]);
+    assert_eq!(visible(&pane), ["m.txt", "z.txt", "a.txt"]);
     cleanup(&pane);
 }
 

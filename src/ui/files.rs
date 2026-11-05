@@ -690,7 +690,7 @@ fn name_galley(ui: &Ui, entry: &Entry, needle: &str, width: f32, color: Color32,
     if needle.is_empty() {
         job.append(name, 0.0, plain);
     } else {
-        let hits: HashSet<usize> = fsops::fuzzy_positions(needle, &entry.lower).into_iter().collect();
+        let hits: HashSet<usize> = fsops::fuzzy_positions(needle, &entry.name).into_iter().collect();
         let strong = TextFormat { color: accent, ..plain.clone() };
         let mut buffer = [0u8; 4];
         for (position, character) in name.chars().enumerate() {

@@ -22,7 +22,8 @@ pub struct ListOptions<'a> {
     pub folder_sizes: bool,
     pub folder_sizes_hard_disk: bool,
     pub folder_sizes_network: bool,
-    pub recents: &'a HashSet<PathBuf>,
+    /// Recently used paths and how recent each is, with 0 the latest.
+    pub recents: &'a HashMap<PathBuf, u32>,
 }
 
 pub struct Group {
@@ -666,12 +667,19 @@ impl Pane {
         let needle = self.filter.trim().to_lowercase();
 
         for entry in &mut self.entries {
-            entry.recent = opts.recents.contains(&entry.path);
+            entry.recent = opts.recents.contains_key(&entry.path);
         }
         let settings = self.view_settings.clone();
         let tree_mode = settings.mode == ViewMode::Tree && needle.is_empty() && !self.deep;
         let compare = |a: &Entry, b: &Entry| -> std::cmp::Ordering {
-            let recent = if opts.sort_recents { b.recent.cmp(&a.recent) } else { std::cmp::Ordering::Equal };
+            let recent = if !opts.sort_recents {
+                std::cmp::Ordering::Equal
+            } else if a.recent && b.recent {
+                // The latest used comes first.
+                opts.recents.get(&a.path).cmp(&opts.recents.get(&b.path))
+            } else {
+                b.recent.cmp(&a.recent)
+            };
             recent.then_with(|| fsops::compare(a, b, settings.sort, settings.ascending, settings.folder_order))
         };
 
@@ -688,7 +696,7 @@ impl Pane {
             }
             if needle.is_empty() {
                 shown.push(index as u32);
-            } else if let Some(score) = fsops::fuzzy_score(&needle, &entry.lower) {
+            } else if let Some(score) = fsops::fuzzy_score(&needle, &entry.name) {
                 shown.push(index as u32);
                 scores.push(score);
             }

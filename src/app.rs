@@ -155,6 +155,11 @@ impl Node {
     }
 }
 
+/// How recent each path is, with 0 the latest.
+pub fn recent_ranks(recents: &[PathBuf]) -> HashMap<PathBuf, u32> {
+    recents.iter().enumerate().map(|(rank, path)| (path.clone(), rank as u32)).collect()
+}
+
 #[derive(Default)]
 pub struct Clip {
     pub paths: HashSet<PathBuf>,
@@ -269,7 +274,7 @@ pub struct Shared {
     pub keymap: Keymap,
     pub bookmarks: Vec<PathBuf>,
     pub recents: Vec<PathBuf>,
-    pub recents_set: HashSet<PathBuf>,
+    pub recents_set: HashMap<PathBuf, u32>,
     pub places: Vec<Place>,
     pub volumes: Vec<Volume>,
     pub volumes_rx: Option<Receiver<Vec<Volume>>>,
@@ -341,7 +346,7 @@ impl Shared {
         self.recents.retain(|p| p != path);
         self.recents.insert(0, path.to_path_buf());
         self.recents.truncate(MOST_RECENTS);
-        self.recents_set = self.recents.iter().cloned().collect();
+        self.recents_set = recent_ranks(&self.recents);
     }
 
     pub fn list_options(&self) -> ListOptions<'_> {
@@ -407,6 +412,8 @@ impl App {
             cc.storage.and_then(|s| eframe::get_value(s, SAVE_KEY)).unwrap_or_default()
         };
         let mut settings = saved.settings.unwrap_or_default();
+        // Older saves have the default columns from before they were corrected.
+        let old_columns = settings.defaults_version < 2;
         settings.bring_up_to_date();
         theme::install_fonts(&ctx, &settings);
         let palette = theme::palette_for(&settings, &ctx);
@@ -436,7 +443,7 @@ impl App {
             palette,
             keymap: Keymap::new(saved.keys),
             bookmarks: saved.bookmarks,
-            recents_set: recents.iter().cloned().collect(),
+            recents_set: recent_ranks(&recents),
             recents,
             places: fsops::standard_places(),
             volumes: Vec::new(),
@@ -461,7 +468,7 @@ impl App {
             panel_rects: HashMap::new(),
             closed_tabs: Vec::new(),
             layouts: saved.layouts,
-            default_view: saved.default_view.unwrap_or_default(),
+            default_view: saved.default_view.filter(|_| !old_columns).unwrap_or_default(),
             folder_views: saved.folder_views,
             quick_commands: if saved.quick_commands.is_empty() { default_quick_commands() } else { saved.quick_commands },
             menu_pins: saved.menu_pins,

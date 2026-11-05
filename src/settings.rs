@@ -104,7 +104,7 @@ pub struct Settings {
 const IS_MAC: bool = cfg!(target_os = "macos");
 /// A Mac's text looks right a little larger: its usual interface size is 13 pixels, not 12.
 pub const DEFAULT_FONT_SIZE: f32 = if IS_MAC { 10.0 } else { 9.0 };
-const CURRENT_DEFAULTS: u32 = 1;
+const CURRENT_DEFAULTS: u32 = 2;
 pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
 pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Storage", "Network", "Places", "Recent", "Open tabs"];
 pub const DEFAULT_SPACING: f32 = 4.0;

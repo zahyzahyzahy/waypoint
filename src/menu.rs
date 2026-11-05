@@ -225,9 +225,8 @@ fn matching_rows(items: &[MenuItem], route: &str, path: &mut Vec<usize>, needle:
         if item.is_group() {
             matching_rows(&item.children, &text, path, needle, out);
         } else if item.command.is_some() {
-            let lower = text.to_lowercase();
-            if let Some(score) = fsops::fuzzy_score(needle, &lower) {
-                let hits = fsops::fuzzy_positions(needle, &lower);
+            if let Some(score) = fsops::fuzzy_score(needle, &text) {
+                let hits = fsops::fuzzy_positions(needle, &text);
                 out.push((score, Row { path: path.clone(), depth: 0, text: Some(text), hits, starts_group: false, pinned: false }));
             }
         }

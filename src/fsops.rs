@@ -380,37 +380,72 @@ pub enum FolderOrder {
     Mixed,
 }
 
+/// Folds case for comparing, across Latin, Greek's neighbours and Cyrillic.
+pub fn fold_char(c: char) -> char {
+    let code = c as u32;
+    let even = code & 1 == 0;
+    let folded = if (0x41..=0x5A).contains(&code) || (0xC0..=0xD6).contains(&code) || (0xD8..=0xDE).contains(&code) || (0x410..=0x42F).contains(&code) {
+        code + 0x20
+    } else if (0x400..=0x40F).contains(&code) {
+        code + 0x50
+    } else if even
+        && ((0x100..0x180).contains(&code)
+            || (0x460..0x500).contains(&code)
+            || (0x500..0x530).contains(&code)
+            || (0xA640..0xA66E).contains(&code)
+            || (0xA680..0xA69C).contains(&code))
+    {
+        code + 1
+    } else {
+        code
+    };
+    char::from_u32(folded).unwrap_or(c)
+}
+
 /// Compares names the way people read them: "file2" comes before "file10". Runs of digits compare
-/// as numbers, other bytes compare with only A to Z folded, and the shorter name comes first.
+/// as numbers, letters compare with their case folded, and the shorter name comes first.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (bytes_a, bytes_b) = (a.as_bytes(), b.as_bytes());
     let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+    while i < bytes_a.len() && j < bytes_b.len() {
+        if bytes_a[i].is_ascii_digit() && bytes_b[j].is_ascii_digit() {
             let (start_a, start_b) = (i, j);
-            while i < a.len() && a[i].is_ascii_digit() {
+            while i < bytes_a.len() && bytes_a[i].is_ascii_digit() {
                 i += 1;
             }
-            while j < b.len() && b[j].is_ascii_digit() {
+            while j < bytes_b.len() && bytes_b[j].is_ascii_digit() {
                 j += 1;
             }
-            let num_a = trim_zeros(&a[start_a..i]);
-            let num_b = trim_zeros(&b[start_b..j]);
+            let num_a = trim_zeros(&bytes_a[start_a..i]);
+            let num_b = trim_zeros(&bytes_b[start_b..j]);
             let order = num_a.len().cmp(&num_b.len()).then_with(|| num_a.cmp(num_b));
             if order != Ordering::Equal {
                 return order;
             }
-        } else {
-            // Bytes compare as signed, so letters outside ASCII sort ahead of ASCII ones.
-            let order = (a[i].to_ascii_lowercase() as i8).cmp(&(b[j].to_ascii_lowercase() as i8));
+        } else if bytes_a[i].is_ascii() && bytes_b[j].is_ascii() {
+            // Most names are plain ASCII, which needs none of the work below.
+            let order = bytes_a[i].to_ascii_lowercase().cmp(&bytes_b[j].to_ascii_lowercase());
             if order != Ordering::Equal {
                 return order;
             }
             i += 1;
             j += 1;
+        } else {
+            let (Some(char_a), Some(char_b)) = (a[i..].chars().next(), b[j..].chars().next()) else { break };
+            let order = fold_char(char_a).cmp(&fold_char(char_b));
+            if order != Ordering::Equal {
+                return order;
+            }
+            i += char_a.len_utf8();
+            j += char_b.len_utf8();
         }
     }
-    (a.len() - i).cmp(&(b.len() - j))
+    (bytes_a.len() - i).cmp(&(bytes_b.len() - j))
+}
+
+/// Compares text with its case folded and numbers left as plain characters.
+fn folded_cmp(a: &str, b: &str) -> Ordering {
+    a.chars().map(fold_char).cmp(b.chars().map(fold_char))
 }
 
 fn trim_zeros(digits: &[u8]) -> &[u8] {
@@ -419,21 +454,27 @@ fn trim_zeros(digits: &[u8]) -> &[u8] {
 }
 
 pub fn compare(a: &Entry, b: &Entry, key: SortKey, ascending: bool, order: FolderOrder) -> Ordering {
+    // A size or count that isn't known yet sorts below every known one.
+    let size = |e: &Entry| (!(e.is_dir && e.stats.is_none() && e.drive.is_none())).then(|| e.effective_size());
+    let items = |e: &Entry| e.stats.as_ref().map(|s| s.files + s.folders);
+    let optional_text = |a: Option<&str>, b: Option<&str>| match (a, b) {
+        (Some(a), Some(b)) => folded_cmp(a, b),
+        (a, b) => a.is_some().cmp(&b.is_some()),
+    };
     let free = |e: &Entry| e.drive.as_ref().map(|d| d.free);
     let full = |e: &Entry| e.drive.as_ref().map(|d| d.percent_full());
-    let system = |e: &Entry| e.drive.as_ref().map(|d| d.file_system.clone());
     let by_key = match key {
         SortKey::Name => Ordering::Equal,
         SortKey::Modified => a.modified.cmp(&b.modified),
         SortKey::Created => a.created.cmp(&b.created),
         SortKey::Accessed => a.accessed.cmp(&b.accessed),
-        SortKey::Size => a.effective_size().cmp(&b.effective_size()),
-        SortKey::Kind => extension_of(&a.lower).cmp(&extension_of(&b.lower)),
-        SortKey::Items => a.item_count().cmp(&b.item_count()),
+        SortKey::Size => size(a).cmp(&size(b)),
+        SortKey::Kind => optional_text(extension_of(&a.lower), extension_of(&b.lower)),
+        SortKey::Items => items(a).cmp(&items(b)),
         SortKey::Deleted => a.deleted.cmp(&b.deleted),
-        SortKey::Original => a.original.cmp(&b.original),
+        SortKey::Original => optional_text(a.original.as_deref(), b.original.as_deref()),
         SortKey::FreeSpace => free(a).cmp(&free(b)),
-        SortKey::FileSystem => system(a).cmp(&system(b)),
+        SortKey::FileSystem => optional_text(a.drive.as_ref().map(|d| d.file_system.as_str()), b.drive.as_ref().map(|d| d.file_system.as_str())),
         SortKey::PercentFull => full(a).cmp(&full(b)),
     };
     let by_key = by_key.then_with(|| natural_cmp(&a.name, &b.name));
@@ -445,50 +486,152 @@ pub fn compare(a: &Entry, b: &Entry, key: SortKey, ascending: bool, order: Folde
     }
 }
 
-/// Scores `needle` as an in-order subsequence of `hay`; both must already be lowercase.
-/// Word starts and consecutive letters score higher.
+/// How many tries one word gets at finding its best match, which keeps filtering fast.
+const FUZZY_TRIES: u32 = 10;
+/// Only this much of a name is looked at.
+const FUZZY_TEXT_BYTES: usize = 1024;
+
+/// Scores letters found at these places in a text. Close-together letters and letters that start a
+/// word do well; long gaps and long texts do badly.
+fn fuzzy_points(text: &[char], places: &[usize]) -> i32 {
+    let mut score = 100 + (places.len() as i32 - text.len() as i32) * 3 - places.first().map_or(0, |at| *at as i32);
+    for (index, &at) in places.iter().enumerate() {
+        if index > 0 {
+            let gap = (at - places[index - 1]) as i32;
+            if gap > 5 {
+                score += (5 - gap) * 50;
+            }
+            if gap == 1 {
+                score += 200;
+            }
+        }
+        if at == 0 {
+            score += 50;
+        } else {
+            let (before, here) = (text[at - 1], text[at]);
+            if before.is_lowercase() && here.is_uppercase() {
+                score += 30;
+            }
+            if before == '_' || before == ' ' {
+                score += 25;
+            }
+        }
+    }
+    score
+}
+
+/// Working space for matching, kept between names because filtering looks at very many of them.
+#[derive(Default)]
+struct FuzzySearch {
+    text: Vec<char>,
+    folded: Vec<char>,
+    places: Vec<usize>,
+    best_places: Vec<usize>,
+    best: Option<i32>,
+    tries: u32,
+}
+
+impl FuzzySearch {
+    /// Takes each letter at its first chance, while also trying what happens if it waits for a later
+    /// one, and keeps whichever scores best.
+    fn search(&mut self, wanted: &[char], from: usize) {
+        self.tries += 1;
+        if self.tries >= FUZZY_TRIES || wanted.is_empty() || from >= self.text.len() {
+            return;
+        }
+        let start = self.places.len();
+        let mut next = 0;
+        for at in from..self.text.len() {
+            if next == wanted.len() {
+                break;
+            }
+            if self.folded[at] == wanted[next] {
+                self.search(&wanted[next..], at + 1);
+                self.places.push(at);
+                next += 1;
+            }
+        }
+        if next == wanted.len() {
+            let score = fuzzy_points(&self.text, &self.places);
+            // This placement was tried after the ones that waited, and wins a tie with them.
+            if self.best.is_none_or(|best| score >= best) {
+                self.best = Some(score);
+                self.best_places.clone_from(&self.places);
+            }
+        }
+        self.places.truncate(start);
+    }
+}
+
+thread_local! {
+    static FUZZY: std::cell::RefCell<FuzzySearch> = std::cell::RefCell::default();
+}
+
+/// Runs of the search text separated by spaces each count as a word to look for.
+fn fuzzy_words(needle: &str) -> Vec<Vec<char>> {
+    needle.split_whitespace().map(|word| word.chars().map(fold_char).collect()).collect()
+}
+
+fn fuzzy_word(word: &[char], hay: &str, places: Option<&mut Vec<usize>>) -> Option<i32> {
+    // Most names don't match at all, so they're ruled out before anything is set up for them.
+    let mut letters = word.iter();
+    let mut wanted = letters.next();
+    for c in hay.chars() {
+        let Some(letter) = wanted else { break };
+        if fold_char(c) == *letter {
+            wanted = letters.next();
+        }
+    }
+    if wanted.is_some() {
+        return None;
+    }
+    FUZZY.with_borrow_mut(|search| {
+        let mut used = 0;
+        search.text.clear();
+        search.text.extend(hay.chars().take_while(|c| {
+            used += c.len_utf8();
+            used <= FUZZY_TEXT_BYTES
+        }));
+        search.folded.clear();
+        search.folded.extend(search.text.iter().copied().map(fold_char));
+        search.places.clear();
+        search.best = None;
+        search.tries = 0;
+        search.search(word, 0);
+        if let Some(places) = places {
+            if search.best.is_some() {
+                places.extend_from_slice(&search.best_places);
+            }
+        }
+        search.best
+    })
+}
+
+/// Scores a name against the search text. A name matches if any word in the search matches, and the
+/// words' scores add up. An empty search matches everything.
 pub fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
-    fuzzy_walk(needle, hay, |_| {})
+    let words = fuzzy_words(needle);
+    if words.is_empty() {
+        return Some(0);
+    }
+    let mut total = None;
+    for word in &words {
+        if let Some(score) = fuzzy_word(word, hay, None) {
+            total = Some(total.unwrap_or(0) + score);
+        }
+    }
+    total
 }
 
 /// The character positions of the letters that matched, for highlighting.
 pub fn fuzzy_positions(needle: &str, hay: &str) -> Vec<usize> {
-    let mut hits = Vec::with_capacity(needle.len());
-    fuzzy_walk(needle, hay, |at| hits.push(at));
+    let mut hits = Vec::new();
+    for word in fuzzy_words(needle) {
+        fuzzy_word(&word, hay, Some(&mut hits));
+    }
+    hits.sort_unstable();
+    hits.dedup();
     hits
-}
-
-fn fuzzy_walk(needle: &str, hay: &str, mut on_hit: impl FnMut(usize)) -> Option<i32> {
-    let mut wanted = needle.chars().filter(|c| !c.is_whitespace()).peekable();
-    if wanted.peek().is_none() {
-        return Some(0);
-    }
-    let mut score = 0;
-    let mut previous = None;
-    let mut last_hit = None;
-    for (at, c) in hay.chars().enumerate() {
-        let Some(&next) = wanted.peek() else { break };
-        if c == next {
-            on_hit(at);
-            score += 1;
-            if at == 0 {
-                score += 8;
-            } else if matches!(previous, Some(' ' | '-' | '_' | '.' | '/' | '\\')) {
-                score += 6;
-            }
-            if last_hit.is_some_and(|hit: usize| hit + 1 == at) {
-                score += 4;
-            }
-            last_hit = Some(at);
-            wanted.next();
-        }
-        previous = Some(c);
-    }
-    if wanted.peek().is_some() {
-        return None;
-    }
-    // Between equal matches, the shorter name is the better one.
-    Some(score * 16 - hay.chars().count().min(255) as i32 / 16)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -509,6 +652,22 @@ pub fn format_size(bytes: u64) -> String {
         format!("{whole} {unit}")
     } else {
         format!("{whole}.{tenth} {unit}")
+    }
+}
+
+/// A count in a short form: 950, 1K, 13.5K, 3.1M, 2B. Rounded down, with a decimal only if it isn't zero.
+pub fn format_count(count: u64) -> String {
+    let (unit, suffix) = match count {
+        0..1000 => return count.to_string(),
+        1000..1000000 => (1000, "K"),
+        1000000..1000000000 => (1000000, "M"),
+        _ => (1000000000, "B"),
+    };
+    let tenth = count % unit / (unit / 10);
+    if tenth == 0 {
+        format!("{}{suffix}", count / unit)
+    } else {
+        format!("{}.{tenth}{suffix}", count / unit)
     }
 }
 
@@ -1094,8 +1253,67 @@ mod tests {
         assert_eq!(natural_cmp("File", "file"), Ordering::Equal);
         assert_eq!(natural_cmp("a", "a b"), Ordering::Less);
         assert_eq!(natural_cmp("a01", "a1"), Ordering::Equal);
-        assert_eq!(natural_cmp("\u{e4}", "z"), Ordering::Less);
-        assert_ne!(natural_cmp("\u{c4}", "\u{e4}"), Ordering::Equal);
+        assert_eq!(natural_cmp("\u{c4}", "\u{e4}"), Ordering::Equal);
+        assert_eq!(natural_cmp("\u{e4}", "z"), Ordering::Greater);
+        assert_eq!(natural_cmp("\u{416}a", "\u{436}b"), Ordering::Less);
+    }
+
+    #[test]
+    fn counts_shorten_and_round_down() {
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1K");
+        assert_eq!(format_count(1099), "1K");
+        assert_eq!(format_count(13_590), "13.5K");
+        assert_eq!(format_count(3_100_000), "3.1M");
+        assert_eq!(format_count(1_000_000_000), "1B");
+        assert_eq!(format_count(1_900_000_000), "1.9B");
+    }
+
+    #[test]
+    fn folding_covers_more_than_english() {
+        assert_eq!(fold_char('A'), 'a');
+        assert_eq!(fold_char('\u{c9}'), '\u{e9}');
+        assert_eq!(fold_char('\u{d7}'), '\u{d7}');
+        assert_eq!(fold_char('\u{100}'), '\u{101}');
+        assert_eq!(fold_char('\u{401}'), '\u{451}');
+        assert_eq!(fold_char('\u{416}'), '\u{436}');
+        assert_eq!(fold_char('z'), 'z');
+    }
+
+    #[test]
+    fn filter_scores_follow_the_rules() {
+        // Every letter matched, side by side, from the start.
+        assert_eq!(fuzzy_score("ab", "ab"), Some(100 + 200 + 50));
+        // One letter unmatched and one skipped at the start.
+        assert_eq!(fuzzy_score("b", "ab"), Some(100 - 3 - 1));
+        // A capital after a small letter, and a letter after a separator, do better.
+        assert_eq!(fuzzy_score("b", "aB"), Some(100 - 3 - 1 + 30));
+        assert_eq!(fuzzy_score("b", "a_b"), Some(100 - 6 - 2 + 25));
+        // A gap of six costs one step past the allowed five.
+        assert_eq!(fuzzy_score("ag", "abcdefg"), Some(100 - 15 - 50 + 50));
+    }
+
+    #[test]
+    fn filter_finds_the_best_place_for_the_letters() {
+        assert_eq!(fuzzy_positions("aa", "aXaa"), [2, 3]);
+        assert_eq!(fuzzy_score("aa", "aXaa"), Some(100 - 6 - 2 + 200));
+    }
+
+    #[test]
+    fn filter_ignores_case_and_accepts_any_word() {
+        assert!(fuzzy_score("REP", "report").is_some());
+        assert!(fuzzy_score("report zzz", "report").is_some());
+        assert!(fuzzy_score("yyy zzz", "report").is_none());
+        assert_eq!(fuzzy_score("a b", "ab"), Some(fuzzy_score("a", "ab").unwrap() + fuzzy_score("b", "ab").unwrap()));
+        assert_eq!(fuzzy_positions("a b", "xab"), [1, 2]);
+    }
+
+    #[test]
+    fn unknown_sizes_and_counts_sort_below_known_ones() {
+        let known = Entry::virtual_item("known".to_owned(), PathBuf::from("known"), false, Kind::Other);
+        let unknown = Entry::virtual_item("unknown".to_owned(), PathBuf::from("unknown"), true, Kind::Folder);
+        assert_eq!(compare(&unknown, &known, SortKey::Size, true, FolderOrder::Mixed), Ordering::Less);
+        assert_eq!(compare(&unknown, &known, SortKey::Size, false, FolderOrder::Mixed), Ordering::Greater);
     }
 
     #[test]
