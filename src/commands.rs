@@ -137,7 +137,7 @@ pub const COMMANDS: &[Command] = &[
     c(A::CleanLeftovers, "Files", "Clean up unfinished copies", "partial leftover temporary recover stopped", &[]),
     c(A::Checksums, "Files", "Checksums", "sha256 sha-256 hash verify integrity check download", &[]),
     c(A::FindDuplicates, "Files", "Find duplicates", "same identical copies hash clean up free space", &[]),
-    g(A::ShowTransfers, "Files", "Transfers", "copies moves jobs progress queue pause retry history", &["Mod+Shift+J"]),
+    g(A::ShowTransfers, "Files", "Transfers", "copies moves renames jobs progress queue pause retry history undo interrupted log operations", &["Mod+Shift+J"]),
     c(A::CopyPathSmart, "Files", "Copy path, quoted if needed", "smart", &[]),
     c(A::Properties, "Files", "Properties", "get info details", &[]),
     c(A::MakeShortcut, "Files", "Make a shortcut here", "alias link symlink", &[]),

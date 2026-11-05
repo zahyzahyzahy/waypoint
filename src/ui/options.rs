@@ -78,9 +78,12 @@ pub fn batch_rename(app: &mut App, ui: &mut Ui, mut state: BatchRename) -> Optio
     }
     if (apply || enter) && plan.is_ok() {
         let Ok(list) = plan else { return None };
-        match fsextra::run_batch(&list) {
+        let outcome = fsextra::run_batch(&list);
+        if let Some(id) = app.sh.worker.record_renames(&list, &outcome) {
+            app.sh.undo.push(id);
+        }
+        match outcome {
             Ok(count) => {
-                app.sh.undo.push(crate::fsops::UndoStep::renames(&list));
                 app.sh.say(format!("Renamed {count} items"), false);
                 app.refresh_visible(&ctx);
             }
@@ -168,9 +171,12 @@ pub fn find_replace(app: &mut App, ui: &mut Ui, mut state: Box<FindReplaceState>
     let ready = state.preview.as_ref().is_some_and(|(_, preview)| preview.problem.is_none() && !preview.plan.is_empty());
     if (apply || enter) && ready {
         let Some((_, preview)) = &state.preview else { return None };
-        match fsextra::run_batch(&preview.plan) {
+        let outcome = fsextra::run_batch(&preview.plan);
+        if let Some(id) = app.sh.worker.record_renames(&preview.plan, &outcome) {
+            app.sh.undo.push(id);
+        }
+        match outcome {
             Ok(count) => {
-                app.sh.undo.push(crate::fsops::UndoStep::renames(&preview.plan));
                 app.sh.say(format!("Renamed {count} items"), false);
                 app.refresh_visible(&ctx);
             }

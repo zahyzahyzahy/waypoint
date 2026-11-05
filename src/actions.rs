@@ -770,31 +770,22 @@ impl App {
         }
     }
 
-    /// Takes back the last rename, move or copy. Anything deleted stays with the trash.
+    /// Takes back the last rename, move or copy of this run, as the Undo button in Transfers does:
+    /// only once it's checked that nothing has changed since, and never over anything. Anything
+    /// deleted stays with the trash.
     fn undo_last(&mut self, _ctx: &egui::Context) {
-        let Some(step) = self.sh.undo.pop() else {
+        let undoable = {
+            let list = self.sh.worker.transfers.lock().unwrap();
+            let can = |id: &u64| list.iter().any(|transfer| transfer.id == *id && transfer.can_undo());
+            self.sh.undo.retain(|id| can(id));
+            self.sh.undo.pop()
+        };
+        let Some(id) = undoable else {
             self.sh.say("There's nothing to undo", false);
             return;
         };
-        match step {
-            fsops::UndoStep::Renamed(list) => match fsextra::run_batch(&list) {
-                Ok(count) => {
-                    self.sh.say(format!("Undid the rename of {count} {}", if count == 1 { "item" } else { "items" }), false);
-                    self.refresh_visible(_ctx);
-                }
-                Err(message) => self.sh.say(message, true),
-            },
-            fsops::UndoStep::Moved(list) => {
-                // Everything moved together came from one or a few folders, each its own job.
-                let mut folders: Vec<PathBuf> = list.iter().map(|(_, from)| from.clone()).collect();
-                folders.sort();
-                folders.dedup();
-                for folder in folders {
-                    let sources = list.iter().filter(|(_, from)| *from == folder).map(|(now, _)| now.clone()).collect();
-                    self.sh.worker.submit(Job::new(JobKind::Move, sources, Some(folder)));
-                }
-            }
-            fsops::UndoStep::Created(list) => self.sh.worker.submit(Job::new(JobKind::Trash, list, None)),
+        if let Err(message) = self.sh.worker.undo(id) {
+            self.sh.say(message, true);
         }
     }
 
@@ -1443,10 +1434,12 @@ impl App {
         let advance = state.advance;
         match fsops::rename_safely(&state.path, state.text.trim()) {
             Ok(renamed) => {
-                if let Some(old) = state.path.file_name() {
-                    self.sh.undo.push(fsops::UndoStep::Renamed(vec![(renamed.clone(), old.to_string_lossy().into_owned())]));
-                }
                 let name = renamed.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if renamed != state.path {
+                    if let Some(id) = self.sh.worker.record_renames(&[(state.path.clone(), name.clone())], &Ok(1)) {
+                        self.sh.undo.push(id);
+                    }
+                }
                 let pane = self.pane_mut();
                 if advance == 0 {
                     pane.select_when_loaded(name, false);

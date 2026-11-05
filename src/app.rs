@@ -347,7 +347,10 @@ pub struct Shared {
     pub folder_views: HashMap<PathBuf, SavedView>,
     pub quick_commands: Vec<String>,
     pub menu_pins: Vec<String>,
-    pub undo: Vec<crate::fsops::UndoStep>,
+    /// Jobs in the transfer list that Undo takes back, newest last. Only this run's.
+    pub undo: Vec<u64>,
+    /// The Transfers window's search, filters and questions.
+    pub history_view: crate::ui::transfers::HistoryView,
     #[cfg(target_os = "macos")]
     pub mac_menu: Option<crate::macmenu::MacMenu>,
     pub shares: Vec<SavedShare>,
@@ -473,6 +476,19 @@ pub struct Options {
 /// which is what makes Ctrl+V reach the app even when only files are on the clipboard.
 const CLIPBOARD_SEED: &str = "\u{1}waypoint\u{1}";
 
+/// Where the operation history is kept. A picture run keeps none, so its pictures always start the
+/// same and its jobs never join the real history; in development one can be named for it.
+fn history_file(picture_run: bool) -> Option<PathBuf> {
+    if !picture_run {
+        return crate::history::default_file();
+    }
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("WAYPOINT_HISTORY") {
+        return Some(PathBuf::from(file));
+    }
+    None
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> App {
         let ctx = cc.egui_ctx.clone();
@@ -548,7 +564,7 @@ impl App {
             focus_sidebar_filter: false,
             collapsed_sections: saved.collapsed_sections.into_iter().collect(),
             loader: Loader::new(ctx.clone()),
-            worker: Worker::new(ctx.clone()),
+            worker: Worker::with_history(ctx.clone(), history_file(options.screenshot.is_some())),
             clip: Clip::default(),
             clipboard: arboard::Clipboard::new().ok(),
             rename: None,
@@ -571,6 +587,7 @@ impl App {
             quick_commands: if saved.quick_commands.is_empty() { default_quick_commands() } else { saved.quick_commands },
             menu_pins: saved.menu_pins,
             undo: Vec::new(),
+            history_view: Default::default(),
             #[cfg(target_os = "macos")]
             mac_menu: None,
             shares: saved.shares,
@@ -615,6 +632,9 @@ impl App {
             }
         };
         sh.active_panel = panels[0].id;
+        if let Some(note) = sh.worker.history_note.clone() {
+            sh.say(note, true);
+        }
 
         App {
             panels,
@@ -836,8 +856,8 @@ impl App {
 
         let finished = std::mem::take(&mut self.sh.worker.progress.lock().unwrap().finished);
         for result in finished {
-            if let Some(step) = result.undo.clone() {
-                self.sh.undo.push(step);
+            if result.undo.is_some() {
+                self.sh.undo.push(result.id);
             }
             self.sh.say(result.message, result.errors > 0);
             self.refresh_visible(ctx);
@@ -1058,6 +1078,8 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Also called as Waypoint closes: the history's last changes are written before it goes.
+        self.sh.worker.flush_history();
         if self.screenshot.is_some() {
             return;
         }

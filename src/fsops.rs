@@ -956,7 +956,7 @@ pub fn rename_safely(from: &Path, new_name: &str) -> Result<PathBuf, String> {
 // ------------------------------------------------------------------------------------------------
 // Copy, move and delete jobs
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum JobKind {
     Copy,
     Move,
@@ -974,6 +974,10 @@ pub enum JobKind {
     Sync,
     /// Everything in each archive, into a folder beside it.
     Extract,
+    /// New names, given straight away rather than queued. Only ever recorded in the history.
+    Rename,
+    /// Taking back an earlier job, once it's been checked that nothing has changed since.
+    Undo,
 }
 
 /// What something looked like when two folders were compared, so a sync can tell whether it has
@@ -1028,11 +1032,16 @@ pub fn content_digest(path: &Path, len: u64) -> [u8; 32] {
 
 /// How something looks now, or None if nothing is there. Links aren't followed.
 pub fn snapshot(path: &Path) -> Option<Snapshot> {
+    snapshot_with(path, true)
+}
+
+/// The same, with or without a fingerprint of a file's bytes, which means reading some of it.
+pub fn snapshot_with(path: &Path, digest: bool) -> Option<Snapshot> {
     let meta = fs::symlink_metadata(path).ok()?;
     let mut shot = Snapshot { is_dir: meta.is_dir(), size: 0, modified: meta.modified().ok(), items: 1, digest: [0; 32] };
     if !meta.is_dir() {
         shot.size = meta.len();
-        if meta.is_file() {
+        if meta.is_file() && digest {
             shot.digest = content_digest(path, meta.len());
         }
         return Some(shot);
@@ -1071,20 +1080,34 @@ pub struct Job {
     pub items: Vec<crate::fsextra::TrashRef>,
     pub resize: Option<crate::resize::ResizeSpec>,
     pub steps: Vec<SyncStep>,
+    /// For an undo: which job it takes back, and how that job's results looked when it ended.
+    pub undo: Option<Box<crate::history::UndoJob>>,
 }
 
 impl Job {
     pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
-        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new() }
+        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new(), undo: None }
     }
 
     /// Restoring from the trash, or removing from it.
     pub fn for_trash_items(kind: JobKind, items: Vec<crate::fsextra::TrashRef>) -> Job {
-        Job { kind, sources: Vec::new(), dest: None, items, resize: None, steps: Vec::new() }
+        Job { items, ..Job::new(kind, Vec::new(), None) }
     }
 
     pub fn sync(steps: Vec<SyncStep>) -> Job {
         Job { steps, ..Job::new(JobKind::Sync, Vec::new(), None) }
+    }
+
+    /// Everything the job works on, for showing and searching: its sources, or a sync's items.
+    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.sources.iter().chain(self.steps.iter().map(|step| match step {
+            SyncStep::Copy { from, .. } => from,
+            SyncStep::Trash { path, .. } => path,
+        }))
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.sources.len().max(self.items.len()).max(self.steps.len())
     }
 }
 
@@ -1099,6 +1122,8 @@ pub struct Progress {
 }
 
 pub struct JobResult {
+    /// The job's place in the transfer list.
+    pub id: u64,
     pub message: String,
     pub errors: usize,
     pub undo: Option<UndoStep>,
@@ -1113,16 +1138,24 @@ pub struct JobResult {
 /// The most problems kept for one job; the count of errors still says how many there were.
 const MOST_FAILURES: usize = 200;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TransferState {
     Queued,
     Running,
     Done,
     Failed,
     Stopped,
+    /// Still waiting or running when Waypoint last closed, found at the next start.
+    Interrupted,
 }
 
-/// One job as the transfer list shows it.
+impl TransferState {
+    pub fn is_active(self) -> bool {
+        matches!(self, TransferState::Queued | TransferState::Running)
+    }
+}
+
+/// One job as the transfer list shows it, and as the history keeps it.
 pub struct Transfer {
     pub id: u64,
     pub title: String,
@@ -1134,15 +1167,71 @@ pub struct Transfer {
     pub retry: Option<Job>,
     pub took: Option<Duration>,
     pub failures: Vec<String>,
+    pub errors: usize,
     pub bytes: u64,
-    stop_before_start: bool,
+    pub(crate) stop_before_start: bool,
+    /// When it was asked for, started and ended, in milliseconds since 1970.
+    pub queued_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    /// The first of what it works on, for showing and searching, and how many there are in all.
+    pub sources: Vec<PathBuf>,
+    pub source_count: usize,
+    pub dest: Option<PathBuf>,
+    /// How to take it back, with how its results looked when it ended.
+    pub undo: Option<crate::history::UndoRecord>,
+    pub undone: bool,
+    /// The whole job while it waits or runs, so a crash part way through can be looked into.
+    pub job: Option<Job>,
+    /// Kept from an earlier run of Waypoint.
+    pub earlier: bool,
+    /// For an interrupted job: each item, and whether it looked done at the next start.
+    pub checked: Vec<(PathBuf, bool)>,
+    /// For an interrupted copy: where unfinished copies may have been left.
+    pub leftovers_in: Option<PathBuf>,
+    /// Why the last Retry or Undo was refused. Not saved.
+    pub note: Option<String>,
 }
 
-/// The most finished jobs the list keeps.
-const KEPT_TRANSFERS: usize = 100;
+impl Transfer {
+    pub fn new(id: u64, title: String, kind: JobKind) -> Transfer {
+        Transfer {
+            id,
+            title,
+            kind,
+            started: None,
+            state: TransferState::Queued,
+            message: String::new(),
+            retry: None,
+            took: None,
+            failures: Vec::new(),
+            errors: 0,
+            bytes: 0,
+            stop_before_start: false,
+            queued_at: crate::history::now_ms(),
+            started_at: None,
+            finished_at: None,
+            sources: Vec::new(),
+            source_count: 0,
+            dest: None,
+            undo: None,
+            undone: false,
+            job: None,
+            earlier: false,
+            checked: Vec::new(),
+            leftovers_in: None,
+            note: None,
+        }
+    }
+
+    /// Can be undone from the list now.
+    pub fn can_undo(&self) -> bool {
+        self.undo.is_some() && !self.undone && !self.state.is_active()
+    }
+}
 
 pub fn job_title(job: &Job) -> String {
-    let count = job.sources.len().max(job.items.len()).max(job.steps.len());
+    let count = job.item_count();
     let what = match &job.sources[..] {
         [one] => format!("\"{}\"", one.file_name().unwrap_or(one.as_os_str()).to_string_lossy()),
         _ => format!("{count} {}", plural(count)),
@@ -1160,11 +1249,16 @@ pub fn job_title(job: &Job) -> String {
         JobKind::Resize => format!("Resizing {what}"),
         JobKind::Sync => format!("Syncing {what}"),
         JobKind::Extract => format!("Extracting {what}"),
+        JobKind::Rename => format!("Renaming {what}"),
+        JobKind::Undo => match &job.undo {
+            Some(undo) => format!("Undo: {}", undo.title),
+            None => "Undo".to_owned(),
+        },
     }
 }
 
 /// How to take back something that was done to files.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum UndoStep {
     /// Where things are now, and the name to give them back.
     Renamed(Vec<(PathBuf, String)>),
@@ -1186,6 +1280,24 @@ impl UndoStep {
                 .collect(),
         )
     }
+
+    /// Where each thing the job made, moved or renamed is now.
+    pub fn results(&self) -> Vec<&Path> {
+        match self {
+            UndoStep::Renamed(list) => list.iter().map(|(now, _)| now.as_path()).collect(),
+            UndoStep::Moved(list) => list.iter().map(|(now, _)| now.as_path()).collect(),
+            UndoStep::Created(list) => list.iter().map(PathBuf::as_path).collect(),
+        }
+    }
+}
+
+type Journal = Option<Arc<crate::history::Journal>>;
+
+/// Hands the list to the history to be saved, if it's being kept.
+fn keep(journal: &Journal, list: &[Transfer]) {
+    if let Some(journal) = journal {
+        journal.save(list);
+    }
 }
 
 /// Runs jobs one after another on its own thread, keeping a list of them for the transfer window.
@@ -1200,46 +1312,93 @@ pub struct Worker {
     /// The job that's running, or 0.
     pub running_id: Arc<AtomicU64>,
     next_id: AtomicU64,
+    journal: Journal,
+    /// Something to say once about the saved history, such as a damaged file having been put aside.
+    pub history_note: Option<String>,
 }
 
 impl Worker {
+    /// A worker whose list lasts only as long as it does.
     pub fn new(ctx: egui::Context) -> Worker {
+        Worker::start(ctx, None, Vec::new())
+    }
+
+    /// A worker whose list is kept in `file` between runs, starting with what was there. Anything
+    /// that was still waiting or running then is marked as interrupted, and never run again by
+    /// itself. If the file can't be used, the list is kept for this run only, and `history_note`
+    /// says why.
+    pub fn with_history(ctx: egui::Context, file: Option<PathBuf>) -> Worker {
+        let Some(file) = file else { return Worker::new(ctx) };
+        match crate::history::Journal::open(file) {
+            Ok((journal, records, note)) => {
+                let mut list: Vec<Transfer> = records.into_iter().map(crate::history::revive).collect();
+                crate::history::prune(&mut list, crate::history::now_ms());
+                let journal = Some(Arc::new(journal));
+                keep(&journal, &list);
+                let mut worker = Worker::start(ctx, journal, list);
+                worker.history_note = note;
+                worker
+            }
+            Err(note) => {
+                let mut worker = Worker::new(ctx);
+                worker.history_note = Some(note);
+                worker
+            }
+        }
+    }
+
+    fn start(ctx: egui::Context, journal: Journal, list: Vec<Transfer>) -> Worker {
         let (tx, rx) = std::sync::mpsc::channel::<(u64, Job)>();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let transfers: Arc<Mutex<Vec<Transfer>>> = Arc::default();
+        let next_id = list.iter().map(|transfer| transfer.id).max().unwrap_or(0) + 1;
+        let transfers: Arc<Mutex<Vec<Transfer>>> = Arc::new(Mutex::new(list));
         let running_id = Arc::new(AtomicU64::new(0));
-        let (shared, stop, hold, list, running) = (progress.clone(), cancel.clone(), paused.clone(), transfers.clone(), running_id.clone());
+        let (shared, stop, hold, list, running, saved) = (progress.clone(), cancel.clone(), paused.clone(), transfers.clone(), running_id.clone(), journal.clone());
         std::thread::spawn(move || {
             while let Ok((id, job)) = rx.recv() {
                 let skip = {
                     let mut list = list.lock().unwrap();
-                    match list.iter_mut().find(|transfer| transfer.id == id) {
+                    let skip = match list.iter_mut().find(|transfer| transfer.id == id) {
                         Some(transfer) if transfer.stop_before_start => {
                             transfer.state = TransferState::Stopped;
                             transfer.message = "Stopped before it started".into();
                             transfer.retry = Some(job.clone());
+                            transfer.job = None;
+                            transfer.finished_at = Some(crate::history::now_ms());
                             true
                         }
                         Some(transfer) => {
                             transfer.state = TransferState::Running;
                             transfer.started = Some(Instant::now());
+                            transfer.started_at = Some(crate::history::now_ms());
                             false
                         }
                         None => false,
-                    }
+                    };
+                    // Written down before anything is touched, so a crash part way is noticed.
+                    keep(&saved, &list);
+                    skip
                 };
                 if skip {
                     ctx.request_repaint();
                     continue;
                 }
+                // Wait until "running" is on the disk, so a crash from here on is never taken
+                // for a job that hadn't started.
+                if let Some(journal) = &saved {
+                    journal.flush();
+                }
                 stop.store(false, AtomicOrdering::Relaxed);
                 hold.store(false, AtomicOrdering::Relaxed);
                 running.store(id, AtomicOrdering::Relaxed);
                 let started = Instant::now();
-                let result = run_job(&job, &shared, &stop, &hold, &ctx);
+                let mut result = run_job(&job, &shared, &stop, &hold, &ctx);
+                result.id = id;
                 running.store(0, AtomicOrdering::Relaxed);
+                // How the results look now, so an undo later can tell whether they've changed.
+                let record = result.undo.clone().map(crate::history::UndoRecord::taken);
                 {
                     let bytes = shared.lock().unwrap().total;
                     let mut list = list.lock().unwrap();
@@ -1256,17 +1415,19 @@ impl Worker {
                         transfer.retry = anything_left.then(|| Job { sources: result.left.clone(), steps: result.left_steps.clone(), ..job.clone() });
                         transfer.took = Some(started.elapsed());
                         transfer.failures = result.failures.clone();
+                        transfer.errors = result.errors;
                         transfer.bytes = bytes;
+                        transfer.undo = record;
+                        transfer.job = None;
+                        transfer.finished_at = Some(crate::history::now_ms());
                     }
-                    let finished = list.iter().filter(|transfer| !matches!(transfer.state, TransferState::Queued | TransferState::Running)).count();
-                    if finished > KEPT_TRANSFERS {
-                        let mut extra = finished - KEPT_TRANSFERS;
-                        list.retain(|transfer| {
-                            let drop_it = extra > 0 && !matches!(transfer.state, TransferState::Queued | TransferState::Running);
-                            extra -= usize::from(drop_it);
-                            !drop_it
-                        });
+                    if let Some(undo) = job.undo.as_ref().filter(|_| result.errors == 0 && !result.stopped) {
+                        if let Some(original) = list.iter_mut().find(|transfer| transfer.id == undo.of) {
+                            original.undone = true;
+                        }
                     }
+                    crate::history::prune(&mut list, crate::history::now_ms());
+                    keep(&saved, &list);
                 }
                 let mut state = shared.lock().unwrap();
                 state.running = false;
@@ -1275,7 +1436,7 @@ impl Worker {
                 ctx.request_repaint();
             }
         });
-        Worker { tx, progress, cancel, paused, transfers, running_id, next_id: AtomicU64::new(1) }
+        Worker { tx, progress, cancel, paused, transfers, running_id, next_id: AtomicU64::new(next_id), journal, history_note: None }
     }
 
     pub fn submit(&self, job: Job) {
@@ -1285,23 +1446,53 @@ impl Worker {
     /// Queues a job; returns its id in the transfer list.
     pub fn queue(&self, job: Job) -> u64 {
         let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
-        let title = job_title(&job);
-        self.transfers.lock().unwrap().push(Transfer {
-            id,
-            title,
-            kind: job.kind,
-            started: None,
-            state: TransferState::Queued,
-            message: String::new(),
-            retry: None,
-            took: None,
-            failures: Vec::new(),
-            bytes: 0,
-            stop_before_start: false,
-        });
+        let mut transfer = Transfer::new(id, job_title(&job), job.kind);
+        transfer.sources = job.paths().take(crate::history::MOST_SHOWN_SOURCES).cloned().collect();
+        transfer.source_count = job.item_count();
+        transfer.dest = job.dest.clone();
+        transfer.job = Some(job.clone());
+        {
+            let mut list = self.transfers.lock().unwrap();
+            list.push(transfer);
+            keep(&self.journal, &list);
+        }
         self.progress.lock().unwrap().running = true;
         let _ = self.tx.send((id, job));
         id
+    }
+
+    /// Writes down renames done straight away, which don't go through the queue. Gives back the
+    /// entry's id when they can be undone.
+    pub fn record_renames(&self, plan: &[(PathBuf, String)], outcome: &Result<usize, String>) -> Option<u64> {
+        let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+        let title = match plan {
+            [(old, new)] => format!("Renaming \"{}\" to \"{new}\"", old.file_name().unwrap_or(old.as_os_str()).to_string_lossy()),
+            _ => format!("Renaming {} {}", plan.len(), plural(plan.len())),
+        };
+        let mut transfer = Transfer::new(id, title, JobKind::Rename);
+        transfer.sources = plan.iter().take(crate::history::MOST_SHOWN_SOURCES).map(|(old, _)| old.clone()).collect();
+        transfer.source_count = plan.len();
+        transfer.started_at = Some(transfer.queued_at);
+        transfer.finished_at = Some(transfer.queued_at);
+        match outcome {
+            Ok(count) => {
+                transfer.state = TransferState::Done;
+                transfer.message = format!("Renamed {count} {}", plural(*count));
+                transfer.undo = Some(crate::history::UndoRecord::taken(UndoStep::renames(plan)));
+            }
+            Err(message) => {
+                transfer.state = TransferState::Failed;
+                transfer.message = format!("Nothing was renamed. {message}");
+                transfer.errors = 1;
+                transfer.failures = vec![message.clone()];
+            }
+        }
+        let undoable = transfer.undo.is_some();
+        let mut list = self.transfers.lock().unwrap();
+        list.push(transfer);
+        crate::history::prune(&mut list, crate::history::now_ms());
+        keep(&self.journal, &list);
+        undoable.then_some(id)
     }
 
     /// Stops a job, whether it's running or still waiting its turn.
@@ -1313,14 +1504,79 @@ impl Worker {
         }
     }
 
-    /// Runs again what a failed or stopped job didn't finish.
-    pub fn retry(&self, id: u64) -> Option<u64> {
-        let job = self.transfers.lock().unwrap().iter_mut().find(|transfer| transfer.id == id)?.retry.take()?;
-        Some(self.queue(job))
+    /// Runs again what a failed, stopped or interrupted job didn't finish, leaving out anything
+    /// that's no longer there. Refused, with the reason kept on the entry, if nothing is left to do.
+    pub fn retry(&self, id: u64) -> Result<u64, String> {
+        let job = {
+            let mut list = self.transfers.lock().unwrap();
+            let transfer = list.iter_mut().find(|transfer| transfer.id == id).ok_or("That's no longer in the history.")?;
+            let job = transfer.retry.as_ref().ok_or("Nothing is left to try again.")?;
+            match crate::history::usable_retry(job) {
+                Ok(job) => {
+                    transfer.retry = None;
+                    transfer.note = None;
+                    job
+                }
+                Err(why) => {
+                    transfer.note = Some(why.clone());
+                    return Err(why);
+                }
+            }
+        };
+        Ok(self.queue(job))
     }
 
+    /// Takes back a finished job. The checks that nothing has changed since happen when the undo
+    /// runs, and if any fail nothing at all is undone.
+    pub fn undo(&self, id: u64) -> Result<u64, String> {
+        let job = {
+            let mut list = self.transfers.lock().unwrap();
+            let underway = list.iter().any(|other| other.state.is_active() && other.job.as_ref().and_then(|job| job.undo.as_ref()).is_some_and(|undo| undo.of == id));
+            let transfer = list.iter_mut().find(|transfer| transfer.id == id).ok_or("That's no longer in the history.")?;
+            let problem = if transfer.undone {
+                Some("That's already been undone.")
+            } else if transfer.state.is_active() {
+                Some("That can be undone once it's finished.")
+            } else if underway {
+                Some("That's already being undone.")
+            } else if transfer.undo.is_none() {
+                Some("That can't be undone.")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                transfer.note = Some(problem.to_owned());
+                return Err(problem.to_owned());
+            }
+            transfer.note = None;
+            let record = transfer.undo.clone().expect("checked above");
+            Job { undo: Some(Box::new(crate::history::UndoJob { of: id, title: transfer.title.clone(), record })), ..Job::new(JobKind::Undo, Vec::new(), None) }
+        };
+        Ok(self.queue(job))
+    }
+
+    /// Forgets every finished job. Nothing on the disk is touched.
     pub fn clear_finished(&self) {
-        self.transfers.lock().unwrap().retain(|transfer| matches!(transfer.state, TransferState::Queued | TransferState::Running));
+        let mut list = self.transfers.lock().unwrap();
+        list.retain(|transfer| transfer.state.is_active());
+        keep(&self.journal, &list);
+    }
+
+    /// Waits a moment for the history to be written, as when Waypoint closes.
+    pub fn flush_history(&self) {
+        if let Some(journal) = &self.journal {
+            journal.flush();
+        }
+    }
+
+    /// Why the history couldn't be saved last time, if it couldn't.
+    pub fn history_problem(&self) -> Option<String> {
+        self.journal.as_ref().and_then(|journal| journal.problem())
+    }
+
+    /// The history is kept between runs.
+    pub fn keeps_history(&self) -> bool {
+        self.journal.is_some()
     }
 
     pub fn is_paused(&self) -> bool {
@@ -1381,6 +1637,8 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         JobKind::Trash | JobKind::Delete | JobKind::Link | JobKind::Resize => job.sources.len() as u64,
         JobKind::Extract => job.sources.iter().map(|source| fs::metadata(source).map_or(0, |meta| meta.len())).sum(),
         JobKind::Restore | JobKind::Purge => job.items.len() as u64,
+        JobKind::Rename => 0,
+        JobKind::Undo => job.undo.as_ref().map_or(0, |undo| undo.record.step.results().len() as u64),
         JobKind::Sync => job
             .steps
             .iter()
@@ -1415,6 +1673,20 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 failures.push(message.clone());
                 first_error = Some(message);
             }
+        }
+    }
+    let mut undid = None;
+    if let Some(undo) = &job.undo {
+        let outcome = undo_now(&undo.record, &mut run, &|path: &Path| trash::delete(path).map_err(|e| e.to_string()));
+        undid = Some(match &outcome {
+            Ok(count) => format!("Undone: {}", undone_words(&undo.record.step, *count)),
+            Err((0, message)) => format!("Not undone. {message}"),
+            Err((count, message)) => format!("Only partly undone: {}. Then: {message}", undone_words(&undo.record.step, *count)),
+        });
+        finished = *outcome.as_ref().unwrap_or_else(|(count, _)| count);
+        if let Err((_, message)) = outcome {
+            errors = 1;
+            failures.push(message);
         }
     }
     for (at, step) in job.steps.iter().enumerate() {
@@ -1492,7 +1764,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                     crate::fsextra::make_link(source, &target).map(|()| created.push(target))
                 }
             }
-            JobKind::Restore | JobKind::Purge | JobKind::Sync => Ok(()),
+            JobKind::Restore | JobKind::Purge | JobKind::Sync | JobKind::Rename | JobKind::Undo => Ok(()),
             JobKind::Resize => match &job.resize {
                 Some(spec) => crate::resize::resize_one(source, spec).map(|made| {
                     run.advance(1, source.file_name().unwrap_or_default());
@@ -1543,6 +1815,8 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         JobKind::Resize => "Made resized copies of",
         JobKind::Sync => "Synced",
         JobKind::Extract => "Extracted",
+        JobKind::Rename => "Renamed",
+        JobKind::Undo => "Undid",
     };
     let cancelled = run.stopped();
     finished -= already_small;
@@ -1556,6 +1830,9 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     if let Some(error) = first_error {
         message = format!("{message}. {errors} failed. {error}");
     }
+    if let Some(undid) = undid {
+        message = undid;
+    }
     let undo = if !moved.is_empty() {
         Some(UndoStep::Moved(moved))
     } else if !created.is_empty() {
@@ -1563,7 +1840,76 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     } else {
         None
     };
-    JobResult { message, errors, undo, stopped: cancelled, left, left_steps, failures }
+    JobResult { id: 0, message, errors, undo, stopped: cancelled, left, left_steps, failures }
+}
+
+/// "2 items moved back", and so on.
+fn undone_words(step: &UndoStep, count: usize) -> String {
+    let what = match step {
+        UndoStep::Renamed(_) => "renamed back",
+        UndoStep::Moved(_) => "moved back",
+        UndoStep::Created(_) if cfg!(windows) => "moved to the Recycle Bin",
+        UndoStep::Created(_) => "moved to the Trash",
+    };
+    format!("{count} {} {what}", plural(count))
+}
+
+/// Takes back a finished job. Everything is checked first (see `history::check_undo`), and if
+/// anything has changed since the job ended, or something new is where an item would go back to,
+/// nothing at all is done. Nothing is ever replaced: moves go back with the never-replace
+/// placement, and what was made is only discarded once it's known to be unchanged. Gives the
+/// number of items undone, or how many were before something went wrong, with what did.
+fn undo_now(record: &crate::history::UndoRecord, run: &mut Run, discard: &dyn Fn(&Path) -> Result<(), String>) -> Result<usize, (usize, String)> {
+    crate::history::check_undo(record).map_err(|why| (0, why))?;
+    let named = |path: &Path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let mut done = 0;
+    match &record.step {
+        UndoStep::Created(paths) => {
+            for path in paths {
+                if run.stopped() {
+                    return Err((done, STOPPED.to_owned()));
+                }
+                discard(path).map_err(|why| (done, format!("{}: {why}", named(path))))?;
+                done += 1;
+                run.advance(1, path.file_name().unwrap_or_default());
+            }
+        }
+        UndoStep::Moved(list) => {
+            for (now, from) in list {
+                if run.stopped() {
+                    return Err((done, STOPPED.to_owned()));
+                }
+                let back = from.join(now.file_name().unwrap_or_default());
+                move_back(now, &back, run).map_err(|why| (done, format!("{}: {why}", named(now))))?;
+                done += 1;
+                run.advance(1, now.file_name().unwrap_or_default());
+            }
+        }
+        UndoStep::Renamed(list) => done = crate::fsextra::run_batch(list).map_err(|why| (0, why))?,
+    }
+    Ok(done)
+}
+
+/// Moves something back to where it was, never over anything. Across disks it's copied under a
+/// temporary name first, put in place only once whole, and only then removed from where it is.
+fn move_back(now: &Path, back: &Path, run: &mut Run) -> Result<(), String> {
+    match crate::fsguard::place_new(now, back) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            let staged = partial_path(back);
+            let _active = Active::new(&staged);
+            if let Err(error) = copy_tree(now, &staged, run) {
+                remove_unfinished(&staged);
+                return Err(error);
+            }
+            if let Err(error) = crate::fsguard::place_new(&staged, back) {
+                remove_unfinished(&staged);
+                return Err(describe_error(&error));
+            }
+            remove_path(now).map_err(|e| describe_error(&e))
+        }
+        Err(error) => Err(describe_error(&error)),
+    }
 }
 
 /// Refuses if `path` doesn't look as it did when the folders were compared.
@@ -2068,6 +2414,121 @@ mod tests {
         let back = run_and_wait(JobKind::Move, vec![dest.join("a.txt")], Some(sandbox.0.clone()));
         assert_eq!(back.errors, 0);
         assert!(sandbox.0.join("a.txt").exists());
+    }
+
+    fn with_run<T>(work: impl FnOnce(&mut Run) -> T) -> T {
+        let (shared, stop, paused, ctx) = (Mutex::new(Progress::default()), AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
+        let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
+        work(&mut run)
+    }
+
+    /// Stands in for the trash: what's discarded goes into the sandbox's own bin, and is listed.
+    fn sandbox_bin(sandbox: &Sandbox) -> (PathBuf, std::cell::RefCell<Vec<PathBuf>>) {
+        let bin = sandbox.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        (bin, std::cell::RefCell::new(Vec::new()))
+    }
+
+    #[test]
+    fn undoing_a_copy_waits_until_the_copy_is_unchanged() {
+        let sandbox = Sandbox::new("undo-copy-safely");
+        let source = sandbox.file("report.txt", "first draft");
+        let dest = sandbox.0.join("into");
+        fs::create_dir(&dest).unwrap();
+        let (bin, discarded) = sandbox_bin(&sandbox);
+        let discard = |path: &Path| {
+            discarded.borrow_mut().push(path.to_path_buf());
+            crate::fsguard::place_new(path, &bin.join(path.file_name().unwrap())).map_err(|e| describe_error(&e))
+        };
+
+        let made = run_and_wait(JobKind::Copy, vec![source.clone()], Some(dest.clone())).undo.unwrap();
+        let record = crate::history::UndoRecord::taken(made);
+        fs::write(dest.join("report.txt"), "edited since").unwrap();
+        let refused = with_run(|run| undo_now(&record, run, &discard));
+        assert!(matches!(&refused, Err((0, why)) if why.contains("has changed")), "{refused:?}");
+        assert!(discarded.borrow().is_empty(), "nothing edited since is ever discarded");
+        assert_eq!(fs::read_to_string(dest.join("report.txt")).unwrap(), "edited since");
+
+        fs::remove_file(dest.join("report.txt")).unwrap();
+        let made = run_and_wait(JobKind::Copy, vec![source.clone()], Some(dest.clone())).undo.unwrap();
+        let record = crate::history::UndoRecord::taken(made);
+        assert_eq!(with_run(|run| undo_now(&record, run, &discard)), Ok(1));
+        assert_eq!(*discarded.borrow(), [dest.join("report.txt")]);
+        assert!(!dest.join("report.txt").exists());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "first draft", "the original is untouched");
+    }
+
+    #[test]
+    fn undoing_a_move_never_lands_on_something_new() {
+        let sandbox = Sandbox::new("undo-move-safely");
+        let source = sandbox.file("notes.txt", "mine");
+        let dest = sandbox.0.join("into");
+        fs::create_dir(&dest).unwrap();
+        let (_, discarded) = sandbox_bin(&sandbox);
+        let discard = |path: &Path| {
+            discarded.borrow_mut().push(path.to_path_buf());
+            Ok(())
+        };
+        let moved = run_and_wait(JobKind::Move, vec![source.clone()], Some(dest.clone())).undo.unwrap();
+        let record = crate::history::UndoRecord::taken(moved);
+        fs::write(&source, "a new file with the old name").unwrap();
+        let refused = with_run(|run| undo_now(&record, run, &discard));
+        assert!(matches!(&refused, Err((0, why)) if why.contains("never replaced")), "{refused:?}");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "a new file with the old name");
+        assert_eq!(fs::read_to_string(dest.join("notes.txt")).unwrap(), "mine");
+
+        fs::remove_file(&source).unwrap();
+        assert_eq!(with_run(|run| undo_now(&record, run, &discard)), Ok(1));
+        assert_eq!(fs::read_to_string(&source).unwrap(), "mine", "moved back");
+        assert!(!dest.join("notes.txt").exists());
+        assert!(discarded.borrow().is_empty(), "moving back discards nothing");
+    }
+
+    #[test]
+    fn a_rename_is_undone_through_the_queue_once_only() {
+        let sandbox = Sandbox::new("undo-rename-queue");
+        let old = sandbox.file("draft.txt", "x");
+        let plan = vec![(old.clone(), "final.txt".to_owned())];
+        let worker = Worker::new(egui::Context::default());
+        let outcome = crate::fsextra::run_batch(&plan);
+        let id = worker.record_renames(&plan, &outcome).expect("a rename that worked can be undone");
+        assert!(sandbox.0.join("final.txt").exists());
+        let undo = worker.undo(id).unwrap();
+        assert_eq!(wait_until(&worker, undo, &[TransferState::Done, TransferState::Failed]), TransferState::Done);
+        assert!(old.exists() && !sandbox.0.join("final.txt").exists());
+        assert!(worker.transfers.lock().unwrap().iter().any(|t| t.id == id && t.undone));
+        assert!(worker.undo(id).is_err(), "it can't be undone twice");
+        assert_eq!(worker.transfers.lock().unwrap().iter().find(|t| t.id == undo).unwrap().kind, JobKind::Undo);
+    }
+
+    #[test]
+    fn the_worker_keeps_its_history_and_finds_what_a_crash_cut_off() {
+        let sandbox = Sandbox::new("worker-history");
+        let file = sandbox.0.join("data/history.json.gz");
+        let source = sandbox.file("a.txt", "a");
+        let dest = sandbox.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        // As a crash leaves it: a copy written down as running.
+        let mut running = Transfer::new(41, "Copying \"a.txt\" to dest".into(), JobKind::Copy);
+        running.state = TransferState::Running;
+        running.job = Some(Job::new(JobKind::Copy, vec![source.clone()], Some(dest.clone())));
+        crate::history::write(&file, &[crate::history::record_of(&running)]).unwrap();
+
+        let worker = Worker::with_history(egui::Context::default(), Some(file.clone()));
+        assert!(worker.keeps_history() && worker.history_note.is_none());
+        let state = worker.transfers.lock().unwrap().iter().find(|t| t.id == 41).map(|t| t.state);
+        assert_eq!(state, Some(TransferState::Interrupted));
+        assert!(!dest.join("a.txt").exists(), "an interrupted job isn't run again by itself");
+        let retried = worker.retry(41).unwrap();
+        assert!(retried > 41, "new jobs follow on from the saved ones");
+        assert_eq!(wait_until(&worker, retried, &[TransferState::Done, TransferState::Failed]), TransferState::Done);
+        assert!(dest.join("a.txt").exists());
+        worker.flush_history();
+        let saved = crate::history::read(&file).unwrap();
+        let entry = saved.iter().find(|r| r.id == retried).unwrap();
+        assert_eq!(entry.state, TransferState::Done);
+        assert!(entry.finished_at.is_some());
+        assert_eq!(saved.iter().find(|r| r.id == 41).unwrap().state, TransferState::Interrupted);
     }
 
     #[test]

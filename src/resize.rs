@@ -26,7 +26,7 @@ pub enum ResizeFit {
 }
 
 /// One round of resizing.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ResizeSpec {
     pub preset: ResizePreset,
     pub fit: ResizeFit,

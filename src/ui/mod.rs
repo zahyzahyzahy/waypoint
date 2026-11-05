@@ -9,7 +9,7 @@ mod inspector;
 mod options;
 mod overlays;
 mod sidebar;
-mod transfers;
+pub mod transfers;
 pub mod sync;
 pub mod tools;
 pub mod space;
