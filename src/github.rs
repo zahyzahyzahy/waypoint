@@ -241,7 +241,7 @@ pub fn save_token(token: &str) -> Result<(), String> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = token;
-        return Err("Saving a token isn't available on this system. Sign in with the gh tool instead.".to_owned());
+        Err("Saving a token isn't available on this system. Sign in with the gh tool instead.".to_owned())
     }
     #[cfg(any(windows, target_os = "macos"))]
     {

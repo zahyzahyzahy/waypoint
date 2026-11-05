@@ -3,20 +3,76 @@ name: Build
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  mac:
-    runs-on: macos-latest
+  # The self-checks and the linter on every system Waypoint runs on.
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install the libraries the window needs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Run the self-checks
         run: cargo test --release
+      - name: Run the linter
+        run: cargo clippy --all-targets --release
+
+  # A ready-to-run app for each system, kept with the run.
+  package:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Waypoint-windows
+          - os: macos-latest
+            name: Waypoint-mac
+          - os: ubuntu-latest
+            name: Waypoint-linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the libraries the window needs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build the Mac app
-        run: sh build-macos.sh
-      - name: Pack the app
-        run: ditto -c -k --sequesterRsrc --keepParent Waypoint.app Waypoint-mac.zip
+        if: runner.os == 'macOS'
+        run: |
+          sh build-macos.sh
+          ditto -c -k --sequesterRsrc --keepParent Waypoint.app Waypoint-mac.zip
+      - name: Build (Windows and Linux)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          cargo build --release
+          mkdir dist
+          cp target/release/waypoint* dist/ 2>/dev/null || true
+          rm -f dist/*.d dist/*.pdb
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
         with:
-          name: Waypoint-mac
+          name: ${{ matrix.name }}
           path: Waypoint-mac.zip
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'macOS'
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
