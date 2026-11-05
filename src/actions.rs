@@ -516,6 +516,17 @@ impl App {
                     Err(message) => self.sh.say(message, false),
                 }
             }
+            A::DiskUsage => {
+                let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+                let dir = match &chosen[..] {
+                    [one] => one.clone(),
+                    _ => self.pane().dir.clone(),
+                };
+                if fsextra::is_virtual(&dir) {
+                    return self.sh.say("Open a drive or folder to see what's using its space", false);
+                }
+                self.sh.space = Some(crate::ui::space::SpaceState::new(dir, self.sh.active_panel, ctx));
+            }
             A::FindDuplicates => {
                 let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
                 let root = match &chosen[..] {

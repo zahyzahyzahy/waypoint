@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod commands;
+mod diskuse;
 mod dsstore;
 mod fsextra;
 mod fsops;

@@ -135,6 +135,7 @@ impl MacMenu {
             Some(("Transfers", A::ShowTransfers)),
             Some(("Checksums…", A::Checksums)),
             Some(("Find Duplicates…", A::FindDuplicates)),
+            Some(("What's Using Space…", A::DiskUsage)),
             None,
             Some(("Close Tab", A::CloseTab)),
         ]);

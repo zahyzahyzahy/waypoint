@@ -410,6 +410,7 @@ fn main_menu(ui: &mut Ui, sh: &mut Shared) {
     menu_item(ui, sh, "Compare and sync with the next panel", Action::SyncPanels);
     menu_item(ui, sh, "Checksums", Action::Checksums);
     menu_item(ui, sh, "Find duplicates", Action::FindDuplicates);
+    menu_item(ui, sh, "What's using space", Action::DiskUsage);
     ui.separator();
     menu_item(ui, sh, "New folder", Action::NewFolder);
     menu_item(ui, sh, "New file", Action::NewFile);
