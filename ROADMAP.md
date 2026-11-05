@@ -30,11 +30,20 @@ background thread and only touches what's on screen. Roughly in the order they'd
   compactly in memory and saved compressed, built gently in the background, kept up to date by a folder watcher and
   by re-reading only changed folders at start, with filters for type, ending, size, date, folder and contents, five
   orders, and drives that are away keeping their items. A million names search in well under a tenth of a second.
+- An operation history inside Transfers, kept between runs: search and filters, retry of what's still there, undo
+  that refuses if anything changed since or something new is in the way, and jobs cut off by a crash shown as
+  interrupted with what looks done and a link to clean up unfinished copies.
 
 ## Worth some thought
 
-- **Next, in this order:** a history of operations kept between runs inside Transfers with undo and retry, then richer
-  previews (video, audio, code colours, JSON, CSV and PDF pages).
+- **Next:** richer previews (video, audio, code colours, JSON, CSV and PDF pages).
+- **Operation history, what's left:** Ctrl/Cmd+Z only reaches this run's jobs (older ones are undone from Transfers);
+  there's no redo; deleting for good and emptying the trash can't be undone, and restoring from the trash isn't kept
+  for retrying after a restart; an interrupted duplicate, link, resize or extraction can't tell how far it got, so it's
+  offered again whole; an interrupted copy counts an item as done if something of that name is in the destination;
+  undo after a copy of more than 200 files checks the rest by size and time only, and jobs of more than 20,000 items
+  are listed without what's needed to retry or undo them after a restart; a second Waypoint window lists its own jobs
+  only until it closes.
 - **Search index, what's left:** words inside PDFs and Office files (only plain text and code files are read now);
   low priority on Mac and Linux (only Windows lowers the thread's priority, elsewhere it's paced with short rests);
   at start, a file edited in place in a folder whose own date didn't change is only caught once the watcher sees it
@@ -45,7 +54,6 @@ background thread and only touches what's on screen. Roughly in the order they'd
 
 - **7z archives:** need a 7z library, which would add weight, so they're left out for now.
 - **Making TAR archives:** only ZIPs are made at the moment.
-- **Operation history:** keep the transfer list and its undo steps between runs, with undo for each. Not started.
 - **Known gaps in testing:** a full disk and a network drive dropping out mid-copy can't be made to happen in the
   self-checks; both go through the same error path that's tested (an unreadable file, a destination that isn't a
   folder), but haven't been seen for real. On Windows, hard links in the space map and folder sizes are counted once

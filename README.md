@@ -84,9 +84,18 @@ because it's signed for your own use rather than through an Apple developer acco
   Archives that would unpack to over 1,000 times their size, hold over 200,000 items or need more room than is free are
   refused before anything is written.
   Compress makes ZIPs on every system. Archives are read only; 7z isn't supported.
-- **Transfers:** every copy, move and delete is listed in Transfers (Cmd/Ctrl+Shift+J, or click the progress in the
-  status bar), with progress and speed. Pause, resume or stop the running one, stop waiting ones, and retry what
-  failed or wasn't reached.
+- **Transfers and history:** every copy, move, rename, delete, extraction and sync is listed in Transfers
+  (Cmd/Ctrl+Shift+J, or click the progress in the status bar), with progress and speed. Pause, resume or stop the
+  running one, stop waiting ones, and retry what failed or wasn't reached. The list is kept between runs (the last 500
+  jobs, for 90 days) and can be searched by name or folder and filtered by result and kind. Each entry can be retried,
+  leaving out anything that's no longer there (deleting or binning again asks first), or undone. An undo first checks
+  that everything the job made or moved is still there and unchanged, down to a fingerprint of the bytes, and that
+  nothing new is where an item would go back to; if anything has changed it refuses and says what, and nothing is
+  ever replaced. If Waypoint closes while a job is running, the next start shows it as interrupted, with which items
+  look done on the disk, offers the rest to retry and links to Clean up unfinished copies. Nothing is ever run again
+  by itself. The history is saved as compressed JSON in Waypoint's data folder (names, places, times and messages,
+  never file contents); a file that can't be read is put aside and a new one started. Clear history forgets it all,
+  after asking, without touching any files.
 - **Compare and sync:** "Select what differs from the next panel" compares the contents of files, not just names and
   sizes. Compare and sync (Cmd/Ctrl+Shift+Y) lists every difference between two panels' folders and what it will do:
   left to right, right to left or both ways, optionally moving what's only on the other side to the trash. Nothing
@@ -118,7 +127,7 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Settings:** colour schemes and accent colours, every colour changeable, interface zoom, fonts, sidebar sections,
   and how clicks and typing behave. Open it with the gear at the bottom right, or Cmd/Ctrl+,.
 - **Zoom:** a slider in the status bar whose value can be clicked and typed, pinching, or Cmd/Ctrl with the scroll wheel, from details up to extra large icons.
-- **Undo:** take back the last rename, move or copy.
+- **Undo:** take back the last rename, move or copy, with the same checks as Undo in Transfers.
 - **On a Mac:** the space bar opens Quick Look, there's a proper menu bar, and the look follows the system's light or
   dark and its accent colour. Apps and files show the system's icons. The right-click menu has Open with and its apps,
   Share, Tags and Quick Actions, as in Finder. Finder's keys work, such as Cmd+I, Cmd+Shift+G, Cmd+Shift+H and
