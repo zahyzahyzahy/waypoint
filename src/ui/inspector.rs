@@ -19,6 +19,7 @@ use crate::highlight::{Span, Tok};
 use crate::jsontree;
 use crate::media::MediaInfo;
 use crate::preview::{Details, JsonPreview, PageState, MAX_TEXT_PREVIEW, PREVIEW_SIZE};
+use crate::settings::FONT_SIZE_RANGE;
 use crate::table::{self, Table};
 use crate::theme::{draw_folder, draw_file, rgb, Icon, Palette};
 
@@ -223,9 +224,14 @@ fn what_shows<'a>(entry: &Entry, details: &'a Details, raw: bool) -> Shows<'a> {
     Shows::Nothing
 }
 
+/// The text size someone chose, in whole points from 8 to 32, as the original allows.
+fn text_points(inspector: &Inspector, sh: &Shared) -> i32 {
+    (sh.settings.inspector_font + inspector.font_delta).clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end()).round() as i32
+}
+
 /// The preview's text size in points: the inspector's own size, following the interface zoom.
 fn text_size(ui: &Ui, inspector: &Inspector, sh: &Shared) -> f32 {
-    (sh.settings.inspector_font + inspector.font_delta).clamp(8.0, 32.0) * 4.0 / 3.0 / ui.ctx().zoom_factor() * sh.settings.ui_zoom / 100.0
+    (sh.settings.inspector_font + inspector.font_delta).clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end()) * 4.0 / 3.0 / ui.ctx().zoom_factor() * sh.settings.ui_zoom / 100.0
 }
 
 fn note(ui: &mut Ui, text: &str, color: Color32) {
@@ -252,6 +258,12 @@ fn toolbar(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, shows: &Show
         if is_picture || has_text || tree || matches!(shows, Shows::Table(_)) {
             toggle(ui, sh, Icon::Plus, "Bigger", Action::InspectorBigger, false);
             toggle(ui, sh, Icon::Up, "Smaller", Action::InspectorSmaller, false);
+        }
+        // Text shows its size in points beside the buttons, as the original's footer does
+        // (`0x14009ab90`: "%d", in the range 8 to 32).
+        if has_text || tree {
+            let size = text_points(inspector, sh);
+            ui.label(RichText::new(format!("{size}")).size(11.5).color(p.dim)).on_hover_text("Text size in points, 8 to 32");
         }
         if has_text {
             toggle(ui, sh, Icon::Forward, "Wrap long lines", Action::InspectorWrap, inspector.wrap);

@@ -296,14 +296,21 @@ impl App {
                 let next = if current == InspectorSide::Right { InspectorSide::Below } else { InspectorSide::Right };
                 self.with_inspector(|i| i.side = Some(next));
             }
-            A::InspectorBigger => self.with_inspector(|i| {
-                i.font_delta += 1.0;
-                i.image_scale = stepped_scale(i.image_scale, 0.2);
-            }),
-            A::InspectorSmaller => self.with_inspector(|i| {
-                i.font_delta -= 1.0;
-                i.image_scale = stepped_scale(i.image_scale, -0.2);
-            }),
+            A::InspectorBigger => {
+                // Kept inside 8 to 32 points, so each press does something (`0x14009ab90`).
+                let base = self.sh.settings.inspector_font;
+                self.with_inspector(|i| {
+                    i.font_delta = (i.font_delta + 1.0).min(*FONT_SIZE_RANGE.end() - base);
+                    i.image_scale = stepped_scale(i.image_scale, 0.2);
+                });
+            }
+            A::InspectorSmaller => {
+                let base = self.sh.settings.inspector_font;
+                self.with_inspector(|i| {
+                    i.font_delta = (i.font_delta - 1.0).max(*FONT_SIZE_RANGE.start() - base);
+                    i.image_scale = stepped_scale(i.image_scale, -0.2);
+                });
+            }
             A::InspectorWrap => self.with_inspector(|i| i.wrap = !i.wrap),
             A::InspectorLines => self.with_inspector(|i| i.line_numbers = !i.line_numbers),
             A::InspectorWhitespace => self.with_inspector(|i| i.whitespace = !i.whitespace),
