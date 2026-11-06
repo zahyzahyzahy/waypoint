@@ -139,6 +139,7 @@ impl MacMenu {
             Some(("What's Using Space…", A::DiskUsage)),
             Some(("Search Index…", A::IndexSettings)),
             None,
+            Some(("Pin Tab", A::TogglePinTab)),
             Some(("Close Tab", A::CloseTab)),
         ]);
         let edit = build.submenu("Edit", &[

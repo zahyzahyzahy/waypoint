@@ -87,7 +87,12 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         let galley = text_galley(ui, &label, 12.5, color, rect.width() - 48.0);
         paint_centered_y(ui, rect, rect.left() + 26.0, galley);
 
-        if active || ui.rect_contains_pointer(rect) {
+        let pinned = panel.tabs[index].pinned;
+        if pinned {
+            // A pinned tab shows its pin where the close button would be.
+            let pin = Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(12.0, 12.0));
+            draw_icon(ui.painter(), pin, Icon::Pin, if active { p.accent } else { p.dim });
+        } else if active || ui.rect_contains_pointer(rect) {
             let close_rect = Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(16.0, 16.0));
             let close_tip = tip_for(sh, "Close tab", Action::CloseTab);
             let close = ui.interact(close_rect, gid(("tab-close", panel.id, index)), Sense::click()).on_hover_text(close_tip);
@@ -107,8 +112,9 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         }
         let panel_id = panel.id;
         let tab_tip = if panel.tabs[index].is_virtual() { panel.tabs[index].title() } else { panel.tabs[index].dir.to_string_lossy().into_owned() };
+        let tab_tip = if pinned { format!("{tab_tip}\nPinned: it stays first and isn't closed with other tabs") } else { tab_tip };
         let response = response.on_hover_text(tab_tip);
-        response.context_menu(|ui| tab_menu(ui, sh, panel_id, index));
+        response.context_menu(|ui| tab_menu(ui, sh, panel_id, index, pinned));
     }
 
     let plus = Rect::from_center_size(pos2(start + count as f32 * tab_w + 16.0, (top + full.bottom()) / 2.0), vec2(22.0, 22.0));
@@ -124,7 +130,12 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     }
 }
 
-fn tab_menu(ui: &mut Ui, sh: &mut Shared, panel: u64, index: usize) {
+fn tab_menu(ui: &mut Ui, sh: &mut Shared, panel: u64, index: usize, pinned: bool) {
+    let pin = egui::Button::new(if pinned { "Unpin tab" } else { "Pin tab" }).shortcut_text(sh.keymap.label_for(Action::TogglePinTab));
+    if ui.add(pin).clicked() {
+        sh.requests.push(Request::TabAction(panel, index, Action::TogglePinTab));
+    }
+    ui.separator();
     let items: &[(&str, Action)] = &[
         ("Duplicate tab", Action::DuplicateTab),
         ("Duplicate to a new window", Action::TabToWindow),

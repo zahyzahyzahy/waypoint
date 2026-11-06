@@ -63,6 +63,8 @@ pub struct Pane {
     /// When this folder was opened, for easing it in.
     pub shown_at: Instant,
     pub uid: u64,
+    /// A pinned tab stays at the start and isn't closed along with others.
+    pub pinned: bool,
     pub dir: PathBuf,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
@@ -158,6 +160,7 @@ impl Pane {
     pub fn new(dir: PathBuf, ctx: &egui::Context) -> Pane {
         let mut pane = Pane {
             uid: NEXT_PANE.fetch_add(1, Ordering::Relaxed),
+            pinned: false,
             dir: dir.clone(),
             back: Vec::new(),
             forward: Vec::new(),

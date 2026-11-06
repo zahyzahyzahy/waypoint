@@ -97,6 +97,55 @@ impl Panel {
     pub fn pane_mut(&mut self) -> &mut Pane {
         &mut self.tabs[self.active]
     }
+
+    /// Pinned tabs always come first; this is how many there are.
+    pub fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|tab| tab.pinned).count()
+    }
+
+    /// Pins or unpins a tab. A pinned tab joins the end of the pinned ones, and an unpinned one
+    /// becomes the first of the rest. The same tab stays active. Gives back where it is now.
+    pub fn set_pinned(&mut self, index: usize, on: bool) -> usize {
+        if index >= self.tabs.len() || self.tabs[index].pinned == on {
+            return index;
+        }
+        let active = self.tabs[self.active].uid;
+        let mut tab = self.tabs.remove(index);
+        tab.pinned = on;
+        let at = self.pinned_count();
+        self.tabs.insert(at, tab);
+        self.active = self.tabs.iter().position(|tab| tab.uid == active).unwrap_or(0);
+        at
+    }
+
+    /// Adds a tab at `at`, or later if that's among the pinned ones. Gives back where it went.
+    pub fn insert_tab(&mut self, at: usize, tab: Pane) -> usize {
+        let at = if tab.pinned { at.min(self.pinned_count()) } else { at.max(self.pinned_count()) }.min(self.tabs.len());
+        self.tabs.insert(at, tab);
+        at
+    }
+
+    /// Moves a tab one place along, staying among the pinned tabs or among the rest.
+    pub fn move_tab(&mut self, index: usize, right: bool) -> Option<usize> {
+        let target = if right { index.checked_add(1) } else { index.checked_sub(1) }?;
+        if target >= self.tabs.len() || self.tabs[target].pinned != self.tabs[index].pinned {
+            return None;
+        }
+        self.tabs.swap(index, target);
+        if self.active == index {
+            self.active = target;
+        } else if self.active == target {
+            self.active = index;
+        }
+        Some(target)
+    }
+
+    /// The tabs a bulk close may take, leaving the pinned ones, and how many pinned tabs it spared.
+    pub fn closable(&self, wanted: impl Fn(usize) -> bool) -> (Vec<usize>, usize) {
+        let chosen: Vec<usize> = (0..self.tabs.len()).filter(|&index| wanted(index)).collect();
+        let spared = chosen.iter().filter(|&&index| self.tabs[index].pinned).count();
+        (chosen.into_iter().filter(|&index| !self.tabs[index].pinned).collect(), spared)
+    }
 }
 
 /// How panels are arranged in the window.
@@ -246,6 +295,8 @@ pub enum Modal {
     Organize(Box<crate::ui::organize::OrganizeState>),
     /// Selecting by a pattern such as *.jpg; added to what's selected, or instead of it.
     SelectPattern { text: String, add: bool, fresh: bool },
+    /// Closing a pinned tab asks first. The tab is known by its id, in case others move.
+    ConfirmClosePinned { panel: u64, uid: u64 },
 }
 
 pub struct Toast {
@@ -706,6 +757,7 @@ impl App {
                     tabs: panel.tabs.iter().map(|tab| tab.dir.clone()).collect(),
                     active: panel.active,
                     inspector: panel.inspector.open,
+                    pinned: if panel.pinned_count() > 0 { panel.tabs.iter().map(|tab| tab.pinned).collect() } else { Vec::new() },
                 })
             }
             Node::Split { below, ratio, first, second } => SavedNode::Split {
@@ -1062,7 +1114,20 @@ fn restore_node(node: &SavedNode, panels: &mut Vec<Panel>, sh: &mut Shared, ctx:
         SavedNode::Panel(saved) => {
             let id = sh.take_panel_id();
             let usable = |dir: &&PathBuf| fsextra::is_virtual(dir) || dir.is_dir() || crate::archive::is_archive_file(dir);
-            let mut tabs: Vec<Pane> = saved.tabs.iter().filter(usable).map(|dir| Pane::new(dir.clone(), ctx)).collect();
+            let pinned = |at: usize| saved.pinned.get(at).copied().unwrap_or(false);
+            let mut tabs: Vec<Pane> = saved
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, dir)| usable(dir))
+                .map(|(at, dir)| {
+                    let mut tab = Pane::new(dir.clone(), ctx);
+                    tab.pinned = pinned(at);
+                    tab
+                })
+                .collect();
+            // Pinned tabs come first, whatever the save said.
+            tabs.sort_by_key(|tab| !tab.pinned);
             if tabs.is_empty() {
                 let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));
                 tabs.push(Pane::new(home, ctx));
@@ -1175,6 +1240,58 @@ mod tests {
         assert!(layout.remove(1));
         assert_eq!(leaves(&layout), [3]);
         assert!(!layout.remove(3), "the last panel stays");
+    }
+
+    /// A panel of tabs on one empty folder, named so tests can tell them apart by id.
+    fn panel_of(count: usize) -> (Panel, Vec<u64>) {
+        let ctx = egui::Context::default();
+        let tabs: Vec<Pane> = (0..count).map(|_| Pane::new(std::env::temp_dir(), &ctx)).collect();
+        let ids = tabs.iter().map(|tab| tab.uid).collect();
+        (Panel { id: 1, tabs, active: 0, inspector: Inspector::closed() }, ids)
+    }
+
+    fn order(panel: &Panel) -> Vec<u64> {
+        panel.tabs.iter().map(|tab| tab.uid).collect()
+    }
+
+    #[test]
+    fn pinned_tabs_stay_first_and_keep_their_order() {
+        let (mut panel, ids) = panel_of(4);
+        panel.active = 3;
+        assert_eq!(panel.set_pinned(3, true), 0, "a pinned tab goes to the front");
+        assert_eq!(panel.active, 0, "and stays the active one");
+        assert_eq!(panel.set_pinned(3, true), 1, "the next joins the end of the pinned ones");
+        assert_eq!(order(&panel), [ids[3], ids[2], ids[0], ids[1]]);
+        assert_eq!(panel.pinned_count(), 2);
+
+        assert_eq!(panel.move_tab(1, true), None, "a pinned tab can't move among the others");
+        assert_eq!(panel.move_tab(2, false), None, "nor can another move among the pinned");
+        assert_eq!(panel.move_tab(1, false), Some(0));
+        let at = panel.insert_tab(0, Pane::new(std::env::temp_dir(), &egui::Context::default()));
+        assert_eq!(at, 2, "a new tab never goes among the pinned ones");
+
+        assert_eq!(panel.set_pinned(0, false), 1, "an unpinned tab becomes the first of the rest");
+        assert_eq!(panel.pinned_count(), 1);
+    }
+
+    #[test]
+    fn closing_many_tabs_spares_the_pinned_ones() {
+        let (mut panel, _) = panel_of(4);
+        panel.set_pinned(2, true);
+        let (closing, spared) = panel.closable(|index| index != 1);
+        assert_eq!(closing, [2, 3]);
+        assert_eq!(spared, 1);
+        let (closing, spared) = panel.closable(|_| true);
+        assert_eq!((closing.len(), spared), (3, 1), "even closing everything leaves it");
+    }
+
+    #[test]
+    fn pinned_tabs_are_saved_and_old_layouts_still_load() {
+        let saved = SavedPanel { tabs: vec![PathBuf::from("/a"), PathBuf::from("/b")], active: 0, inspector: false, pinned: vec![true, false] };
+        let back: SavedPanel = ron::from_str(&ron::ser::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.pinned, [true, false]);
+        let old: SavedPanel = ron::from_str("(tabs: [\"/a\"], active: 0, inspector: true)").unwrap();
+        assert!(old.pinned.is_empty(), "a save from before pinning has no pinned tabs");
     }
 
     #[test]

@@ -328,6 +328,9 @@ pub struct SavedPanel {
     pub tabs: Vec<PathBuf>,
     pub active: usize,
     pub inspector: bool,
+    /// Which tabs are pinned, in the same order. Older saves have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<bool>,
 }
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -376,7 +379,7 @@ mod tests {
     /// Everything saved goes through the same text format the app stores it in.
     #[test]
     fn saved_state_comes_back_the_same() {
-        let panel = |dir: &str| SavedNode::Panel(SavedPanel { tabs: vec![PathBuf::from(dir)], active: 0, inspector: true });
+        let panel = |dir: &str| SavedNode::Panel(SavedPanel { tabs: vec![PathBuf::from(dir)], active: 0, inspector: true, pinned: Vec::new() });
         let layout = SavedLayout {
             root: SavedNode::Split { below: true, ratio: 0.25, first: Box::new(panel("/a")), second: Box::new(panel("computer:")) },
             sidebar: false,

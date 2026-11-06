@@ -36,7 +36,7 @@ pub enum Action {
     ShareFiles, NewFolderWithSelection, OpenPrivacySettings, GoHome, GoDesktop, GoDocuments, GoDownloads, GoApplications,
     Undo, CopyName, SelectSameType, ComparePanels, UiZoomIn, UiZoomOut, UiZoomReset,
     ContextMenu, ConnectShare, OpenWith, Properties, QuickLook, Compress, MakeShortcut,
-    Organize, SelectPattern,
+    Organize, SelectPattern, TogglePinTab,
 }
 
 pub struct Command {
@@ -221,6 +221,7 @@ pub const COMMANDS: &[Command] = &[
     g(A::ReopenTab, "Tabs", "Reopen closed tab", "undo", &["Mod+Shift+T"]),
     g(A::SearchTabs, "Tabs", "Search tabs", "find open closed", &["Mod+Shift+A"]),
     c(A::DuplicateTab, "Tabs", "Duplicate tab", "", &[]),
+    c(A::TogglePinTab, "Tabs", "Pin or unpin this tab", "keep stick favourite lock", &[]),
     c(A::TabToWindow, "Tabs", "Duplicate tab to a new window", "", &["Mod+N"]),
     g(A::TabLeft, "Tabs", "Move tab left", "shift", &["Mod+Shift+PageUp"]),
     g(A::TabRight, "Tabs", "Move tab right", "shift", &["Mod+Shift+PageDown"]),

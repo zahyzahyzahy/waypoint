@@ -171,11 +171,13 @@ impl App {
             }
             A::TabLeft | A::TabRight => {
                 let panel = self.panel_mut();
-                let target = if action == A::TabLeft { panel.active.checked_sub(1) } else { Some(panel.active + 1) };
-                if let Some(target) = target.filter(|t| *t < panel.tabs.len()) {
-                    panel.tabs.swap(panel.active, target);
-                    panel.active = target;
-                }
+                let active = panel.active;
+                panel.move_tab(active, action == A::TabRight);
+            }
+            A::TogglePinTab => {
+                let panel = self.panel_mut();
+                let (active, on) = (panel.active, !panel.pane().pinned);
+                panel.set_pinned(active, on);
             }
             A::CloseTab => {
                 let (id, active) = (self.sh.active_panel, self.panel().active);
@@ -198,7 +200,12 @@ impl App {
             }
             A::CloseAllTabs => {
                 let id = self.sh.active_panel;
-                self.close_panel(id);
+                if self.panel().pinned_count() > 0 {
+                    // The pinned tabs keep the panel open.
+                    self.close_tabs_where(id, |_| true);
+                } else {
+                    self.close_panel(id);
+                }
             }
             A::ReopenTab => {
                 if let Some(closed) = self.sh.closed_tabs.pop() {
@@ -1030,8 +1037,8 @@ impl App {
     pub fn add_tab(&mut self, dir: PathBuf, ctx: &egui::Context) {
         self.sh.remember_recent(&dir);
         let panel = self.panel_mut();
-        panel.tabs.insert(panel.active + 1, Pane::new(dir, ctx));
-        panel.active += 1;
+        let at = panel.active + 1;
+        panel.active = panel.insert_tab(at, Pane::new(dir, ctx));
     }
 
     fn open_new_window(&mut self, dir: &Path) {
@@ -1045,7 +1052,18 @@ impl App {
         }
     }
 
+    /// Closes a tab. A pinned one asks first.
     pub fn close_tab(&mut self, panel_id: u64, index: usize) {
+        let at = self.panel_index(panel_id);
+        if let Some(tab) = self.panels[at].tabs.get(index).filter(|tab| tab.pinned) {
+            self.sh.modal = Some(Modal::ConfirmClosePinned { panel: panel_id, uid: tab.uid });
+            return;
+        }
+        self.close_tab_now(panel_id, index);
+    }
+
+    /// Closes a tab, pinned or not.
+    pub fn close_tab_now(&mut self, panel_id: u64, index: usize) {
         let at = self.panel_index(panel_id);
         let only_tab = self.panels[at].tabs.len() == 1;
         if only_tab {
@@ -1063,14 +1081,16 @@ impl App {
         self.sh.closed_tabs.push(ClosedTab { path: closed.dir, at: std::time::Instant::now() });
     }
 
+    /// Closes the tabs chosen, except pinned ones, which are left open and mentioned.
     fn close_tabs_where(&mut self, panel_id: u64, close: impl Fn(usize) -> bool) {
         let at = self.panel_index(panel_id);
         let keep_path = self.panels[at].pane().uid;
+        let (closing, spared) = self.panels[at].closable(close);
         let mut index = 0;
         let panel = &mut self.panels[at];
         let mut closed = Vec::new();
         panel.tabs.retain(|tab| {
-            let remove = close(index);
+            let remove = closing.contains(&index);
             index += 1;
             if remove {
                 closed.push(ClosedTab { path: tab.dir.clone(), at: std::time::Instant::now() });
@@ -1079,6 +1099,10 @@ impl App {
         });
         panel.active = panel.tabs.iter().position(|tab| tab.uid == keep_path).unwrap_or(0);
         self.sh.closed_tabs.extend(closed);
+        if spared > 0 {
+            let what = if spared == 1 { "The pinned tab stays open" } else { "Pinned tabs stay open" };
+            self.sh.say(format!("{what}. Unpin a tab to close it"), false);
+        }
     }
 
     pub fn close_panel(&mut self, panel_id: u64) {
@@ -1677,8 +1701,8 @@ impl App {
                             panel.active = panel.active.min(panel.tabs.len() - 1);
                         }
                         let to = self.panel_index(to_panel);
-                        self.panels[to].tabs.push(tab);
-                        self.panels[to].active = self.panels[to].tabs.len() - 1;
+                        let end = self.panels[to].tabs.len();
+                        self.panels[to].active = self.panels[to].insert_tab(end, tab);
                         self.sh.active_panel = to_panel;
                         if emptied && self.layout.remove(from_panel) {
                             self.panels.retain(|panel| panel.id != from_panel);

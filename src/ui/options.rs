@@ -296,7 +296,43 @@ pub fn select_pattern(app: &mut App, ui: &mut Ui, mut text: String, mut add: boo
     Some(Modal::SelectPattern { text, add, fresh })
 }
 
+/// Closing a pinned tab by itself asks first; closing several at once simply leaves it.
+pub fn confirm_close_pinned(app: &mut App, ui: &mut Ui, panel: u64, uid: u64) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    let p = app.sh.palette;
+    let at = app.panels.iter().position(|candidate| candidate.id == panel)?;
+    let index = app.panels[at].tabs.iter().position(|tab| tab.uid == uid)?;
+    let title = app.panels[at].tabs[index].title();
+    let (escape, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Escape), i.consume_key(Modifiers::NONE, Key::Enter)));
+    let mut decision = if escape { Some(false) } else if enter { Some(true) } else { None };
+    let frame = Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(18));
+    egui::Modal::new(gid("confirm-close-pinned")).frame(frame).show(&ctx, |ui| {
+        ui.set_width(380.0);
+        ui.label(RichText::new("Close this pinned tab?").size(16.0).strong());
+        ui.add_space(4.0);
+        ui.label(format!("\"{title}\" is pinned, so it's kept open unless you close it here."));
+        ui.add_space(8.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Close it").clicked() {
+                decision = Some(true);
+            }
+            if ui.button("Keep it").clicked() {
+                decision = Some(false);
+            }
+        });
+    });
+    match decision {
+        Some(true) => {
+            app.close_tab_now(panel, index);
+            None
+        }
+        Some(false) => None,
+        None => Some(Modal::ConfirmClosePinned { panel, uid }),
+    }
+}
+
 pub fn confirm_delete(
+
 app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option<Modal> {
     let ctx = ui.ctx().clone();
     let p = app.sh.palette;
