@@ -143,3 +143,14 @@ Write down anything that looks wrong, along with what you did just before it.
 - `Mac test report.txt`
 - `Mac test picture.png`
 - Your notes on anything that went wrong
+
+**Search index, history, previews and workspaces**
+- [ ] Settings, Search index: turn it on for your home folder; once it says it's ready, pick "The search index" in the search box's menu and type a name: results appear at once
+- [ ] Add a file in Finder, then search the index for it a few seconds later: it's found
+- [ ] Copy something, quit Waypoint, open it again: the copy is still listed in Transfers (Cmd+Shift+J); Undo on it moves the copy to the Trash
+- [ ] Select a .rs or .py file: the inspector shows coloured code; a .json file shows a tree; a .csv shows a table you can sort by clicking a header
+- [ ] Select an .mp3: its title, artist and cover show; Play plays it
+- [ ] Select a PDF: only the first page shows on a Mac (expected)
+- [ ] Menu, Organize files by rules, pick "Downloads by type" on a test folder: the preview lists where each file goes; Apply moves them; Undo in Transfers puts them back
+- [ ] Right-click a tab, Pin: it moves to the front and survives Close other tabs; it's still pinned after restarting
+- [ ] Save a workspace, change tabs, switch back with Cmd+Alt+W: the tabs come back

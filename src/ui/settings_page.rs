@@ -524,7 +524,8 @@ fn index_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState) {
     }
     ui.label(RichText::new("Keeps the names of everything in the folders you choose, so searching them is instant. It reads the disk gently in the background, follows changes as they happen, and stays on this computer.").size(11.5).color(cx.dim));
     ui.add_space(4.0);
-    let here = Some(app.pane().dir.clone()).filter(|dir| !app.pane().is_virtual() && dir.is_dir());
+    // Whether the folder listed fine is already known, so the disk isn't asked every frame.
+    let here = (!app.pane().is_virtual() && app.pane().error.is_none()).then(|| app.pane().dir.clone());
     let s = &mut app.sh.settings.index;
     let mut on = s.enabled;
     if cx.toggle(ui, "Keep a search index", "Search it from the button at the end of the search box.", &mut on) {
