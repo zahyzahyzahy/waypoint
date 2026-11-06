@@ -1133,6 +1133,16 @@ impl Job {
         self.names.iter().find(|(path, _)| path == source).map(|(_, name)| name.as_str())
     }
 
+    /// Every new name by source, for a job with many, where looking each one up in turn would
+    /// take as long as the job. The first name given for a source counts, as with `wanted_name`.
+    pub fn wanted_names(&self) -> std::collections::HashMap<&Path, &str> {
+        let mut names = std::collections::HashMap::with_capacity(self.names.len());
+        for (path, name) in &self.names {
+            names.entry(path.as_path()).or_insert(name.as_str());
+        }
+        names
+    }
+
     /// A move whose every item stays in its own folder under a new name.
     pub fn renames_in_place(&self) -> bool {
         self.kind == JobKind::Move && !self.names.is_empty() && self.dest.as_deref().is_some_and(|dest| self.sources.iter().all(|source| source.parent() == Some(dest)))
@@ -1826,6 +1836,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             }
         }
     }
+    let wanted = job.wanted_names();
     for (at, source) in job.sources.iter().enumerate() {
         if !left_steps.is_empty() && ends_the_job(first_error.as_deref().unwrap_or_default()) {
             left.extend(job.sources[at..].iter().cloned());
@@ -1849,8 +1860,8 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 let dest = source.parent().unwrap_or(Path::new("."));
                 crate::archive::extract(source, "", dest, run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target))
             }
-            (JobKind::Copy, Some(dest)) => copy_into(source, dest, job.wanted_name(source), &mut run).map(|target| created.push(target)),
-            (JobKind::Move, Some(dest)) => move_into(source, dest, job.wanted_name(source), &mut run).map(|target| match (target, source.parent()) {
+            (JobKind::Copy, Some(dest)) => copy_into(source, dest, wanted.get(source.as_path()).copied(), &mut run).map(|target| created.push(target)),
+            (JobKind::Move, Some(dest)) => move_into(source, dest, wanted.get(source.as_path()).copied(), &mut run).map(|target| match (target, source.parent()) {
                 // Kept its name: it goes back into the folder it came from.
                 (Some(target), Some(parent)) if job.names.is_empty() && target.file_name() == source.file_name() => moved.push((target, parent.to_path_buf())),
                 // Given a new name, or another one because its own was taken where it went: it

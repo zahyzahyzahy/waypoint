@@ -2,20 +2,45 @@
 //! would do to a folder. Nothing is touched until Apply.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align, Button, ComboBox, Frame, Key, Layout, Margin, Modifiers, RichText, ScrollArea, TextEdit, Ui};
 
 use super::gid;
 use crate::app::{App, Modal};
-use crate::organize::{self, FileKind, Plan, Rule, RuleAction};
+use crate::organize::{self, FileKind, Plan, Rule, RuleAction, Scanned};
 
 /// The most rows the preview lists; the summary still counts them all.
 const SHOWN_ROWS: usize = 2000;
 
+/// How long typing has to pause before the folder is read again.
+const SETTLE: Duration = Duration::from_millis(300);
+
 /// What the preview was worked out for, so it's done again whenever any of it changes.
 type PlanKey = (Vec<Rule>, String, bool, bool);
+
+/// What a scan was for: the folder, subfolders too, and hidden files too.
+type ScanKey = (String, bool, bool);
+
+fn scan_key(key: &PlanKey) -> ScanKey {
+    (key.1.trim().to_owned(), key.2, key.3)
+}
+
+/// What the preview's thread sends back: the plan, and the files it read, if it read them.
+struct Worked {
+    scanned: Option<(ScanKey, Arc<Scanned>)>,
+    plan: Result<Plan, String>,
+}
+
+/// A preview being worked out, and the flag that tells it to give up once it's out of date.
+struct Running {
+    key: PlanKey,
+    rx: Receiver<Worked>,
+    stop: Arc<AtomicBool>,
+}
 
 pub struct OrganizeState {
     pub folder: String,
@@ -23,51 +48,101 @@ pub struct OrganizeState {
     /// A rule being edited: its place in the list, or None for a new one, and the changes so far.
     editing: Option<(Option<usize>, Rule)>,
     plan: Option<(PlanKey, Result<Plan, String>)>,
-    running: Option<(PlanKey, Receiver<Result<Plan, String>>)>,
+    running: Option<Running>,
+    /// The files last read, so changing a rule only plans again without reading the folder.
+    scanned: Option<(ScanKey, Arc<Scanned>)>,
+    /// What the window last asked for and since when, so a preview starts once typing pauses.
+    changed: Option<(PlanKey, Instant)>,
     fresh: bool,
 }
 
 impl OrganizeState {
     pub fn new(folder: &Path) -> OrganizeState {
-        OrganizeState { folder: folder.to_string_lossy().into_owned(), subfolders: false, editing: None, plan: None, running: None, fresh: true }
+        OrganizeState { folder: folder.to_string_lossy().into_owned(), subfolders: false, editing: None, plan: None, running: None, scanned: None, changed: None, fresh: true }
     }
 }
 
-/// Works out the preview on its own thread, since it reads the whole folder.
-fn start_plan(key: PlanKey, ctx: &egui::Context) -> Receiver<Result<Plan, String>> {
+impl Drop for OrganizeState {
+    /// A closed window's preview is no use to anyone, so its thread stops reading.
+    fn drop(&mut self) {
+        if let Some(running) = &self.running {
+            running.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Works out the preview on its own thread, since it reads the whole folder, unless the files it
+/// needs were read already.
+fn start_plan(key: PlanKey, scanned: Option<Arc<Scanned>>, ctx: &egui::Context) -> Running {
     let (tx, rx) = std::sync::mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
     let wake = ctx.clone();
+    let (thread_key, thread_stop) = (key.clone(), stop.clone());
     std::thread::spawn(move || {
-        let (rules, folder, subfolders, hidden) = key;
+        let read_for = scan_key(&thread_key);
+        let (rules, folder, subfolders, hidden) = thread_key;
         let folder = PathBuf::from(folder.trim());
-        let outcome = if folder.as_os_str().is_empty() || crate::fsextra::is_virtual(&folder) || !folder.is_dir() {
+        let mut fresh = None;
+        let plan = if folder.as_os_str().is_empty() || crate::fsextra::is_virtual(&folder) || !folder.is_dir() {
             Err("Choose a folder on this computer to organize.".to_owned())
         } else {
-            organize::scan(&folder, subfolders, hidden).map(|files| organize::plan(&rules, &files, &folder, SystemTime::now()))
+            let reused = scanned.is_some();
+            let files = match scanned {
+                Some(files) => Ok(files),
+                None => organize::scan_until(&folder, subfolders, hidden, &thread_stop).map(Arc::new),
+            };
+            files.and_then(|files| {
+                if !reused {
+                    fresh = Some((read_for, files.clone()));
+                }
+                organize::plan_until(&rules, &files.files, &folder, SystemTime::now(), &thread_stop).map(|plan| Plan { partial: files.cut, ..plan })
+            })
         };
-        let _ = tx.send(outcome);
-        wake.request_repaint();
+        if !thread_stop.load(Ordering::Relaxed) {
+            let _ = tx.send(Worked { scanned: fresh, plan });
+            wake.request_repaint();
+        }
     });
-    rx
+    Running { key, rx, stop }
 }
 
 pub fn organize_window(app: &mut App, ui: &mut Ui, mut state: Box<OrganizeState>) -> Option<Modal> {
     let ctx = ui.ctx().clone();
     let p = app.sh.palette;
-    // Enter in a text box only finishes typing there; it applies when no box has the cursor.
-    let typing = ctx.memory(|m| m.focused().is_some());
     let key: PlanKey = (app.sh.settings.organize_rules.clone(), state.folder.clone(), state.subfolders, app.sh.settings.show_hidden);
 
-    if let Some((planned_for, rx)) = &state.running {
-        if let Ok(outcome) = rx.try_recv() {
-            state.plan = Some((planned_for.clone(), outcome));
+    if let Some(running) = &state.running {
+        if let Ok(worked) = running.rx.try_recv() {
+            if worked.scanned.is_some() {
+                state.scanned = worked.scanned;
+            }
+            state.plan = Some((running.key.clone(), worked.plan));
             state.running = None;
         }
     }
     let current = state.plan.as_ref().is_some_and(|(planned_for, _)| *planned_for == key);
-    let waiting = state.running.as_ref().is_some_and(|(planned_for, _)| *planned_for == key);
+    let waiting = state.running.as_ref().is_some_and(|running| running.key == key);
     if !current && !waiting && state.editing.is_none() {
-        state.running = Some((key.clone(), start_plan(key.clone(), &ctx)));
+        let since = match &state.changed {
+            Some((asked, since)) if *asked == key => *since,
+            _ => {
+                let now = Instant::now();
+                state.changed = Some((key.clone(), now));
+                now
+            }
+        };
+        // The first preview starts at once; later ones wait for typing to pause.
+        let first = state.plan.is_none() && state.running.is_none();
+        let wait = SETTLE.saturating_sub(since.elapsed());
+        if first || wait.is_zero() {
+            if let Some(old) = state.running.take() {
+                old.stop.store(true, Ordering::Relaxed);
+            }
+            let read = state.scanned.as_ref().filter(|(read_for, _)| *read_for == scan_key(&key)).map(|(_, files)| files.clone());
+            state.running = Some(start_plan(key.clone(), read, &ctx));
+        } else {
+            ctx.request_repaint_after(wait);
+        }
     }
     if state.running.is_some() {
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -116,12 +191,14 @@ pub fn organize_window(app: &mut App, ui: &mut Ui, mut state: Box<OrganizeState>
                 Some(count) => format!("Apply to {count} {}", if count == 1 { "file" } else { "files" }),
                 None => "Apply".to_owned(),
             };
-            apply |= ui.add_enabled(ready.is_some(), Button::new(label)).on_hover_text("Sends the moves, copies and renames to Transfers (Enter)").clicked();
+            // Only the button applies (clicked, or Enter while it has the focus): a plan can move
+            // thousands of files, so a stray Enter after saving a rule mustn't set it off.
+            apply |= ui.add_enabled(ready.is_some(), Button::new(label)).on_hover_text("Sends the moves, copies and renames to Transfers").clicked();
             close |= ui.button("Close").clicked();
         }));
     });
 
-    let (enter, escape) = ctx.input_mut(|i| (i.key_pressed(Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+    let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     if escape {
         if state.editing.is_some() {
             state.editing = None;
@@ -133,7 +210,7 @@ pub fn organize_window(app: &mut App, ui: &mut Ui, mut state: Box<OrganizeState>
         return None;
     }
     let ready = state.editing.is_none() && state.plan.as_ref().is_some_and(|(planned_for, plan)| *planned_for == key && plan.as_ref().is_ok_and(|plan| !plan.items.is_empty()));
-    if (apply || (enter && !typing)) && ready {
+    if apply && ready {
         if let Some((_, Ok(plan))) = state.plan.take() {
             app.apply_organize(&plan, &ctx);
         }
@@ -348,6 +425,9 @@ fn preview(ui: &mut Ui, p: &crate::theme::Palette, state: &OrganizeState, key: &
     let base = PathBuf::from(state.folder.trim());
     let shown = |path: &Path| path.strip_prefix(&base).map_or_else(|_| path.to_string_lossy().into_owned(), |rest| rest.to_string_lossy().into_owned());
     ui.label(RichText::new(format!("{} of {} files", plan.summary(), plan.files)).strong());
+    if plan.partial {
+        ui.label(RichText::new(format!("The folder holds more than {} files, so only the first {} were looked at. Organize again afterwards for the rest.", organize::MOST_FILES, organize::MOST_FILES)).size(12.0).color(p.danger));
+    }
     let mut notes = Vec::new();
     if plan.collisions() > 0 {
         notes.push(format!("{} would land on a name that's taken, so they get a copy name. Nothing is replaced.", plan.collisions()));
@@ -408,11 +488,22 @@ impl App {
     /// Carries out a plan: makes the folders it needs, then hands it to the transfer queue as
     /// ordinary jobs, which can be watched, stopped and undone in Transfers.
     pub fn apply_organize(&mut self, plan: &Plan, ctx: &egui::Context) {
+        let mut made = 0;
         for folder in organize::folders_to_make(plan) {
+            let new = !folder.exists();
             if let Err(error) = std::fs::create_dir_all(&folder) {
-                self.sh.say(format!("Nothing was changed: {} couldn't be made. {}", folder.display(), crate::fsops::describe_error(&error)), true);
+                let why = crate::fsops::describe_error(&error);
+                // Folders made before it stay, empty, so the message can't say nothing changed.
+                let message = match made {
+                    0 => format!("No files were moved or copied: {} couldn't be made. {why}", folder.display()),
+                    1 => format!("No files were moved or copied: {} couldn't be made. {why} The one new folder made before it is still there, empty.", folder.display()),
+                    n => format!("No files were moved or copied: {} couldn't be made. {why} The {n} new folders made before it are still there, empty.", folder.display()),
+                };
+                self.sh.say(message, true);
+                self.refresh_visible(ctx);
                 return;
             }
+            made += usize::from(new);
         }
         let jobs = organize::jobs(plan);
         let count = plan.items.len();

@@ -3,9 +3,10 @@
 //! and only once the person presses Apply is it turned into ordinary move and copy jobs, which the
 //! Transfers window lists and can undo.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
@@ -283,32 +284,90 @@ pub fn parse_date(text: &str, now: SystemTime) -> Option<SystemTime> {
     let text = text.trim();
     if let Some(days) = text.strip_suffix(['d', 'D']) {
         let days: u64 = days.trim().parse().ok()?;
-        return now.checked_sub(Duration::from_secs(days * 86_400));
+        return now.checked_sub(Duration::from_secs(days.checked_mul(86_400)?));
     }
     let day = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
     let start = Local.from_local_datetime(&day.and_hms_opt(0, 0, 0)?).earliest()?;
     Some(start.into())
 }
 
-/// Two paths name the same place: Windows and Mac disks usually ignore case.
+/// Two paths name the same place, however they're spelled: "./Sorted" and "Sorted", / and \ on
+/// Windows, and any case on Windows and Mac disks, which usually ignore it.
 fn same_place(a: &Path, b: &Path) -> bool {
-    place_key(a) == place_key(b)
+    place_parts(a) == place_parts(b)
 }
 
 fn place_key(path: &Path) -> String {
+    place_parts(path).join("/")
+}
+
+/// A path's parts, with "." left out and the drive or share written one way.
+fn place_parts(path: &Path) -> Vec<String> {
+    let fold = |text: &str| if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text.to_owned() };
     let text = path.to_string_lossy();
-    let text = text.trim_end_matches(['/', '\\']);
-    if cfg!(any(windows, target_os = "macos")) {
-        text.to_lowercase()
-    } else {
-        text.to_owned()
+    // Only a verbatim path keeps / as part of a name; anywhere else on Windows it's a separator.
+    let text = if cfg!(windows) && !text.starts_with(r"\\?\") { text.replace('/', "\\") } else { text.into_owned() };
+    let mut parts = Vec::new();
+    for part in Path::new(&text).components() {
+        match part {
+            Component::CurDir => {}
+            Component::RootDir => parts.push(String::new()),
+            Component::Prefix(prefix) => parts.push(match prefix.kind() {
+                std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => fold(&format!("{}:", letter as char)),
+                std::path::Prefix::UNC(server, share) | std::path::Prefix::VerbatimUNC(server, share) => fold(&format!("//{}/{}", server.to_string_lossy(), share.to_string_lossy())),
+                _ => fold(&prefix.as_os_str().to_string_lossy()),
+            }),
+            Component::ParentDir => parts.push("..".to_owned()),
+            Component::Normal(name) => parts.push(fold(&name.to_string_lossy())),
+        }
     }
+    parts
 }
 
 /// A folder is `folder` itself or somewhere below it.
 fn is_within(path: &Path, folder: &Path) -> bool {
-    let (path, folder) = (place_key(path), place_key(folder));
-    path == folder || path.strip_prefix(&folder).is_some_and(|rest| rest.starts_with(['/', '\\']))
+    place_parts(path).starts_with(&place_parts(folder))
+}
+
+/// Whether a name already reads the way a rename template would write it for some name, as when
+/// "{date:yyyy-MM-dd} {name}.{ext}" has been used on it once, so it isn't renamed again and again.
+fn already_named(template: &str, file: &Facts) -> bool {
+    // A character no name has, standing in for the old name. A template without the old name in
+    // it writes the same name every time, so it needs no help.
+    const MARK: char = '\u{E000}';
+    let ext = file.written_extension();
+    let marked = Facts { name: if ext.is_empty() { MARK.to_string() } else { format!("{MARK}.{ext}") }, ..file.clone() };
+    let Ok(shape) = expand(template.trim(), &marked, false) else { return false };
+    let shape = shape.trim();
+    let pieces: Vec<&str> = shape.split(MARK).collect();
+    if pieces.len() < 2 {
+        return false;
+    }
+    let (first, last) = (pieces[0], pieces[pieces.len() - 1]);
+    let name = file.name.as_str();
+    if name.len() <= first.len() + last.len() || !name.starts_with(first) || !name.ends_with(last) {
+        return false;
+    }
+    // Anything written between two uses of the old name has to be there too, in order.
+    let mut rest = &name[first.len()..name.len() - last.len()];
+    for piece in &pieces[1..pieces.len() - 1] {
+        match rest.find(piece) {
+            Some(at) => rest = &rest[at + piece.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether a file that's there already is an earlier copy of this one: the same size, and
+/// modified at the same time, give or take the two seconds some disks round to.
+fn same_copy(path: &Path, file: &Facts) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    let close = match (meta.modified().ok(), file.modified) {
+        (Some(a), Some(b)) => a.duration_since(b).or_else(|_| b.duration_since(a)).is_ok_and(|gap| gap <= Duration::from_secs(2)),
+        _ => false,
+    };
+    meta.is_file() && meta.len() == file.size && close
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -455,13 +514,36 @@ pub fn folder_for(template: &str, file: &Facts, base: &Path) -> Result<PathBuf, 
 // ------------------------------------------------------------------------------------------------
 // Finding the files
 
-/// The files in a folder, and in its subfolders if asked, never following links. Hidden files are
-/// left out unless asked for, and so are copies Waypoint left unfinished.
+/// The files one look at a folder found.
+#[derive(Clone, Default, Debug)]
+pub struct Scanned {
+    pub files: Vec<Facts>,
+    /// It stopped at [`MOST_FILES`], so there are more files than these.
+    pub cut: bool,
+}
+
+/// The files in a folder, and in its subfolders if asked, never following links.
+#[cfg(test)]
 pub fn scan(dir: &Path, subfolders: bool, hidden: bool) -> Result<Vec<Facts>, String> {
+    scan_until(dir, subfolders, hidden, &AtomicBool::new(false)).map(|scanned| scanned.files)
+}
+
+/// The files in a folder, and in its subfolders if asked, never following links. Hidden files are
+/// left out unless asked for, and so are copies Waypoint left unfinished. Gives up when `stop` is
+/// set, as when the person has typed another folder since.
+pub fn scan_until(dir: &Path, subfolders: bool, hidden: bool, stop: &AtomicBool) -> Result<Scanned, String> {
+    scan_at_most(dir, subfolders, hidden, stop, MOST_FILES)
+}
+
+fn scan_at_most(dir: &Path, subfolders: bool, hidden: bool, stop: &AtomicBool, most: usize) -> Result<Scanned, String> {
     let mut found = Vec::new();
+    let mut cut = false;
     let mut pending = vec![(dir.to_path_buf(), 0usize)];
     let mut first = true;
-    while let Some((folder, depth)) = pending.pop() {
+    'folders: while let Some((folder, depth)) = pending.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.to_owned());
+        }
         let read = match fs::read_dir(&folder) {
             Ok(read) => read,
             Err(error) if first => return Err(fsops::describe_error(&error)),
@@ -483,16 +565,21 @@ pub fn scan(dir: &Path, subfolders: bool, hidden: bool) -> Result<Vec<Facts>, St
             if !meta.is_file() {
                 continue;
             }
+            // One more than it can take: there are more files than it looks at.
+            if found.len() >= most {
+                cut = true;
+                break 'folders;
+            }
             let lower = name.to_lowercase();
             found.push(Facts { path: item.path(), size: meta.len(), modified: meta.modified().ok(), created: meta.created().ok(), kind: fsops::kind_of(&lower, false), name });
-            if found.len() >= MOST_FILES {
-                return Ok(found);
-            }
         }
     }
     found.sort_by(|a, b| fsops::natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
-    Ok(found)
+    Ok(Scanned { files: found, cut })
 }
+
+/// What a scan or plan that was given up on says; nobody sees it, as a newer one replaces it.
+pub const STOPPED: &str = "Stopped";
 
 // ------------------------------------------------------------------------------------------------
 // The plan
@@ -532,6 +619,8 @@ pub struct Plan {
     /// Rules that can't be used as they are, by name, with why.
     pub broken: Vec<(String, String)>,
     pub files: usize,
+    /// The folder held more files than one run looks at, so only some were planned.
+    pub partial: bool,
 }
 
 impl Plan {
@@ -564,7 +653,14 @@ impl Plan {
 /// Works out what the enabled rules would do with these files, in rule order: the first rule
 /// that matches a file decides, and any later ones that match too are noted. A name that's taken,
 /// on the disk or by an earlier file in the plan, gets a copy name instead.
+#[cfg(test)]
 pub fn plan(rules: &[Rule], files: &[Facts], base: &Path, now: SystemTime) -> Plan {
+    plan_until(rules, files, base, now, &AtomicBool::new(false)).unwrap_or_default()
+}
+
+/// The same, giving up when `stop` is set, since looking at every name it would use can take a
+/// while on a slow disk.
+pub fn plan_until(rules: &[Rule], files: &[Facts], base: &Path, now: SystemTime, stop: &AtomicBool) -> Result<Plan, String> {
     let mut plan = Plan { files: files.len(), ..Plan::default() };
     let mut usable = Vec::new();
     for rule in rules.iter().filter(|rule| rule.enabled) {
@@ -578,7 +674,10 @@ pub fn plan(rules: &[Rule], files: &[Facts], base: &Path, now: SystemTime) -> Pl
     }
     let mut claimed: HashSet<String> = HashSet::new();
     let mut folders_seen: HashSet<String> = HashSet::new();
-    for file in files {
+    for (at, file) in files.iter().enumerate() {
+        if at % 256 == 0 && stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.to_owned());
+        }
         let mut matching = usable.iter().filter(|(_, compiled)| compiled.matches(file));
         let Some((rule, _)) = matching.next() else {
             plan.unmatched += 1;
@@ -612,7 +711,9 @@ pub fn plan(rules: &[Rule], files: &[Facts], base: &Path, now: SystemTime) -> Pl
             continue;
         }
         let wanted = folder.join(&name);
-        if same_place(&wanted, &file.path) {
+        // Already where the rule puts it, under its name or one the rule gave it on an earlier run.
+        let in_its_folder = file.path.parent().is_some_and(|parent| same_place(parent, &folder));
+        if same_place(&wanted, &file.path) || (in_its_folder && already_named(&rule.rename, file)) {
             plan.in_place += 1;
             continue;
         }
@@ -624,21 +725,44 @@ pub fn plan(rules: &[Rule], files: &[Facts], base: &Path, now: SystemTime) -> Pl
             continue;
         }
         // Copying a folder's own files into a folder inside it is fine; a file can't go into itself.
-        let taken = |path: &Path, claimed: &HashSet<String>| claimed.contains(&place_key(path)) || exists(path);
+        // The file's own place is never taken by the file itself.
+        let taken = |path: &Path, claimed: &HashSet<String>| claimed.contains(&place_key(path)) || (exists(path) && !same_place(path, &file.path));
+        // A copy rule that ran before left a copy that's still the same; it needn't be made again.
+        let copied_before = |path: &Path| rule.action == RuleAction::Copy && same_copy(path, file);
         let mut target = wanted.clone();
         let collision = taken(&target, &claimed);
+        if collision && copied_before(&target) {
+            plan.in_place += 1;
+            continue;
+        }
         if collision {
             let (stem, extension) = match fsops::extension_of(&name) {
                 Some(ext) => (name[..name.len() - ext.len() - 1].to_owned(), format!(".{ext}")),
                 None => (name.clone(), String::new()),
             };
-            let free = (0..=fsops::MOST_COPY_NAMES).map(|attempt| folder.join(fsops::copy_name(&stem, &extension, attempt))).find(|candidate| !taken(candidate, &claimed));
+            let mut done = false;
+            let free = (0..=fsops::MOST_COPY_NAMES).map(|attempt| folder.join(fsops::copy_name(&stem, &extension, attempt))).find(|candidate| {
+                if !taken(candidate, &claimed) {
+                    return true;
+                }
+                done = copied_before(candidate);
+                done
+            });
             match free {
+                _ if done => {
+                    plan.in_place += 1;
+                    continue;
+                }
                 Some(free) => target = free,
                 None => {
                     skip(&mut plan, format!("Every copy name for \"{name}\" is taken."));
                     continue;
                 }
+            }
+            // A copy name can turn out to be the one it already has.
+            if same_place(&target, &file.path) {
+                plan.in_place += 1;
+                continue;
             }
         }
         claimed.insert(place_key(&target));
@@ -646,7 +770,7 @@ pub fn plan(rules: &[Rule], files: &[Facts], base: &Path, now: SystemTime) -> Pl
         let new_folder = new_folder && folders_seen.insert(place_key(&folder));
         plan.items.push(Planned { source: file.path.clone(), rule: rule.name.clone(), action: rule.action, target, collision, also, new_folder });
     }
-    plan
+    Ok(plan)
 }
 
 /// The folders to make before the jobs run, in order, parents first.
@@ -661,32 +785,34 @@ pub fn folders_to_make(plan: &Plan) -> Vec<PathBuf> {
 /// it was planned to get. Renames are moves within the same folder.
 pub fn jobs(plan: &Plan) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
+    // Which job goes to each folder, and which of its sources keep their own names, looked up
+    // rather than searched for, as a plan can hold tens of thousands of files.
+    let mut job_for: HashMap<(bool, PathBuf), usize> = HashMap::new();
+    let mut keeps_name: Vec<Vec<PathBuf>> = Vec::new();
     for item in &plan.items {
         let (Some(dest), Some(name)) = (item.target.parent(), item.target.file_name()) else { continue };
         let kind = if item.action == RuleAction::Copy { JobKind::Copy } else { JobKind::Move };
-        let job = match jobs.iter_mut().find(|job| job.kind == kind && job.dest.as_deref() == Some(dest)) {
-            Some(job) => job,
-            None => {
-                jobs.push(Job::new(kind, Vec::new(), Some(dest.to_path_buf())));
-                jobs.last_mut().expect("just added")
-            }
-        };
+        let at = *job_for.entry((kind == JobKind::Copy, dest.to_path_buf())).or_insert_with(|| {
+            jobs.push(Job::new(kind, Vec::new(), Some(dest.to_path_buf())));
+            keeps_name.push(Vec::new());
+            jobs.len() - 1
+        });
+        let job = &mut jobs[at];
         job.sources.push(item.source.clone());
         let name = name.to_string_lossy().into_owned();
         if item.source.file_name().is_none_or(|own| own.to_string_lossy() != name) {
             job.names.push((item.source.clone(), name));
+        } else {
+            keeps_name[at].push(item.source.clone());
         }
     }
     // A job with no new names still undoes by moving back; giving it every name keeps undo exact.
-    for job in &mut jobs {
+    for (job, keeping) in jobs.iter_mut().zip(keeps_name) {
         if job.kind == JobKind::Move && !job.names.is_empty() {
-            let missing: Vec<(PathBuf, String)> = job
-                .sources
-                .iter()
-                .filter(|source| job.wanted_name(source).is_none())
-                .filter_map(|source| Some((source.clone(), source.file_name()?.to_string_lossy().into_owned())))
-                .collect();
-            job.names.extend(missing);
+            job.names.extend(keeping.into_iter().filter_map(|source| {
+                let name = source.file_name()?.to_string_lossy().into_owned();
+                Some((source, name))
+            }));
         }
     }
     jobs
@@ -854,6 +980,139 @@ mod tests {
         let plan = super::plan(&rules, &files, &sandbox.0, SystemTime::now());
         assert!(plan.items.is_empty());
         assert_eq!(plan.skipped.len(), 2);
+    }
+
+    #[test]
+    fn sorted_files_stay_put_however_the_folder_is_written() {
+        let sandbox = Sandbox::new("spelling");
+        sandbox.file("Sorted/a.txt", "x");
+        sandbox.file("top.txt", "y");
+        let files = scan(&sandbox.0.join("Sorted"), false, false).unwrap();
+        let base = sandbox.0.to_string_lossy().into_owned();
+        let mut spellings = vec!["./Sorted".to_owned(), "Sorted/".to_owned(), "./Sorted/.".to_owned(), format!("{base}/Sorted")];
+        if cfg!(any(windows, target_os = "macos")) {
+            spellings.push("sorted".to_owned());
+        }
+        if cfg!(windows) {
+            spellings.push(format!("{}\\.\\SORTED\\", base.replace('\\', "/")));
+        }
+        for folder in spellings {
+            let plan = plan(&[Rule { folder: folder.clone(), ..rule("sorted") }], &files, &sandbox.0, SystemTime::now());
+            assert!(plan.items.is_empty(), "{folder}: {:?}", plan.items);
+            assert_eq!(plan.in_place, 1, "{folder}");
+        }
+        // "." is the folder being organized itself.
+        let top = scan(&sandbox.0, false, false).unwrap();
+        let plan = plan(&[Rule { folder: ".".into(), ..rule("here") }], &top, &sandbox.0, SystemTime::now());
+        assert!(plan.items.is_empty() && plan.in_place == 1, "{plan:?}");
+    }
+
+    #[test]
+    fn a_rename_already_made_isnt_made_again() {
+        let sandbox = Sandbox::new("rename-again");
+        let at = |name: &str| sandbox.0.join(name).to_string_lossy().into_owned();
+        let preset = presets().into_iter().find(|rule| rule.action == RuleAction::Rename).unwrap();
+        let first = plan(std::slice::from_ref(&preset), &[facts(&at("a.jpg"), 1, "2026-01-01")], &sandbox.0, SystemTime::now());
+        assert_eq!(first.items[0].target, sandbox.0.join("2026-01-01 a.jpg"));
+        let again = plan(std::slice::from_ref(&preset), &[facts(&at("2026-01-01 a.jpg"), 1, "2026-01-01")], &sandbox.0, SystemTime::now());
+        assert!(again.items.is_empty(), "{:?}", again.items);
+        assert_eq!(again.in_place, 1);
+        // A different date is a different name, so that one is still renamed.
+        let other = plan(std::slice::from_ref(&preset), &[facts(&at("2025-05-05 b.jpg"), 1, "2026-01-01")], &sandbox.0, SystemTime::now());
+        assert_eq!(other.items[0].target, sandbox.0.join("2026-01-01 2025-05-05 b.jpg"));
+        // The same with a move that renames as it goes: once in its folder under its new name, done.
+        let moving = Rule { folder: "Pictures".into(), rename: "Trip - {name}.{ext}".into(), ..rule("trip") };
+        sandbox.file("Pictures/Trip - a.jpg", "x");
+        let plan = plan(&[moving], &[facts(&at("Pictures/Trip - a.jpg"), 1, "2026-01-01")], &sandbox.0, SystemTime::now());
+        assert!(plan.items.is_empty() && plan.in_place == 1, "{plan:?}");
+    }
+
+    #[test]
+    fn a_copy_made_before_isnt_made_again() {
+        let sandbox = Sandbox::new("copy-again");
+        let song = sandbox.file("song.mp3", "music");
+        let backup = sandbox.file("Backup/song.mp3", "music");
+        let when = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        for path in [&song, &backup] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+        }
+        let rules = vec![Rule { action: RuleAction::Copy, kind: Some(FileKind::Music), folder: "Backup".into(), ..rule("music") }];
+        let files = scan(&sandbox.0, true, false).unwrap();
+        let plan = plan(&rules, &files, &sandbox.0, SystemTime::now());
+        assert!(plan.items.is_empty(), "{:?}", plan.items);
+        assert_eq!(plan.in_place, 2, "the original is copied already, and the copy is where it belongs");
+        // An earlier copy under a copy name counts too.
+        fs::rename(&backup, sandbox.0.join("Backup").join(fsops::copy_name("song", ".mp3", 0))).unwrap();
+        sandbox.file("Backup/song.mp3", "a different song");
+        let files = scan(&sandbox.0, false, false).unwrap();
+        let again = super::plan(&rules, &files, &sandbox.0, SystemTime::now());
+        assert!(again.items.is_empty(), "{:?}", again.items);
+        // A changed original is copied again, under a free name.
+        fs::write(&song, "music, remastered").unwrap();
+        let files = scan(&sandbox.0, false, false).unwrap();
+        let changed = super::plan(&rules, &files, &sandbox.0, SystemTime::now());
+        assert_eq!(changed.items.len(), 1);
+        assert_eq!(changed.items[0].target, sandbox.0.join("Backup").join(fsops::copy_name("song", ".mp3", 1)));
+    }
+
+    #[test]
+    fn huge_day_counts_and_slashes_in_folders_are_handled() {
+        let now = SystemTime::now();
+        assert_eq!(parse_date("300000000000000d", now), None);
+        assert_eq!(parse_date("18446744073709551615d", now), None);
+        let rule = Rule { modified_before: "300000000000000d".into(), ..rule("huge") };
+        assert!(rule.problem(now).is_some(), "said to be wrong, not a panic");
+        assert!(is_within(Path::new("/in/sub/./deeper"), Path::new("/in/sub/")));
+        assert!(!is_within(Path::new("/in/subway"), Path::new("/in/sub")));
+        if cfg!(windows) {
+            assert!(is_within(Path::new(r"C:\In\Sub\deeper"), Path::new("c:/in/sub")));
+            assert!(same_place(Path::new(r"\\?\C:\in\a.txt"), Path::new("C:/in/a.txt")));
+        }
+    }
+
+    #[test]
+    fn a_scan_cut_short_says_so_and_is_still_in_order() {
+        let sandbox = Sandbox::new("cut");
+        for name in ["e.txt", "b.txt", "d.txt", "a.txt", "c.txt"] {
+            sandbox.file(name, "x");
+        }
+        let cut = scan_at_most(&sandbox.0, false, false, &AtomicBool::new(false), 3).unwrap();
+        assert!(cut.cut);
+        assert_eq!(cut.files.len(), 3);
+        let names: Vec<&str> = cut.files.iter().map(|file| file.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        let whole = scan_at_most(&sandbox.0, false, false, &AtomicBool::new(false), 5).unwrap();
+        assert!(!whole.cut && whole.files.len() == 5);
+        assert!(scan_until(&sandbox.0, false, false, &AtomicBool::new(true)).is_err(), "a stopped scan gives up");
+    }
+
+    #[test]
+    fn a_big_plan_becomes_jobs_quickly_with_every_name_kept() {
+        let base = PathBuf::from("/in");
+        let items: Vec<Planned> = (0..30_000)
+            .map(|n| Planned {
+                source: base.join(format!("{n}.txt")),
+                rule: "r".into(),
+                action: RuleAction::Move,
+                target: base.join("Out").join(if n % 2 == 0 { format!("{n}.txt") } else { format!("renamed {n}.txt") }),
+                collision: false,
+                also: Vec::new(),
+                new_folder: false,
+            })
+            .collect();
+        let plan = Plan { items, ..Plan::default() };
+        let started = std::time::Instant::now();
+        let jobs = jobs(&plan);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(job.sources.len(), 30_000);
+        assert_eq!(job.names.len(), 30_000, "names for every source, so undo is exact");
+        let names = job.wanted_names();
+        assert_eq!(names.get(base.join("1.txt").as_path()), Some(&"renamed 1.txt"));
+        assert_eq!(names.get(base.join("2.txt").as_path()), Some(&"2.txt"));
     }
 
     #[test]
