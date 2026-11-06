@@ -232,9 +232,21 @@ pub fn create_shortcut(_target: &Path, _at: &Path) -> Result<(), String> {
     Err("Shortcuts of this kind are only made on Windows.".to_owned())
 }
 
-/// Draws a PDF's first page, from a background thread. Windows has this built in.
-#[cfg(windows)]
+/// A page of a PDF drawn as a picture, and how many pages there are, if that's known.
+pub struct PdfPage {
+    pub image: image::DynamicImage,
+    pub pages: Option<usize>,
+}
+
+/// Draws a PDF's first page, for thumbnails.
 pub fn pdf_first_page(path: &Path, size: u32) -> Option<image::DynamicImage> {
+    pdf_page(path, 0, size).map(|page| page.image)
+}
+
+/// Draws one page of a PDF, from a background thread, so its longer side is `size` pixels.
+/// Windows has this built in, and can draw any page.
+#[cfg(windows)]
+pub fn pdf_page(path: &Path, index: usize, size: u32) -> Option<PdfPage> {
     use windows::core::HSTRING;
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -244,10 +256,14 @@ pub fn pdf_first_page(path: &Path, size: u32) -> Option<image::DynamicImage> {
     let full = std::path::absolute(path).ok()?;
     // Fails harmlessly on a thread where it's already been started.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let render = || -> windows::core::Result<Vec<u8>> {
+    let render = || -> windows::core::Result<Option<(Vec<u8>, usize)>> {
         let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(full.as_os_str()))?.join()?;
         let document = PdfDocument::LoadFromFileAsync(&file)?.join()?;
-        let page = document.GetPage(0)?;
+        let pages = document.PageCount()? as usize;
+        if index >= pages {
+            return Ok(None);
+        }
+        let page = document.GetPage(index as u32)?;
         let shape = page.Size()?;
         let options = PdfPageRenderOptions::new()?;
         if shape.Width >= shape.Height {
@@ -262,20 +278,36 @@ pub fn pdf_first_page(path: &Path, size: u32) -> Option<image::DynamicImage> {
         reader.LoadAsync(length)?.join()?;
         let mut bytes = vec![0u8; length as usize];
         reader.ReadBytes(&mut bytes)?;
-        Ok(bytes)
+        Ok(Some((bytes, pages)))
     };
-    image::load_from_memory(&render().ok()?).ok()
+    let (bytes, pages) = render().ok()??;
+    Some(PdfPage { image: image::load_from_memory(&bytes).ok()?, pages: Some(pages) })
 }
 
-/// Draws a PDF's first page, from a background thread, with the Mac's own thumbnail maker.
+/// On a Mac only the first page can be drawn: the system's thumbnail maker draws nothing else,
+/// and drawing other pages would need PDFKit, which Waypoint doesn't link to.
 #[cfg(target_os = "macos")]
-pub fn pdf_first_page(path: &Path, size: u32) -> Option<image::DynamicImage> {
+pub fn pdf_page(path: &Path, index: usize, size: u32) -> Option<PdfPage> {
+    if index > 0 {
+        return None;
+    }
+    quicklook_thumbnail(path, size).map(|image| PdfPage { image, pages: None })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn pdf_page(_path: &Path, _index: usize, _size: u32) -> Option<PdfPage> {
+    None
+}
+
+/// Asks the Mac's own thumbnail maker for a picture of a file. It runs as a separate program that
+/// only reads the file, and is stopped if it takes too long.
+#[cfg(target_os = "macos")]
+fn quicklook_thumbnail(path: &Path, size: u32) -> Option<image::DynamicImage> {
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{Duration, Instant};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    const GIVE_UP: Duration = Duration::from_secs(15);
 
+    let name = path.file_name()?.to_string_lossy().into_owned();
     let folder = std::env::temp_dir().join(format!("waypoint-thumbs-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&folder).ok()?;
     let size_text = size.to_string();
@@ -287,30 +319,182 @@ pub fn pdf_first_page(path: &Path, size: u32) -> Option<image::DynamicImage> {
         .stderr(Stdio::null())
         .spawn();
     let mut made = None;
-    if let Ok(mut child) = child {
-        let started = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if started.elapsed() > GIVE_UP => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
-            }
-        }
+    if let Ok(child) = child {
+        wait_or_stop(child, 15);
         // It names the picture after the file, with .png on the end.
-        let picture = folder.join(format!("{}.png", path.file_name()?.to_string_lossy()));
-        made = image::open(picture).ok();
+        made = image::open(folder.join(format!("{name}.png"))).ok();
     }
     let _ = std::fs::remove_dir_all(&folder);
     made
 }
 
+/// Waits for a helper program, stopping it after `seconds`. Returns its output if it finished.
+#[cfg(target_os = "macos")]
+fn wait_or_stop(mut child: std::process::Child, seconds: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() > Duration::from_secs(seconds) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+    let mut output = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut output);
+    }
+    Some(output)
+}
+
+/// A picture of a file from the system's thumbnail store (Windows) or thumbnail maker (Mac), for
+/// videos and anything else the system knows how to picture. `None` if it has no picture for it.
+#[cfg(windows)]
+pub fn system_thumbnail(path: &Path, size: u32) -> Option<image::DynamicImage> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY};
+
+    let full = std::path::absolute(path).ok()?;
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(&HSTRING::from(full.as_os_str()), None) }.ok()?;
+    let side = size.clamp(16, 1024) as i32;
+    // Only a real thumbnail: without this, Windows would hand back the file's icon instead.
+    let bitmap = unsafe { factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK) }.ok()?;
+    let mut shape = BITMAP::default();
+    let described = unsafe { GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some(std::ptr::from_mut(&mut shape).cast())) };
+    let (width, height) = (shape.bmWidth, shape.bmHeight.abs());
+    let mut pixels = Vec::new();
+    if described > 0 && (1..=4096).contains(&width) && (1..=4096).contains(&height) {
+        let mut header = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                // Negative means the rows come top first.
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        pixels = vec![0u8; width as usize * height as usize * 4];
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let rows = unsafe { GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &mut header, DIB_RGB_COLORS) };
+        let _ = unsafe { DeleteDC(dc) };
+        if rows != height {
+            pixels.clear();
+        }
+    }
+    let _ = unsafe { DeleteObject(bitmap.into()) };
+    if pixels.is_empty() {
+        return None;
+    }
+    // The bitmap is blue, green, red, alpha. Some thumbnails leave alpha at zero throughout.
+    let opaque = pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        if opaque {
+            pixel[3] = 255;
+        }
+    }
+    image::RgbaImage::from_raw(width as u32, height as u32, pixels).map(image::DynamicImage::ImageRgba8)
+}
+
+#[cfg(target_os = "macos")]
+pub fn system_thumbnail(path: &Path, size: u32) -> Option<image::DynamicImage> {
+    quicklook_thumbnail(path, size)
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn pdf_first_page(_path: &Path, _size: u32) -> Option<image::DynamicImage> {
+pub fn system_thumbnail(_path: &Path, _size: u32) -> Option<image::DynamicImage> {
+    None
+}
+
+/// What the system's own file properties say about a sound or video: its length, picture size
+/// and sound format. Used for formats Waypoint doesn't read itself, such as MKV, AVI and WMA.
+#[cfg(windows)]
+pub fn media_properties(path: &Path) -> Option<crate::media::MediaInfo> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_Audio_ChannelCount, PKEY_Audio_EncodingBitrate, PKEY_Audio_SampleRate, PKEY_Media_Duration, PKEY_Video_FrameHeight,
+        PKEY_Video_FrameRate, PKEY_Video_FrameWidth, PKEY_Video_TotalBitrate,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt64};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_DEFAULT};
+
+    let full = std::path::absolute(path).ok()?;
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreFromParsingName(&HSTRING::from(full.as_os_str()), None, GPS_DEFAULT) }.ok()?;
+    let number = |key: &PROPERTYKEY| -> Option<u64> {
+        let mut value = unsafe { store.GetValue(key) }.ok()?;
+        let read = unsafe { PropVariantToUInt64(&value) }.ok();
+        let _ = unsafe { PropVariantClear(&mut value) };
+        read.filter(|&n| n > 0)
+    };
+    let small = |key: &PROPERTYKEY| number(key).and_then(|n| u32::try_from(n).ok());
+    let bitrate = small(&PKEY_Video_TotalBitrate).or_else(|| small(&PKEY_Audio_EncodingBitrate));
+    let info = crate::media::MediaInfo {
+        // In units of 100 nanoseconds.
+        duration: number(&PKEY_Media_Duration).map(|ticks| ticks as f64 / 10_000_000.0),
+        width: small(&PKEY_Video_FrameWidth),
+        height: small(&PKEY_Video_FrameHeight),
+        // In frames per thousand seconds.
+        frame_rate: small(&PKEY_Video_FrameRate).map(|rate| f64::from(rate) / 1000.0),
+        sample_rate: small(&PKEY_Audio_SampleRate),
+        channels: small(&PKEY_Audio_ChannelCount).and_then(|n| u16::try_from(n).ok()),
+        bitrate: bitrate.map(|bps| bps / 1000),
+        ..Default::default()
+    };
+    Some(info)
+}
+
+/// What Spotlight knows about a sound or video, from the `mdls` tool, which only reads its index.
+#[cfg(target_os = "macos")]
+pub fn media_properties(path: &Path) -> Option<crate::media::MediaInfo> {
+    use std::process::{Command, Stdio};
+    let child = Command::new("/usr/bin/mdls")
+        .args(["-name", "kMDItemDurationSeconds", "-name", "kMDItemPixelWidth", "-name", "kMDItemPixelHeight"])
+        .args(["-name", "kMDItemAudioSampleRate", "-name", "kMDItemAudioChannelCount", "-name", "kMDItemTotalBitRate"])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = String::from_utf8(wait_or_stop(child, 5)?).ok()?;
+    let mut info = crate::media::MediaInfo::default();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let Ok(value) = value.trim().parse::<f64>() else { continue };
+        if !value.is_finite() || value <= 0.0 {
+            continue;
+        }
+        match key.trim() {
+            "kMDItemDurationSeconds" => info.duration = Some(value),
+            "kMDItemPixelWidth" => info.width = Some(value as u32),
+            "kMDItemPixelHeight" => info.height = Some(value as u32),
+            "kMDItemAudioSampleRate" => info.sample_rate = Some(value as u32),
+            "kMDItemAudioChannelCount" => info.channels = Some(value as u16),
+            "kMDItemTotalBitRate" => info.bitrate = Some((value / 1000.0) as u32),
+            _ => {}
+        }
+    }
+    Some(info)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn media_properties(_path: &Path) -> Option<crate::media::MediaInfo> {
     None
 }
 
@@ -355,4 +539,24 @@ pub fn compress(paths: &[PathBuf], directory: &Path) -> Result<String, String> {
 pub fn compress(paths: &[PathBuf], directory: &Path) -> Result<String, String> {
     let made = crate::archive::create_zip(paths, directory, &std::sync::atomic::AtomicBool::new(false))?;
     Ok(format!("Made {}", made.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+#[cfg(test)]
+mod tests {
+    /// The system's thumbnails come back as pictures of a sensible size, or not at all.
+    #[test]
+    fn system_thumbnails_are_bounded() {
+        let folder = std::env::temp_dir().join(format!("waypoint-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let picture = folder.join("red.png");
+        image::RgbaImage::from_pixel(300, 200, image::Rgba([200, 30, 30, 255])).save(&picture).unwrap();
+        if let Some(thumbnail) = super::system_thumbnail(&picture, 128) {
+            println!("thumbnail {}x{}", thumbnail.width(), thumbnail.height());
+            assert!(thumbnail.width() > 0 && thumbnail.width() <= 4096 && thumbnail.height() <= 4096);
+        }
+        assert!(super::system_thumbnail(&folder.join("missing.mp4"), 128).is_none());
+        assert!(super::pdf_page(&folder.join("missing.pdf"), 0, 64).is_none());
+        let _ = super::media_properties(&picture);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }
