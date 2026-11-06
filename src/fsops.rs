@@ -1097,7 +1097,9 @@ pub struct Job {
     pub names: Vec<(PathBuf, String)>,
     /// For a delete: how each item looked before it was deleted, or when the job ended for what's
     /// left, so retrying never deletes something new that has taken an item's place.
-    pub before: Vec<(PathBuf, Snapshot)>,
+    /// Each with what the disk calls that file or folder, where it says, so one put in its place
+    /// with the same size and time is still told apart.
+    pub before: Vec<(PathBuf, Snapshot, Option<FileId>)>,
     /// Set when this runs again what's left of another job, by that job's id. What it works on is
     /// checked again when it starts, on the worker's thread. Not saved.
     pub retry_of: Option<u64>,
@@ -1117,12 +1119,12 @@ impl Job {
     /// items it no longer works on. Reads the disk.
     pub fn note_how_they_look(&mut self) {
         let sources: std::collections::HashSet<&PathBuf> = self.sources.iter().collect();
-        self.before.retain(|(path, _)| sources.contains(path));
-        let known: std::collections::HashSet<PathBuf> = self.before.iter().map(|(path, _)| path.clone()).collect();
+        self.before.retain(|(path, _, _)| sources.contains(path));
+        let known: std::collections::HashSet<PathBuf> = self.before.iter().map(|(path, _, _)| path.clone()).collect();
         for source in &self.sources {
             if !known.contains(source) {
                 if let Some(shot) = snapshot_with(source, false) {
-                    self.before.push((source.clone(), shot));
+                    self.before.push((source.clone(), shot, identity_of(source)));
                 }
             }
         }
@@ -1189,6 +1191,9 @@ pub struct JobResult {
     pub stopped: bool,
     /// What failed or wasn't reached, so it can be tried again.
     pub left: Vec<PathBuf>,
+    /// Those of `left` it got to and failed with, or was stopped part way through, which may
+    /// have been partly done. The rest of `left` it never touched.
+    pub tried: Vec<PathBuf>,
     pub left_steps: Vec<SyncStep>,
     /// Every problem, each with what it happened to, up to `MOST_FAILURES`.
     pub failures: Vec<String>,
@@ -1516,9 +1521,12 @@ impl Worker {
                 let anything_left = !result.left.is_empty() || !result.left_steps.is_empty();
                 let retry = anything_left.then(|| {
                     let mut left = Job { sources: result.left.clone(), steps: result.left_steps.clone(), ..job.clone() };
-                    // What's left of a delete is checked against how it looks now it has ended.
+                    // What's left of a delete keeps the look noted before it began, so anything
+                    // changed by someone else meanwhile is still refused. Only what this job
+                    // got to, and may have partly deleted, is noted again as it is now.
                     if left.kind == JobKind::Delete {
-                        left.before.clear();
+                        let tried: std::collections::HashSet<&PathBuf> = result.tried.iter().collect();
+                        left.before.retain(|(path, _, _)| !tried.contains(path));
                         left.note_how_they_look();
                     }
                     left
@@ -1769,6 +1777,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     shared.lock().unwrap().total = total;
     let mut run = Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable: job.kind == JobKind::Move };
     let mut left = Vec::new();
+    let mut tried = Vec::new();
     let mut left_steps = Vec::new();
 
     let mut errors = 0;
@@ -1903,10 +1912,14 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         match outcome {
             Ok(()) => finished += 1,
             // Stopped part way: not a failure, but still to do.
-            Err(_) if run.stopped() => left.push(source.clone()),
+            Err(_) if run.stopped() => {
+                left.push(source.clone());
+                tried.push(source.clone());
+            }
             Err(message) => {
                 errors += 1;
                 left.push(source.clone());
+                tried.push(source.clone());
                 let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
                 let line = format!("{name}: {message}");
                 if failures.len() < MOST_FAILURES {
@@ -1973,7 +1986,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     } else {
         None
     };
-    JobResult { id: 0, message, errors, undo, stopped: cancelled, left, left_steps, failures }
+    JobResult { id: 0, message, errors, undo, stopped: cancelled, left, tried, left_steps, failures }
 }
 
 /// "2 items moved back", and so on.
@@ -2074,6 +2087,15 @@ pub(crate) fn place_or_recase(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     crate::fsguard::place_new(from, to)
+}
+
+/// What the disk calls a file or folder, not following a link, where it says: two with the
+/// same size and time are still told apart.
+/// What the disk calls a file: its drive and its number there.
+pub type FileId = (u64, u64);
+
+pub(crate) fn identity_of(path: &Path) -> Option<FileId> {
+    fs::symlink_metadata(path).ok().and_then(|meta| crate::fsguard::identity(path, &meta))
 }
 
 /// Removes what has just been copied elsewhere, but only if it still looks as it did before the

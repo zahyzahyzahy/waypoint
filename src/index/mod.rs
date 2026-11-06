@@ -115,6 +115,19 @@ pub struct IndexService {
     status: Arc<Mutex<Status>>,
     commands: Sender<Command>,
     finished: Option<Receiver<()>>,
+    /// Set by `turn_off`: the thread never saves again, so it can't bring back a saved index the
+    /// person has deleted since, or put an old one over a newer index's.
+    retired: Arc<AtomicBool>,
+}
+
+/// Held while the index is written to its file or that file is deleted, so a save already under
+/// way when the index is turned off finishes before anything else touches the file.
+static SAVING: Mutex<()> = Mutex::new(());
+
+/// Deletes the saved index, waiting for any save under way to finish first.
+pub fn delete_saved(file: &Path) -> std::io::Result<()> {
+    let _saving = SAVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::fs::remove_file(file)
 }
 
 /// What a panel keeps to search the index. It doesn't keep the index alive.
@@ -132,19 +145,23 @@ impl IndexService {
         let (commands, inbox) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let (thread_data, thread_status) = (data.clone(), status.clone());
+        let retired = Arc::new(AtomicBool::new(false));
+        let thread_retired = retired.clone();
         let spawned = std::thread::Builder::new().name("waypoint-index".into()).spawn(move || {
-            run(thread_data, thread_status, inbox, config, file, paused);
+            run(thread_data, thread_status, inbox, config, file, paused, &thread_retired);
             let _ = done.send(());
         });
         if spawned.is_err() {
             status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note = Some("The index couldn't be started.".into());
         }
-        IndexService { data, status, commands, finished: Some(finished) }
+        IndexService { data, status, commands, finished: Some(finished), retired }
     }
 
-    /// Stops indexing without waiting: the thread finishes and saves on its own. For turning the
-    /// index off while Waypoint carries on, which mustn't hold up the window.
+    /// Stops indexing without waiting, and without a last save: what changed since the last one
+    /// is found again by the check at the next start. For turning the index off while Waypoint
+    /// carries on, which mustn't hold up the window.
     pub fn turn_off(mut self) {
+        self.retired.store(true, std::sync::atomic::Ordering::SeqCst);
         self.finished = None;
     }
 
@@ -314,7 +331,7 @@ fn open_saved(file: Option<&Path>, config: &Config) -> (Option<Index>, Option<St
 }
 
 /// The index thread.
-fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Command>, config: Config, file: Option<PathBuf>, mut paused: bool) {
+fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Command>, config: Config, file: Option<PathBuf>, mut paused: bool, retired: &AtomicBool) {
     be_gentle();
     if let Some(file) = &file {
         store::clear_leftovers(file);
@@ -406,7 +423,7 @@ fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Com
         let due = indexer.dirty && quiet && last_save.elapsed() >= SAVE_EVERY && (!indexer.busy() || last_save.elapsed() >= SAVE_EVERY * 4);
         if due {
             last_save = Instant::now();
-            if let Some(problem) = save(&data, file.as_deref(), !indexer.busy()) {
+            if let Some(problem) = save(&data, file.as_deref(), !indexer.busy(), retired) {
                 note = Some(problem);
             } else {
                 saved_at = Some(SystemTime::now());
@@ -429,13 +446,13 @@ fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Com
         };
     }
     if indexer.dirty {
-        save(&data, file.as_deref(), false);
+        save(&data, file.as_deref(), false, retired);
     }
 }
 
 /// Saves the index, closing up gaps first when nothing's waiting on the numbers. Gives back a
 /// problem to tell the person about, if it couldn't be saved.
-fn save(data: &RwLock<Index>, file: Option<&Path>, may_tidy: bool) -> Option<String> {
+fn save(data: &RwLock<Index>, file: Option<&Path>, may_tidy: bool, retired: &AtomicBool) -> Option<String> {
     let file = file?;
     if may_tidy {
         let mut index = data.write().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -444,6 +461,11 @@ fn save(data: &RwLock<Index>, file: Option<&Path>, may_tidy: bool) -> Option<Str
         }
     }
     let body = data.read().unwrap_or_else(|poisoned| poisoned.into_inner()).encode();
+    // Checked with the file held, so once `turn_off` has been called nothing more is written.
+    let _saving = SAVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if retired.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
     store::write_file(file, &body).err().map(|error| format!("The index couldn't be saved: {}", fsops::describe_error(&error)))
 }
 

@@ -361,6 +361,20 @@ fn a_damaged_file_is_built_again_by_the_running_index() {
     assert_eq!(Index::load(&file).unwrap().live(), 3, "the new one is saved when it stops");
 }
 
+/// Turned off, the index stops without its last save, so it can't bring back a saved index the
+/// person deletes straight afterwards.
+#[test]
+fn a_turned_off_index_never_writes_again() {
+    let sandbox = sample();
+    let file = sandbox.0.join("saved/names.wpi");
+    let service = IndexService::start(config(&[sandbox.0.join("docs")]), Some(file.clone()), false);
+    assert!(wait_for(|| service.status().state == State::Ready && service.status().items == 3), "{:?}", service.status());
+    let _ = super::delete_saved(&file);
+    service.turn_off();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!file.exists(), "nothing was saved after it was turned off");
+}
+
 fn wait_for(mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {

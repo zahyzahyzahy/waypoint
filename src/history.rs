@@ -205,13 +205,15 @@ pub fn usable_retry(job: &Job) -> Result<(Job, Vec<String>), String> {
     let mut left_alone = Vec::new();
     let mut sources: Vec<PathBuf> = job.sources.iter().filter(|path| is_there(path)).cloned().collect();
     if job.kind == JobKind::Delete {
+        let noted: std::collections::HashMap<&PathBuf, (&Snapshot, Option<fsops::FileId>)> = job.before.iter().map(|(path, shot, id)| (path, (shot, *id))).collect();
         sources.retain(|path| {
-            let was = job.before.iter().find(|(noted, _)| noted == path).map(|(_, shot)| shot);
             let now = fsops::snapshot_with(path, false);
-            let why = match (was, now) {
+            let why = match (noted.get(path), now) {
                 (None, _) => "how it looked wasn't noted, so it can't be checked",
                 (Some(_), None) => "it couldn't be looked at",
-                (Some(was), Some(now)) if !matches_recorded(was, &now) => "it has changed since",
+                (Some((was, _)), Some(now)) if !matches_recorded(was, &now) => "it has changed since",
+                // The same size and time, but another file put in its place.
+                (Some((_, Some(id))), Some(_)) if fsops::identity_of(path) != Some(*id) => "something else has taken its place",
                 _ => return true,
             };
             left_alone.push(format!("{}: left alone, as {why}", shown(path)));
@@ -453,7 +455,7 @@ struct SavedJob {
     names: Vec<(PathBuf, String)>,
     /// For a delete: how each item looked when it was noted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    before: Vec<(PathBuf, SavedShot)>,
+    before: Vec<(PathBuf, SavedShot, Option<fsops::FileId>)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -520,7 +522,7 @@ fn saved_job(job: &Job) -> Option<SavedJob> {
             SyncStep::Trash { path, was } => SavedStep::Trash { path: path.clone(), was: saved_shot(was) },
         })
         .collect();
-    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone(), names: job.names.clone(), before: job.before.iter().map(|(path, shot)| (path.clone(), saved_shot(shot))).collect() })
+    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone(), names: job.names.clone(), before: job.before.iter().map(|(path, shot, id)| (path.clone(), saved_shot(shot), *id)).collect() })
 }
 
 fn job_of(saved: SavedJob) -> Job {
@@ -532,7 +534,7 @@ fn job_of(saved: SavedJob) -> Job {
             SavedStep::Trash { path, was } => SyncStep::Trash { path: path.clone(), was: shot_of(was) },
         })
         .collect();
-    let before = saved.before.iter().map(|(path, shot)| (path.clone(), shot_of(shot))).collect();
+    let before = saved.before.iter().map(|(path, shot, id)| (path.clone(), shot_of(shot), *id)).collect();
     Job { steps, resize: saved.resize, names: saved.names, before, ..Job::new(saved.kind, saved.sources, saved.dest) }
 }
 
@@ -945,7 +947,7 @@ mod tests {
         let mut job = Job::new(JobKind::Delete, vec![same.clone(), edited.clone(), unnoted.clone()], None);
         job.note_how_they_look();
         assert_eq!(job.before.len(), 3);
-        job.before.retain(|(path, _)| *path != unnoted);
+        job.before.retain(|(path, _, _)| *path != unnoted);
         fs::write(&edited, "something new and longer").unwrap();
 
         let (usable, left_alone) = usable_retry(&job).unwrap();
@@ -967,6 +969,30 @@ mod tests {
         let (usable, left_alone) = usable_retry(back[0].retry.as_ref().unwrap()).unwrap();
         assert_eq!(usable.sources, [same]);
         assert_eq!(left_alone.len(), 2);
+    }
+
+    /// Another file put where one was, with the same size and even the same time (as a backup
+    /// tool restores it), is still told apart, and a later note never replaces an earlier one.
+    #[test]
+    fn a_look_alike_put_in_an_items_place_isnt_deleted() {
+        let sandbox = Sandbox::new("retry-lookalike");
+        let path = sandbox.file("photo.jpg", "abc");
+        let mut job = Job::new(JobKind::Delete, vec![path.clone()], None);
+        job.note_how_they_look();
+        let when = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "xyz").unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        assert_eq!(fsops::snapshot_with(&path, false), Some(job.before[0].1), "it looks the same by size and time");
+        if job.before[0].2.is_some() {
+            assert!(usable_retry(&job).err().unwrap().contains("nothing is deleted"));
+        }
+        // Noting again keeps what was noted first.
+        let first = job.before[0].2;
+        fs::write(&path, "longer than before").unwrap();
+        job.note_how_they_look();
+        assert_eq!((job.before.len(), job.before[0].2), (1, first));
+        assert!(usable_retry(&job).is_err());
     }
 
     /// A history that lost where a copy was going never guesses.
