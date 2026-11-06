@@ -402,21 +402,17 @@ impl LeftoverState {
         state
     }
 
-    /// Only what no running copy is using.
+    /// Only what no running copy is using, here and in the folders inside, where a folder copy
+    /// leaves them.
     fn look(&mut self) {
-        self.found = std::fs::read_dir(&self.dir)
-            .map(|read| {
-                read.flatten()
-                    .map(|item| item.path())
-                    .filter(|path| fsops::is_abandoned(path))
-                    .map(|path| {
-                        let meta = std::fs::symlink_metadata(&path).ok();
-                        let size = meta.as_ref().map_or(0, |meta| meta.len());
-                        (path, size, meta.and_then(|meta| meta.modified().ok()))
-                    })
-                    .collect()
+        self.found = fsops::find_leftovers(&self.dir)
+            .into_iter()
+            .map(|path| {
+                let meta = std::fs::symlink_metadata(&path).ok();
+                let size = meta.as_ref().map_or(0, |meta| meta.len());
+                (path, size, meta.and_then(|meta| meta.modified().ok()))
             })
-            .unwrap_or_default();
+            .collect();
     }
 }
 
@@ -442,6 +438,10 @@ pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     let original = fsops::leftover_original_name(&path.file_name().unwrap_or_default().to_string_lossy());
                     ui.label(RichText::new(original).strong());
+                    // One found deeper down says which folder it's in.
+                    if let Some(within) = path.parent().and_then(|parent| parent.strip_prefix(&state.dir).ok()).filter(|within| !within.as_os_str().is_empty()) {
+                        ui.label(RichText::new(format!("in {}", within.display())).size(12.0).color(p.dim));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(format!("{}, {}", fsops::format_size(*size), fsops::format_date(*modified))).size(12.0).color(p.dim));
                     });
@@ -460,7 +460,7 @@ pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
                 let mut kept = 0;
                 for (path, _, _) in &state.found {
                     let name = format!("{} (unfinished)", fsops::leftover_original_name(&path.file_name().unwrap_or_default().to_string_lossy()));
-                    let target = fsops::unique_path(&state.dir, std::ffi::OsStr::new(&name));
+                    let target = fsops::unique_path(path.parent().unwrap_or(&state.dir), std::ffi::OsStr::new(&name));
                     if crate::fsguard::place_new(path, &target).is_ok() {
                         kept += 1;
                     }

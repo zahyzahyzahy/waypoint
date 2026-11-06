@@ -1095,11 +1095,37 @@ pub struct Job {
     /// For a copy or move: the name some sources get where they land, instead of their own. A
     /// taken name still gets a copy name, so nothing is ever replaced. Empty keeps every name.
     pub names: Vec<(PathBuf, String)>,
+    /// For a delete: how each item looked before it was deleted, or when the job ended for what's
+    /// left, so retrying never deletes something new that has taken an item's place.
+    pub before: Vec<(PathBuf, Snapshot)>,
+    /// Set when this runs again what's left of another job, by that job's id. What it works on is
+    /// checked again when it starts, on the worker's thread. Not saved.
+    pub retry_of: Option<u64>,
 }
 
 impl Job {
     pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
-        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new(), undo: None, names: Vec::new() }
+        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new(), undo: None, names: Vec::new(), before: Vec::new(), retry_of: None }
+    }
+
+    /// Kinds that put what they make in a destination folder, and can't run without one.
+    pub fn needs_dest(&self) -> bool {
+        matches!(self.kind, JobKind::Copy | JobKind::Move | JobKind::Link)
+    }
+
+    /// Notes how each item of a delete looks now, for any not noted yet, and forgets notes of
+    /// items it no longer works on. Reads the disk.
+    pub fn note_how_they_look(&mut self) {
+        let sources: std::collections::HashSet<&PathBuf> = self.sources.iter().collect();
+        self.before.retain(|(path, _)| sources.contains(path));
+        let known: std::collections::HashSet<PathBuf> = self.before.iter().map(|(path, _)| path.clone()).collect();
+        for source in &self.sources {
+            if !known.contains(source) {
+                if let Some(shot) = snapshot_with(source, false) {
+                    self.before.push((source.clone(), shot));
+                }
+            }
+        }
     }
 
     /// The name a source is to get where it lands, if it isn't its own.
@@ -1361,6 +1387,7 @@ impl Worker {
             Ok((journal, records, note)) => {
                 let mut list: Vec<Transfer> = records.into_iter().map(crate::history::revive).collect();
                 crate::history::prune(&mut list, crate::history::now_ms());
+                crate::history::renumber_if_needed(&mut list);
                 let journal = Some(Arc::new(journal));
                 keep(&journal, &list);
                 let mut worker = Worker::start(ctx, journal, list);
@@ -1380,12 +1407,50 @@ impl Worker {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let next_id = list.iter().map(|transfer| transfer.id).max().unwrap_or(0) + 1;
+        let next_id = list.iter().map(|transfer| transfer.id).max().unwrap_or(0).saturating_add(1);
         let transfers: Arc<Mutex<Vec<Transfer>>> = Arc::new(Mutex::new(list));
         let running_id = Arc::new(AtomicU64::new(0));
         let (shared, stop, hold, list, running, saved) = (progress.clone(), cancel.clone(), paused.clone(), transfers.clone(), running_id.clone(), journal.clone());
+        // Once nothing is waiting or running, the progress bar goes.
+        let settle = |shared: &Mutex<Progress>, list: &Mutex<Vec<Transfer>>| {
+            let idle = !list.lock().unwrap().iter().any(|transfer| transfer.state.is_active());
+            if idle {
+                shared.lock().unwrap().running = false;
+            }
+        };
         std::thread::spawn(move || {
-            while let Ok((id, job)) = rx.recv() {
+            while let Ok((id, mut job)) = rx.recv() {
+                // A retry is checked here rather than when it's asked for, as looking at what it
+                // works on can take a long while on a drive or share that has gone.
+                let mut left_alone = Vec::new();
+                if let Some(of) = job.retry_of.take() {
+                    match crate::history::usable_retry(&job) {
+                        Ok((usable, skipped)) => {
+                            job = usable;
+                            left_alone = skipped;
+                        }
+                        Err(why) => {
+                            // Refused: the entry it came from keeps what's left, with the reason.
+                            {
+                                let mut list = list.lock().unwrap();
+                                list.retain(|transfer| transfer.id != id);
+                                if let Some(original) = list.iter_mut().find(|transfer| transfer.id == of) {
+                                    original.retry = Some(job);
+                                    original.note = Some(why);
+                                }
+                                keep(&saved, &list);
+                            }
+                            settle(&shared, &list);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    }
+                }
+                // How each item of a delete looks before any is deleted, so if it's cut off, a
+                // retry later never deletes something new that has taken an item's place.
+                if job.kind == JobKind::Delete {
+                    job.note_how_they_look();
+                }
                 let skip = {
                     let mut list = list.lock().unwrap();
                     let skip = match list.iter_mut().find(|transfer| transfer.id == id) {
@@ -1401,6 +1466,9 @@ impl Worker {
                             transfer.state = TransferState::Running;
                             transfer.started = Some(Instant::now());
                             transfer.started_at = Some(crate::history::now_ms());
+                            transfer.sources = job.paths().take(crate::history::MOST_SHOWN_SOURCES).cloned().collect();
+                            transfer.source_count = job.item_count();
+                            transfer.job = Some(job.clone());
                             false
                         }
                         None => false,
@@ -1410,6 +1478,7 @@ impl Worker {
                     skip
                 };
                 if skip {
+                    settle(&shared, &list);
                     ctx.request_repaint();
                     continue;
                 }
@@ -1425,8 +1494,25 @@ impl Worker {
                 let mut result = run_job(&job, &shared, &stop, &hold, &ctx);
                 result.id = id;
                 running.store(0, AtomicOrdering::Relaxed);
+                if !left_alone.is_empty() {
+                    let they = if left_alone.len() == 1 { "it had" } else { "they had" };
+                    result.message = format!("{}. {} left alone, as {they} changed since or couldn't be checked", result.message, left_alone.len());
+                    left_alone.append(&mut result.failures);
+                    left_alone.truncate(MOST_FAILURES);
+                    result.failures = left_alone;
+                }
                 // How the results look now, so an undo later can tell whether they've changed.
                 let record = result.undo.clone().map(crate::history::UndoRecord::taken);
+                let anything_left = !result.left.is_empty() || !result.left_steps.is_empty();
+                let retry = anything_left.then(|| {
+                    let mut left = Job { sources: result.left.clone(), steps: result.left_steps.clone(), ..job.clone() };
+                    // What's left of a delete is checked against how it looks now it has ended.
+                    if left.kind == JobKind::Delete {
+                        left.before.clear();
+                        left.note_how_they_look();
+                    }
+                    left
+                });
                 {
                     let bytes = shared.lock().unwrap().total;
                     let mut list = list.lock().unwrap();
@@ -1439,8 +1525,7 @@ impl Worker {
                             TransferState::Done
                         };
                         transfer.message = result.message.clone();
-                        let anything_left = !result.left.is_empty() || !result.left_steps.is_empty();
-                        transfer.retry = anything_left.then(|| Job { sources: result.left.clone(), steps: result.left_steps.clone(), ..job.clone() });
+                        transfer.retry = retry;
                         transfer.took = Some(started.elapsed());
                         transfer.failures = result.failures.clone();
                         transfer.errors = result.errors;
@@ -1533,23 +1618,18 @@ impl Worker {
     }
 
     /// Runs again what a failed, stopped or interrupted job didn't finish, leaving out anything
-    /// that's no longer there. Refused, with the reason kept on the entry, if nothing is left to do.
+    /// that's no longer there or, for a delete, has changed since. That's checked when the retry
+    /// starts, on the worker's thread, never here: a share that has gone can take a long while to
+    /// answer. If nothing is left to do then, the retry is dropped from the list and the entry it
+    /// came from keeps what's left, with the reason.
     pub fn retry(&self, id: u64) -> Result<u64, String> {
         let job = {
             let mut list = self.transfers.lock().unwrap();
             let transfer = list.iter_mut().find(|transfer| transfer.id == id).ok_or("That's no longer in the history.")?;
-            let job = transfer.retry.as_ref().ok_or("Nothing is left to try again.")?;
-            match crate::history::usable_retry(job) {
-                Ok(job) => {
-                    transfer.retry = None;
-                    transfer.note = None;
-                    job
-                }
-                Err(why) => {
-                    transfer.note = Some(why.clone());
-                    return Err(why);
-                }
-            }
+            let mut job = transfer.retry.take().ok_or("Nothing is left to try again.")?;
+            transfer.note = None;
+            job.retry_of = Some(id);
+            job
         };
         Ok(self.queue(job))
     }
@@ -1756,32 +1836,35 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             break;
         }
         let label = source.file_name().unwrap_or_default().to_owned();
-        let outcome = match job.kind {
+        let outcome = match (job.kind, job.dest.as_deref()) {
+            // A damaged history can lose where a job was going; it's never guessed.
+            (JobKind::Copy | JobKind::Move | JobKind::Link, None) => Err("It isn't known where this was going.".to_owned()),
             // Out of an archive: what's copied is extracted.
-            JobKind::Copy if crate::archive::inside(source) => match crate::archive::split(source) {
-                Some((archive, inner)) => crate::archive::extract(&archive, &inner, job.dest.as_deref().unwrap(), run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target)),
+            (JobKind::Copy, Some(dest)) if crate::archive::inside(source) => match crate::archive::split(source) {
+                Some((archive, inner)) => crate::archive::extract(&archive, &inner, dest, run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target)),
                 None => Ok(()),
             },
             _ if crate::archive::inside(source) => Err("Archives are read only here. Copy things out of them first.".to_owned()),
-            JobKind::Extract => {
+            (JobKind::Extract, _) => {
                 let dest = source.parent().unwrap_or(Path::new("."));
                 crate::archive::extract(source, "", dest, run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target))
             }
-            JobKind::Copy => copy_into(source, job.dest.as_deref().unwrap(), job.wanted_name(source), &mut run).map(|target| created.push(target)),
-            JobKind::Move => move_into(source, job.dest.as_deref().unwrap(), job.wanted_name(source), &mut run).map(|target| match (target, source.parent()) {
-                // Given a new name, it goes back to exactly where it was, under its old one.
-                (Some(target), _) if !job.names.is_empty() => placed.push((target, source.clone())),
-                (Some(target), Some(parent)) => moved.push((target, parent.to_path_buf())),
+            (JobKind::Copy, Some(dest)) => copy_into(source, dest, job.wanted_name(source), &mut run).map(|target| created.push(target)),
+            (JobKind::Move, Some(dest)) => move_into(source, dest, job.wanted_name(source), &mut run).map(|target| match (target, source.parent()) {
+                // Kept its name: it goes back into the folder it came from.
+                (Some(target), Some(parent)) if job.names.is_empty() && target.file_name() == source.file_name() => moved.push((target, parent.to_path_buf())),
+                // Given a new name, or another one because its own was taken where it went: it
+                // goes back to exactly where it was, under its old name.
+                (Some(target), _) => placed.push((target, source.clone())),
                 _ => {}
             }),
-            JobKind::Trash => trash_one(source, &mut run),
-            JobKind::Delete => delete_one(source, &mut run),
-            JobKind::Duplicate => match source.parent() {
+            (JobKind::Trash, _) => trash_one(source, &mut run),
+            (JobKind::Delete, _) => delete_one(source, &mut run),
+            (JobKind::Duplicate, _) => match source.parent() {
                 Some(parent) => copy_into(source, parent, None, &mut run).map(|target| created.push(target)),
                 None => Err("This can't be duplicated.".to_owned()),
             },
-            JobKind::Link => {
-                let dest = job.dest.as_deref().unwrap();
+            (JobKind::Link, Some(dest)) => {
                 if cfg!(windows) {
                     // A real Windows shortcut, as the original makes, which needs no special rights.
                     match shortcut_path(dest, source) {
@@ -1794,8 +1877,8 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                     crate::fsextra::make_link(source, &target).map(|()| created.push(target))
                 }
             }
-            JobKind::Restore | JobKind::Purge | JobKind::Sync | JobKind::Rename | JobKind::Undo => Ok(()),
-            JobKind::Resize => match &job.resize {
+            (JobKind::Restore | JobKind::Purge | JobKind::Sync | JobKind::Rename | JobKind::Undo, _) => Ok(()),
+            (JobKind::Resize, _) => match &job.resize {
                 Some(spec) => crate::resize::resize_one(source, spec).map(|made| {
                     run.advance(1, source.file_name().unwrap_or_default());
                     match made {
@@ -1862,6 +1945,13 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     }
     if let Some(undid) = undid {
         message = undid;
+    }
+    // Some kept their names and some didn't: all are written down by exactly where they were.
+    if !moved.is_empty() && !placed.is_empty() {
+        placed.extend(moved.drain(..).map(|(now, from)| {
+            let was = from.join(now.file_name().unwrap_or_default());
+            (now, was)
+        }));
     }
     let undo = if !moved.is_empty() {
         Some(UndoStep::Moved(moved))
@@ -1935,9 +2025,10 @@ fn undo_now(record: &crate::history::UndoRecord, run: &mut Run, discard: &dyn Fn
 /// Moves something back to where it was, never over anything. Across disks it's copied under a
 /// temporary name first, put in place only once whole, and only then removed from where it is.
 fn move_back(now: &Path, back: &Path, run: &mut Run) -> Result<(), String> {
-    match crate::fsguard::place_new(now, back) {
+    match place_or_recase(now, back) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            let before = snapshot(now);
             let staged = partial_path(back);
             let _active = Active::new(&staged);
             if let Err(error) = copy_tree(now, &staged, run) {
@@ -1948,10 +2039,40 @@ fn move_back(now: &Path, back: &Path, run: &mut Run) -> Result<(), String> {
                 remove_unfinished(&staged);
                 return Err(describe_error(&error));
             }
-            remove_path(now).map_err(|e| describe_error(&e))
+            remove_if_unchanged(now, before.as_ref(), back)
         }
         Err(error) => Err(describe_error(&error)),
     }
+}
+
+/// Moves `from` to `to` without ever replacing anything, as `fsguard::place_new` does, except
+/// that changing only the letter case of a name is allowed where the disk ignores case: there
+/// `to` is `from` itself, which is only ever checked by asking the disk whether they're one file.
+pub(crate) fn place_or_recase(from: &Path, to: &Path) -> io::Result<()> {
+    if from != to && crate::history::same_place(from, to) {
+        let one_file = match (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
+            (Ok(from_meta), Ok(to_meta)) => {
+                let from_id = crate::fsguard::identity(from, &from_meta);
+                from_id.is_some() && from_id == crate::fsguard::identity(to, &to_meta)
+            }
+            _ => false,
+        };
+        if one_file {
+            // The same file under another case: renaming it can't replace anything else.
+            return fs::rename(from, to);
+        }
+    }
+    crate::fsguard::place_new(from, to)
+}
+
+/// Removes what has just been copied elsewhere, but only if it still looks as it did before the
+/// copy began. Anything edited meanwhile is kept, so the edit isn't lost, and both are left.
+fn remove_if_unchanged(path: &Path, before: Option<&Snapshot>, copy: &Path) -> Result<(), String> {
+    if before.is_none() || snapshot(path).as_ref() != before {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        return Err(format!("\"{name}\" changed while it was being copied, so both are kept: the copy at {}, and the changed one where it was.", copy.display()));
+    }
+    remove_path(path).map_err(|e| describe_error(&e))
 }
 
 /// Refuses if `path` doesn't look as it did when the folders were compared.
@@ -2047,7 +2168,7 @@ fn check_not_inside_itself(source: &Path, dest_dir: &Path) -> Result<(), String>
 }
 
 /// A name asked for by a job, as one part of a path that names nothing else.
-fn checked_name(wanted: &str) -> Result<&OsStr, String> {
+pub(crate) fn checked_name(wanted: &str) -> Result<&OsStr, String> {
     match invalid_name_reason(wanted) {
         Some(reason) => Err(reason.to_owned()),
         None if wanted.contains(['/', '\\']) || Path::new(wanted).components().count() != 1 => Err("A name can't contain a slash.".to_owned()),
@@ -2124,6 +2245,37 @@ pub fn leftover_original_name(name: &str) -> String {
 /// replace the old one. Found later, they're left over from a copy that was cut off.
 pub fn is_leftover_name(name: &str) -> bool {
     name.ends_with(".waypoint-partial") || name.ends_with(".waypoint-sync")
+}
+
+/// How deep, and through how many items, a look for leftovers goes below the folder it starts in.
+const LEFTOVER_DEPTH: usize = 8;
+const LEFTOVER_ITEMS: usize = 20_000;
+
+/// Leftovers of cut-off copies in `dir` and the folders inside it, as a folder copy leaves them
+/// deep inside, but only those no running copy is using. Links aren't followed, a leftover folder
+/// isn't looked inside, and the look stops after `LEFTOVER_ITEMS` items `LEFTOVER_DEPTH` deep.
+/// Only Waypoint's own names are ever matched.
+pub fn find_leftovers(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![(dir.to_path_buf(), 0)];
+    let mut looked = 0;
+    'look: while let Some((folder, depth)) = pending.pop() {
+        let Ok(read) = fs::read_dir(&folder) else { continue };
+        for item in read.flatten() {
+            looked += 1;
+            if looked > LEFTOVER_ITEMS {
+                break 'look;
+            }
+            let path = item.path();
+            if is_abandoned(&path) {
+                found.push(path);
+            } else if depth < LEFTOVER_DEPTH && item.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push((path, depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Where a file is written until it's complete. If one left over from an earlier copy is in the
@@ -2261,12 +2413,14 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
         }
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             // Different disks: copy first, and remove the original only once the copy is complete
-            // and on the disk. A copy that fails or is stopped is taken away again.
+            // and on the disk. A copy that fails or is stopped is taken away again. An original
+            // edited while it was being copied is kept as well as the copy.
+            let before = snapshot(source);
             if let Err(error) = copy_tree(source, &target, run) {
                 remove_unfinished(&target);
                 return Err(error);
             }
-            remove_path(source).map_err(|e| describe_error(&e))?;
+            remove_if_unchanged(source, before.as_ref(), &target)?;
             Ok(Some(target))
         }
         Err(error) => Err(describe_error(&error)),
@@ -3079,6 +3233,41 @@ mod tests {
         fs::write(sandbox.0.join("tree/deep/er/a.txt"), "longer").unwrap();
         assert_ne!(snapshot(&sandbox.0.join("tree")).unwrap(), before);
         assert_eq!(snapshot(&sandbox.0.join("nothing")), None);
+    }
+
+    /// Leftovers deep inside a copied folder are found, but nothing else is, and links aren't
+    /// followed.
+    #[test]
+    fn leftovers_are_found_inside_folders() {
+        let sandbox = Sandbox::new("leftovers-deep");
+        let top = sandbox.file(".a.txt.waypoint-partial", "half");
+        let deep = sandbox.file("Photos/2026/.b.jpg.waypoint-partial", "half");
+        sandbox.file("Photos/2026/b.jpg", "whole");
+        sandbox.file("Photos/notes.waypoint-partial.txt", "not one");
+        assert_eq!(find_leftovers(&sandbox.0), {
+            let mut both = vec![top, deep];
+            both.sort();
+            both
+        });
+    }
+
+    /// Changing only a name's letter case works where the disk ignores case, and still never
+    /// replaces a different file.
+    #[test]
+    fn a_name_can_change_only_its_case() {
+        let sandbox = Sandbox::new("recase");
+        let lower = sandbox.file("report.txt", "r");
+        let upper = sandbox.0.join("Report.txt");
+        let ignores_case = fs::symlink_metadata(&upper).is_ok();
+        if ignores_case && cfg!(any(windows, target_os = "macos")) {
+            place_or_recase(&lower, &upper).unwrap();
+            let names: Vec<_> = fs::read_dir(&sandbox.0).unwrap().flatten().map(|item| item.file_name()).collect();
+            assert_eq!(names, [std::ffi::OsString::from("Report.txt")]);
+        }
+        let other = sandbox.file("other.txt", "o");
+        let taken = sandbox.file("taken.txt", "t");
+        assert!(place_or_recase(&other, &taken).is_err(), "a different file is never replaced");
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "t");
     }
 
     #[test]

@@ -96,7 +96,7 @@ fn shown(path: &Path) -> String {
 }
 
 /// Two paths name the same place: Windows and Mac disks usually ignore case.
-fn same_place(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
     if cfg!(any(windows, target_os = "macos")) {
         a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
     } else {
@@ -186,18 +186,38 @@ fn is_there(path: &Path) -> bool {
 }
 
 /// What can be retried of a job now: only what's still there, and only if where it was going is
-/// still there too. Says why if nothing can.
-pub fn usable_retry(job: &Job) -> Result<Job, String> {
+/// still there too. A delete only goes on with items that look as they did when they were noted,
+/// so something new that has taken an item's place is never deleted; those it leaves alone are
+/// given back, described. Says why if nothing can be retried. Reads the disk.
+pub fn usable_retry(job: &Job) -> Result<(Job, Vec<String>), String> {
     if matches!(job.kind, JobKind::Rename | JobKind::Undo) {
         return Err("This can't be repeated from the history.".into());
     }
     if matches!(job.kind, JobKind::Restore | JobKind::Purge) {
-        return if job.items.is_empty() { Err("What was in the trash isn't known any more.".into()) } else { Ok(job.clone()) };
+        return if job.items.is_empty() { Err("What was in the trash isn't known any more.".into()) } else { Ok((job.clone(), Vec::new())) };
+    }
+    if job.needs_dest() && job.dest.is_none() {
+        return Err("It isn't known where this was going, so it can't be tried again.".into());
     }
     if let Some(dest) = job.dest.as_deref().filter(|dest| !dest.is_dir()) {
         return Err(format!("The folder it was going to, {}, isn't there any more.", dest.display()));
     }
-    let sources: Vec<PathBuf> = job.sources.iter().filter(|path| is_there(path)).cloned().collect();
+    let mut left_alone = Vec::new();
+    let mut sources: Vec<PathBuf> = job.sources.iter().filter(|path| is_there(path)).cloned().collect();
+    if job.kind == JobKind::Delete {
+        sources.retain(|path| {
+            let was = job.before.iter().find(|(noted, _)| noted == path).map(|(_, shot)| shot);
+            let now = fsops::snapshot_with(path, false);
+            let why = match (was, now) {
+                (None, _) => "how it looked wasn't noted, so it can't be checked",
+                (Some(_), None) => "it couldn't be looked at",
+                (Some(was), Some(now)) if !matches_recorded(was, &now) => "it has changed since",
+                _ => return true,
+            };
+            left_alone.push(format!("{}: left alone, as {why}", shown(path)));
+            false
+        });
+    }
     let steps: Vec<SyncStep> = job
         .steps
         .iter()
@@ -208,10 +228,27 @@ pub fn usable_retry(job: &Job) -> Result<Job, String> {
         .cloned()
         .collect();
     if sources.is_empty() && steps.is_empty() {
+        if !left_alone.is_empty() {
+            let what = if left_alone.len() == 1 { "It has changed since, or couldn't be checked" } else { "Every item still there has changed since, or couldn't be checked" };
+            return Err(format!("{what}, so nothing is deleted."));
+        }
         let what = if job.item_count() == 1 { "It isn't there any more" } else { "None of the items are there any more" };
         return Err(format!("{what}, so there's nothing to try again."));
     }
-    Ok(Job { sources, steps, ..job.clone() })
+    Ok((Job { sources, steps, ..job.clone() }, left_alone))
+}
+
+/// Gives every entry its own number again if a damaged or hand-edited history has two the same,
+/// or numbers so big the next ones would run out, keeping their order.
+pub fn renumber_if_needed(list: &mut [Transfer]) {
+    let mut seen = std::collections::HashSet::new();
+    let clashing = list.iter().any(|transfer| !seen.insert(transfer.id));
+    let too_big = list.iter().any(|transfer| transfer.id > u64::MAX / 2);
+    if clashing || too_big {
+        for (at, transfer) in list.iter_mut().enumerate() {
+            transfer.id = at as u64 + 1;
+        }
+    }
 }
 
 fn gone(path: &Path) -> bool {
@@ -414,6 +451,9 @@ struct SavedJob {
     /// The names some sources get where they land.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     names: Vec<(PathBuf, String)>,
+    /// For a delete: how each item looked when it was noted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<(PathBuf, SavedShot)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -480,7 +520,7 @@ fn saved_job(job: &Job) -> Option<SavedJob> {
             SyncStep::Trash { path, was } => SavedStep::Trash { path: path.clone(), was: saved_shot(was) },
         })
         .collect();
-    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone(), names: job.names.clone() })
+    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone(), names: job.names.clone(), before: job.before.iter().map(|(path, shot)| (path.clone(), saved_shot(shot))).collect() })
 }
 
 fn job_of(saved: SavedJob) -> Job {
@@ -492,7 +532,8 @@ fn job_of(saved: SavedJob) -> Job {
             SavedStep::Trash { path, was } => SyncStep::Trash { path: path.clone(), was: shot_of(was) },
         })
         .collect();
-    Job { steps, resize: saved.resize, names: saved.names, ..Job::new(saved.kind, saved.sources, saved.dest) }
+    let before = saved.before.iter().map(|(path, shot)| (path.clone(), shot_of(shot))).collect();
+    Job { steps, resize: saved.resize, names: saved.names, before, ..Job::new(saved.kind, saved.sources, saved.dest) }
 }
 
 pub fn record_of(transfer: &Transfer) -> Record {
@@ -886,10 +927,67 @@ mod tests {
         let dest = sandbox.0.join("dest");
         fs::create_dir_all(&dest).unwrap();
         let job = Job::new(JobKind::Copy, vec![here.clone(), gone.clone()], Some(dest.clone()));
-        assert_eq!(usable_retry(&job).unwrap().sources, std::slice::from_ref(&here), "what's gone is left out");
+        assert_eq!(usable_retry(&job).unwrap().0.sources, std::slice::from_ref(&here), "what's gone is left out");
         assert!(usable_retry(&Job::new(JobKind::Copy, vec![gone], Some(dest.clone()))).is_err(), "nothing left, nothing to retry");
         assert!(usable_retry(&Job::new(JobKind::Copy, vec![here.clone()], Some(sandbox.0.join("no such folder")))).err().unwrap().contains("isn't there"));
         assert!(usable_retry(&Job::new(JobKind::Rename, vec![here], None)).is_err());
+    }
+
+    /// Retrying a delete never deletes something that isn't what was going to be deleted: an item
+    /// edited since, or one whose look wasn't noted, is left alone, and that's said. The notes
+    /// survive a restart.
+    #[test]
+    fn retrying_a_delete_leaves_changed_items_alone() {
+        let sandbox = Sandbox::new("retry-delete");
+        let same = sandbox.file("same.txt", "x");
+        let edited = sandbox.file("edited.txt", "x");
+        let unnoted = sandbox.file("unnoted.txt", "x");
+        let mut job = Job::new(JobKind::Delete, vec![same.clone(), edited.clone(), unnoted.clone()], None);
+        job.note_how_they_look();
+        assert_eq!(job.before.len(), 3);
+        job.before.retain(|(path, _)| *path != unnoted);
+        fs::write(&edited, "something new and longer").unwrap();
+
+        let (usable, left_alone) = usable_retry(&job).unwrap();
+        assert_eq!(usable.sources, std::slice::from_ref(&same));
+        assert_eq!(left_alone.len(), 2);
+        assert!(left_alone.iter().any(|why| why.contains("edited.txt") && why.contains("changed since")));
+        assert!(left_alone.iter().any(|why| why.contains("unnoted.txt") && why.contains("wasn't noted")));
+
+        let only_changed = Job { sources: vec![edited.clone()], ..job.clone() };
+        assert!(usable_retry(&only_changed).err().unwrap().contains("nothing is deleted"));
+
+        // Saved and read back, the notes still guard the retry.
+        let mut entry = finished(3, JobKind::Delete, now_ms());
+        entry.state = TransferState::Failed;
+        entry.retry = Some(job);
+        let file = sandbox.0.join("history.json.gz");
+        write(&file, &[record_of(&entry)]).unwrap();
+        let back: Vec<Transfer> = read(&file).unwrap().into_iter().map(revive).collect();
+        let (usable, left_alone) = usable_retry(back[0].retry.as_ref().unwrap()).unwrap();
+        assert_eq!(usable.sources, [same]);
+        assert_eq!(left_alone.len(), 2);
+    }
+
+    /// A history that lost where a copy was going never guesses.
+    #[test]
+    fn a_retry_without_its_destination_is_refused() {
+        let sandbox = Sandbox::new("retry-no-dest");
+        let here = sandbox.file("here.txt", "x");
+        for kind in [JobKind::Copy, JobKind::Move, JobKind::Link] {
+            assert!(usable_retry(&Job::new(kind, vec![here.clone()], None)).err().unwrap().contains("isn't known where"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn clashing_or_huge_numbers_are_given_again() {
+        let mut fine = vec![finished(4, JobKind::Copy, 1), finished(9, JobKind::Copy, 2)];
+        renumber_if_needed(&mut fine);
+        assert_eq!(fine.iter().map(|transfer| transfer.id).collect::<Vec<_>>(), [4, 9], "nothing wrong, nothing changed");
+        let mut clashing = vec![finished(4, JobKind::Copy, 1), finished(4, JobKind::Move, 2), finished(u64::MAX, JobKind::Copy, 3)];
+        renumber_if_needed(&mut clashing);
+        assert_eq!(clashing.iter().map(|transfer| transfer.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(clashing[1].kind, JobKind::Move, "the order is kept");
     }
 
     #[test]
