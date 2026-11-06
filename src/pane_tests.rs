@@ -480,7 +480,6 @@ fn up_from_the_top_of_a_drive_shows_all_drives() {
     assert_eq!(pane.title(), "Computer");
 }
 
-/// Measures a large folder. Run with: WAYPOINT_BENCH_DIR=<folder> cargo test --release -- --ignored --nocapture
 #[test]
 fn esc_takes_the_filter_back_to_where_typing_began() {
     let ctx = egui::Context::default();
@@ -507,10 +506,31 @@ fn changing_the_filter_ends_keeping_it() {
     assert!(!pane.filter_kept);
 }
 
+/// The folder the speed test reads: WAYPOINT_BENCH_DIR, or 100,000 empty files made once in the
+/// system's temporary folder. Kept out of the project, where that many files slow every tool down.
+fn bench_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("WAYPOINT_BENCH_DIR") {
+        return PathBuf::from(dir);
+    }
+    const FILES: usize = 100_000;
+    let dir = std::env::temp_dir().join("waypoint-bench-huge");
+    if std::fs::read_dir(&dir).map_or(0, |entries| entries.count()) < FILES {
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..FILES {
+            let file = dir.join(format!("document-{n}.txt"));
+            if !file.exists() {
+                std::fs::File::create(file).unwrap();
+            }
+        }
+    }
+    dir
+}
+
+/// Measures a large folder. Run with: cargo test --release speed_on_a_huge -- --ignored --nocapture
 #[test]
 #[ignore]
 fn speed_on_a_huge_folder() {
-    let dir = PathBuf::from(std::env::var_os("WAYPOINT_BENCH_DIR").expect("WAYPOINT_BENCH_DIR"));
+    let dir = bench_dir();
     let ctx = egui::Context::default();
     let started = Instant::now();
     let mut pane = Pane::new(dir, &ctx);
