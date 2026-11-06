@@ -131,7 +131,8 @@ fn push_decoded(text: &str, out: &mut String, most: usize) {
         }
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // Looked for byte by byte: the twelfth byte may be inside a letter such as 語.
+        let Some(semi) = rest.bytes().take(12).position(|byte| byte == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -193,6 +194,9 @@ mod tests {
         for xml in ["<", "<w:t", "&#xFFFFFFFF;", "<!-- never closed", "<![CDATA[open", "text & more", "<a></b></c>", "é<é>é"] {
             let _ = words(xml);
         }
+        // An ampersand followed by letters of more than one byte, where twelve bytes on is mid-letter.
+        assert_eq!(words("<t>&amp;日本語のテキスト</t>"), "&日本語のテキスト");
+        assert_eq!(words("<t>A & ééééééé</t>"), "A & ééééééé");
         let mut out = String::new();
         words_of_xml(&"<p>ééééé</p>".repeat(1000), &mut out, 101);
         assert!(out.len() <= 101 && out.is_char_boundary(out.len()));

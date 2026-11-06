@@ -22,22 +22,42 @@ pub fn identity(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS};
         let _ = meta;
-        // Asking for no access at all is enough to read the numbers, and works for folders too.
-        let file = fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path).ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
-        Some((u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+        windows_identity(path, false)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, meta);
         None
     }
+}
+
+/// The identity of the item at `path` itself: for a link or junction, the link's own, never what
+/// it leads to, so nothing is opened through it (a link to a share that's gone can't hold this up).
+pub fn own_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        windows_identity(path, true)
+    }
+    #[cfg(not(windows))]
+    {
+        // `symlink_metadata` already describes a link itself.
+        identity(path, &fs::symlink_metadata(path).ok()?)
+    }
+}
+
+#[cfg(windows)]
+fn windows_identity(path: &Path, link_itself: bool) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    let flags = FILE_FLAG_BACKUP_SEMANTICS.0 | if link_itself { FILE_FLAG_OPEN_REPARSE_POINT.0 } else { 0 };
+    // Asking for no access at all is enough to read the numbers, and works for folders too.
+    let file = fs::OpenOptions::new().access_mode(0).custom_flags(flags).open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some((u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 
 /// Whether a file may have other names. Only known for certain on Mac and Linux, where it's free

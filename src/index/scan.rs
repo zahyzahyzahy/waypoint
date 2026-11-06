@@ -417,7 +417,8 @@ impl Indexer {
                 }
                 Work::Text(id, path) => {
                     read += 20;
-                    Outcome::Text(id, read_text(&path))
+                    // A reader that goes wrong on a strange file costs that file its words, never the index.
+                    Outcome::Text(id, std::panic::catch_unwind(|| read_text(&path)).ok().flatten())
                 }
             };
             outcomes.push(outcome);

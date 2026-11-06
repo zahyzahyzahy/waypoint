@@ -309,12 +309,20 @@ pub fn zip_parts(path: &Path, wanted: &dyn Fn(&str) -> bool, most_parts: usize, 
             break;
         }
         let mut bytes = Vec::new();
-        // A damaged part is passed over; the others may still be fine.
+        // A part that can't be opened is passed over; the others may still be fine.
         let Ok(reader) = zip_reader(&mut file, item) else { continue };
-        if reader.take(left).read_to_end(&mut bytes).is_err() {
+        let read = reader.take(left).read_to_end(&mut bytes);
+        // What was unpacked counts against the limit even when it ended in damage, and damage
+        // ends the look: a file made of many parts that each unpack a lot and then break must
+        // cost no more than one that's whole. Whatever was read before it is still kept.
+        left = left.saturating_sub(bytes.len() as u64);
+        if read.is_err() {
+            break;
+        }
+        // The checksum tells a part damaged without breaking the unpacking.
+        if crc32fast::hash(&bytes) != item.zip.map_or(0, |(_, _, _, crc)| crc) && (bytes.len() as u64) == item.size {
             continue;
         }
-        left -= bytes.len() as u64;
         parts.push((item.name.clone(), bytes));
     }
     Ok(parts)

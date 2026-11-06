@@ -124,6 +124,9 @@ pub struct Pane {
     pub indexed: bool,
     index: Option<crate::index::IndexHandle>,
     pub index_sort: crate::index::ResultSort,
+    /// The order last chosen for the index's results, which a clicked column with no order of its
+    /// own in the index goes back to.
+    index_chosen: crate::index::ResultSort,
     /// A column header was clicked while showing the index's results, so they're sorted by the
     /// view's column rather than shown in the index's order. Choosing an index order clears it.
     pub index_by_column: bool,
@@ -205,6 +208,7 @@ impl Pane {
             indexed: false,
             index: None,
             index_sort: crate::index::ResultSort::Relevance,
+            index_chosen: crate::index::ResultSort::Relevance,
             index_by_column: false,
             search_note: None,
             deep_guard: None,
@@ -532,6 +536,7 @@ impl Pane {
         self.index = Some(index);
         let resort = self.indexed && self.deep && self.index_sort != sort;
         self.index_sort = sort;
+        self.index_chosen = sort;
         if std::mem::take(&mut self.index_by_column) {
             self.mark_view_dirty();
         }
@@ -544,23 +549,25 @@ impl Pane {
     }
 
     /// A column header was clicked while the index's results are shown: they're sorted by that
-    /// column from now on. When the index caps what it gives, it's asked again in the nearest of
-    /// its own orders, so the ones kept are the first by that column, not only the best matches.
+    /// column from now on. The index is asked again in the nearest of its own orders, so when it
+    /// keeps only some of many, the ones kept are the first by that column. A column it has no
+    /// order for goes back to the order last chosen, so the ones kept are the best matches rather
+    /// than, say, the biggest shown as if they were the smallest. Searches typed afterwards keep
+    /// asking in that order. Asking again costs a search, which takes milliseconds.
     pub fn sort_index_by_column(&mut self, key: crate::fsops::SortKey, ascending: bool, ctx: &egui::Context) {
         use crate::{fsops::SortKey, index::ResultSort};
         if !(self.deep && self.indexed) {
             return;
         }
         self.index_by_column = true;
-        let nearest = match (key, ascending) {
-            (SortKey::Name, true) => Some(ResultSort::Name),
-            (SortKey::Modified, false) => Some(ResultSort::Modified),
-            (SortKey::Size, false) => Some(ResultSort::Size),
-            _ => None,
+        let wanted = match (key, ascending) {
+            (SortKey::Name, true) => ResultSort::Name,
+            (SortKey::Modified, false) => ResultSort::Modified,
+            (SortKey::Size, false) => ResultSort::Size,
+            _ => self.index_chosen,
         };
-        let capped = self.search_note.as_deref().is_some_and(|note| note.contains("showing the best"));
-        if let Some(nearest) = nearest.filter(|nearest| capped && *nearest != self.index_sort) {
-            self.index_sort = nearest;
+        if wanted != self.index_sort {
+            self.index_sort = wanted;
             self.quiet_rerun = true;
             self.deep_start_at = Some(Instant::now());
             ctx.request_repaint();

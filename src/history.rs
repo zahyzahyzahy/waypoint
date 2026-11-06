@@ -455,7 +455,25 @@ struct SavedJob {
     names: Vec<(PathBuf, String)>,
     /// For a delete: how each item looked when it was noted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    before: Vec<(PathBuf, SavedShot, Option<fsops::FileId>)>,
+    before: Vec<SavedNote>,
+}
+
+/// One delete note as saved. Early ones were kept without what the disk calls the file; they're
+/// still read, and checked by size and time alone.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(untagged)]
+enum SavedNote {
+    WithId(PathBuf, SavedShot, Option<fsops::FileId>),
+    Plain(PathBuf, SavedShot),
+}
+
+impl SavedNote {
+    fn parts(&self) -> (&PathBuf, &SavedShot, Option<fsops::FileId>) {
+        match self {
+            SavedNote::WithId(path, shot, id) => (path, shot, *id),
+            SavedNote::Plain(path, shot) => (path, shot, None),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -522,7 +540,7 @@ fn saved_job(job: &Job) -> Option<SavedJob> {
             SyncStep::Trash { path, was } => SavedStep::Trash { path: path.clone(), was: saved_shot(was) },
         })
         .collect();
-    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone(), names: job.names.clone(), before: job.before.iter().map(|(path, shot, id)| (path.clone(), saved_shot(shot), *id)).collect() })
+    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone(), names: job.names.clone(), before: job.before.iter().map(|(path, shot, id)| SavedNote::WithId(path.clone(), saved_shot(shot), *id)).collect() })
 }
 
 fn job_of(saved: SavedJob) -> Job {
@@ -534,7 +552,10 @@ fn job_of(saved: SavedJob) -> Job {
             SavedStep::Trash { path, was } => SyncStep::Trash { path: path.clone(), was: shot_of(was) },
         })
         .collect();
-    let before = saved.before.iter().map(|(path, shot, id)| (path.clone(), shot_of(shot), *id)).collect();
+    let before = saved.before.iter().map(|note| {
+        let (path, shot, id) = note.parts();
+        (path.clone(), shot_of(shot), id)
+    }).collect();
     Job { steps, resize: saved.resize, names: saved.names, before, ..Job::new(saved.kind, saved.sources, saved.dest) }
 }
 
@@ -1003,6 +1024,18 @@ mod tests {
         for kind in [JobKind::Copy, JobKind::Move, JobKind::Link] {
             assert!(usable_retry(&Job::new(kind, vec![here.clone()], None)).err().unwrap().contains("isn't known where"), "{kind:?}");
         }
+    }
+
+    /// Delete notes saved before they kept what the disk calls the file are still read.
+    #[test]
+    fn early_delete_notes_still_load() {
+        let early = r#"{"kind":"Delete","sources":["/a"],"before":[["/a",{"dir":false,"size":3,"items":0}]]}"#;
+        let job = job_of(serde_json::from_str::<SavedJob>(early).unwrap());
+        assert_eq!(job.before.len(), 1);
+        assert_eq!((job.before[0].1.size, job.before[0].2), (3, None));
+        let now = saved_job(&Job { before: vec![(PathBuf::from("/b"), Snapshot { size: 4, ..Snapshot::default() }, Some((7, 9)))], ..Job::new(JobKind::Delete, vec![PathBuf::from("/b")], None) }).unwrap();
+        let back = job_of(serde_json::from_str(&serde_json::to_string(&now).unwrap()).unwrap());
+        assert_eq!(back.before[0].2, Some((7, 9)));
     }
 
     #[test]

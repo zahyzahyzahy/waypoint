@@ -2106,7 +2106,7 @@ pub(crate) fn place_or_recase(from: &Path, to: &Path) -> io::Result<()> {
 pub type FileId = (u64, u64);
 
 pub(crate) fn identity_of(path: &Path) -> Option<FileId> {
-    fs::symlink_metadata(path).ok().and_then(|meta| crate::fsguard::identity(path, &meta))
+    crate::fsguard::own_identity(path)
 }
 
 /// Removes what has just been copied elsewhere, but only if it still looks as it did before the

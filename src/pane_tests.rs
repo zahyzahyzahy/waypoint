@@ -624,7 +624,7 @@ fn index_results_follow_a_clicked_column() {
     pane.sort_index_by_column(SortKey::Name, true, &ctx);
     pane.rebuild_view(&opts());
     assert_eq!(visible(&pane), ["a.txt", "b.txt", "c.txt"], "sorted by the clicked column");
-    assert!(pane.deep_start_at.is_none(), "nothing was capped, so the index isn't asked again");
+    assert_eq!(pane.index_sort, crate::index::ResultSort::Name, "the index is asked by name, so a capped search keeps the first names");
 
     pane.view_settings.ascending = false;
     pane.rebuild_view(&opts());
@@ -638,7 +638,7 @@ fn index_results_follow_a_clicked_column() {
     cleanup(&pane);
 }
 
-/// When the index kept only the best of many, a column it can order by asks it again that way.
+/// A column the index can order by asks it again that way; one it can't goes back to the chosen order.
 #[test]
 fn a_capped_index_search_is_asked_again_in_the_columns_order() {
     let (mut pane, ctx) = pane_with(&["a.txt"]);
@@ -650,6 +650,10 @@ fn a_capped_index_search_is_asked_again_in_the_columns_order() {
     assert!(pane.deep_start_at.is_some(), "searched again, biggest first");
     pane.deep_start_at = None;
     pane.sort_index_by_column(SortKey::Size, true, &ctx);
-    assert!(pane.deep_start_at.is_none(), "the index has no smallest-first order to ask for");
+    assert_eq!(pane.index_sort, crate::index::ResultSort::Relevance, "no smallest-first order: back to the best matches, never the biggest shown as smallest");
+    assert!(pane.deep_start_at.is_some());
+    pane.deep_start_at = None;
+    pane.sort_index_by_column(SortKey::Kind, true, &ctx);
+    assert!(pane.deep_start_at.is_none(), "already in that order, so nothing is asked again");
     cleanup(&pane);
 }

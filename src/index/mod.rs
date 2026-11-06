@@ -124,10 +124,15 @@ pub struct IndexService {
 /// way when the index is turned off finishes before anything else touches the file.
 static SAVING: Mutex<()> = Mutex::new(());
 
-/// Deletes the saved index, waiting for any save under way to finish first.
-pub fn delete_saved(file: &Path) -> std::io::Result<()> {
-    let _saving = SAVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::fs::remove_file(file)
+/// Deletes the saved index. If a save is under way it says so rather than waiting, so the window
+/// never waits on a big index being written.
+pub fn delete_saved(file: &Path) -> Result<(), String> {
+    let _saving = match SAVING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err("it's being saved right now. Try again in a moment".into()),
+    };
+    std::fs::remove_file(file).map_err(|error| fsops::describe_error(&error))
 }
 
 /// What a panel keeps to search the index. It doesn't keep the index alive.

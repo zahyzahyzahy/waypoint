@@ -608,7 +608,7 @@ fn index_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState) {
             if ui.button("Delete the saved index").on_hover_text(file.display().to_string()).clicked() {
                 match crate::index::delete_saved(&file) {
                     Ok(()) => app.sh.say("Deleted the saved index", false),
-                    Err(error) => app.sh.say(format!("Couldn't delete the saved index: {}", fsops::describe_error(&error)), true),
+                    Err(why) => app.sh.say(format!("Couldn't delete the saved index: {why}"), true),
                 }
             }
         }
