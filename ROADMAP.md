@@ -6,12 +6,8 @@ background thread and only touches what's on screen. Roughly in the order they'd
 ## Quick to add
 
 - **Finder tags and colours (Mac):** show and set tags, and sort or filter by them. Read only for rows on screen.
-- **Pinned tabs:** tabs that stay at the start and survive "close other tabs".
 - **Folder colours:** a colour per folder, stored in settings, so nothing extra is read from disk.
 - **Open recent from the Dock (Mac):** recent folders in the Dock menu.
-- **Copy as:** copy a path in other forms, such as Markdown link, `file://` or a quoted list.
-- **Select by pattern:** type `*.jpg` to select matching items, using the list already in memory.
-- **Sort by extension, then name:** one more sort key, with no extra reading.
 
 ## Done lately
 
@@ -33,6 +29,8 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - An operation history inside Transfers, kept between runs: search and filters, retry of what's still there, undo
   that refuses if anything changed since or something new is in the way, and jobs cut off by a crash shown as
   interrupted with what looks done and a link to clean up unfinished copies.
+- Pinned tabs, saved searches, smart collections that follow the index, and workspaces that keep each tab's view;
+  select by pattern, copy a path as text, a link or Markdown, and sort by extension.
 - Organizing files by rules: name, extension, kind, size, date and folder conditions, move, copy or rename with
   templates such as `{year}/{month}` or `{kind}`, ready-made rules, a preview showing every file's destination, taken
   names and rules that overlap, and Apply sending ordinary jobs to Transfers, where they can be undone.
@@ -64,8 +62,7 @@ background thread and only touches what's on screen. Roughly in the order they'd
   at start, a file edited in place in a folder whose own date didn't change is only caught once the watcher sees it
   again; a folder renamed or moved is read again rather than moved inside the index; results come in the index's
   order, so clicking a column header doesn't re-sort them; on Linux, very large trees can run out of the system's
-  folder watches, in which case changes are picked up at the next start. Saved searches in the sidebar would build
-  on it.
+  folder watches, in which case changes are picked up at the next start.
 
 - **7z archives:** need a 7z library, which would add weight, so they're left out for now.
 - **Making TAR archives:** only ZIPs are made at the moment.
@@ -78,8 +75,11 @@ background thread and only touches what's on screen. Roughly in the order they'd
   file that appears where a planned name was, between the preview and Apply, still gets a copy name rather than
   the one shown; a run looks at up to 50,000 files.
 - **File details:** show and edit picture details (EXIF), dates and permissions.
-- **Pinned tabs, saved searches and smart collections:** a filter and its search kept as a sidebar item.
-- **Workspace profiles:** named sets of layout and settings, building on saved layouts.
+- **Workspaces and searches, what's left:** a workspace keeps panels, tabs, pins and views, not settings such as the
+  colour scheme or the sidebar's sections, nor a tab's back and forward history, filter or hidden types; dragging a
+  tab within its panel isn't possible yet (Move tab left and right are, and stay among pinned or unpinned tabs);
+  a saved search remembers its folder by path, so it says so once that folder has moved; collections only exist
+  for the index, and search again two seconds after the index settles, not as each file arrives.
 - **Custom commands:** run a chosen program or script on the selection, with output in the transfer list.
 - **Batch rename presets:** save patterns and reuse them, with find and replace.
 - **Live folder sizes in the status bar:** the selection's total, updating as folder sizes arrive.

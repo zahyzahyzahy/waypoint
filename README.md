@@ -28,9 +28,28 @@ because it's signed for your own use rather than through an Apple developer acco
 
 - **Panels and tabs:** split the window right or below as often as you like; each panel has its own
   tabs. Drag tabs between panels, reopen closed tabs, search tabs, and save whole layouts.
+- **Pinned tabs:** right-click a tab and choose Pin tab (or use Pin or unpin this tab). A pinned tab shows a pin,
+  stays before the others, and is left open by Close other tabs, Close tabs to the left or right and Close panel;
+  closing it by itself asks first. Pins are kept with the session and with workspaces.
+- **Workspaces:** Save this workspace keeps the window size, panels, tabs, pins and each tab's view (its mode,
+  sort and columns) under a name. Switch workspace (Ctrl+Alt+W, Cmd+Alt+W on a Mac, or the menu) lists them with
+  the one in use marked, and the window's title names it. The workspace you leave keeps how you left it, and so
+  does the one in use when Waypoint closes, unless Keep changes when switching away is unticked in the switcher.
+  Waypoint starts in the last workspace with the last session. Layouts saved by older versions are workspaces too.
+- **Saved searches and smart collections:** once you've typed a search, the button at the end of the search box
+  offers Save this search, which keeps its text, where it looked (this folder, its subfolders, whole drives or the
+  index) and the file types hidden, under Saved searches in the sidebar. Click one to run it again; right-click to
+  rename or remove it. When searching the index, Make a smart collection keeps an index query such as
+  `type:image modified:<30d` under Collections: it opens as a tab named after it, and searches again by itself
+  whenever the index changes, keeping what's listed and selected until the new results are in. With the index
+  turned off, collections say so and point to its settings.
+- **Select by pattern:** Alt+S, or the right-click menu, selects what's listed whose name fits `*.jpg; IMG_????.*`
+  (`*` is any run of characters, `?` one), on its own or added to what's selected.
+- **Copy path as:** in the right-click menu and the command list: plain text, in quotes, a `file://` link, a
+  Markdown link, or with forward slashes.
 - **Six views:** details, tree, compact list and three icon sizes, with thumbnails.
 - **Columns:** dates, type, size, folder and file counts, and share-of-folder bars. Add, move and resize them.
-- **Sorting and groups:** by name, date, size, type or item count; folders first, last or mixed.
+- **Sorting and groups:** by name, date, size, type, extension or item count; folders first, last or mixed.
 - **Filtering:** type to filter, include all subfolders, hide file types, keep a filter between folders. Once you
   start typing, Backspace only edits the text and the arrows move through the matches. Enter opens the highlighted
   one, Shift+Enter keeps the filter and leaves the box, and Esc undoes the typing, after which Backspace goes up a folder.
@@ -205,3 +224,5 @@ Cmd on a Mac, Ctrl elsewhere. Press Cmd/Ctrl+Shift+P to see and change every key
 | Cmd/Ctrl+Z | Undo the last rename, move or copy |
 | Cmd/Ctrl+K | Connect to a shared folder |
 | Shift+F10 | Right-click menu |
+| Alt+S | Select by pattern, such as `*.jpg` |
+| Cmd/Ctrl+Alt+W | Switch workspace |
