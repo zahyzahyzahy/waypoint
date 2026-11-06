@@ -43,6 +43,13 @@ pub struct Inspector {
     pub pan: Vec2,
     pub checkerboard: bool,
     pub size: f32,
+    pub find: String,
+    pub find_open: bool,
+    /// The find box should take the text cursor.
+    pub find_focus: bool,
+    /// JSON and tables are shown as their text.
+    pub raw: bool,
+    pub view: crate::ui::inspector::PreviewState,
 }
 
 impl Inspector {
@@ -65,6 +72,11 @@ impl Inspector {
             pan: Vec2::ZERO,
             checkerboard: true,
             size: 320.0,
+            find: String::new(),
+            find_open: false,
+            find_focus: false,
+            raw: false,
+            view: crate::ui::inspector::PreviewState::default(),
         }
     }
 }
@@ -320,6 +332,7 @@ pub struct Shared {
     pub focus_sidebar_filter: bool,
     pub collapsed_sections: HashSet<String>,
     pub loader: Loader,
+    pub player: crate::player::Player,
     pub worker: Worker,
     pub clip: Clip,
     pub clipboard: Option<arboard::Clipboard>,
@@ -564,6 +577,7 @@ impl App {
             focus_sidebar_filter: false,
             collapsed_sections: saved.collapsed_sections.into_iter().collect(),
             loader: Loader::new(ctx.clone()),
+            player: crate::player::Player::default(),
             worker: Worker::with_history(ctx.clone(), history_file(options.screenshot.is_some())),
             clip: Clip::default(),
             clipboard: arboard::Clipboard::new().ok(),

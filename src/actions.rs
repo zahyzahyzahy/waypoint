@@ -261,9 +261,27 @@ impl App {
             A::TreeOpen | A::TreeClose | A::TreeOpenAll | A::TreeCloseAll => self.tree_command(action, ctx),
 
             A::ToggleInspector => {
+                let panel = self.sh.active_panel;
                 let inspector = &mut self.panel_mut().inspector;
                 inspector.open = !inspector.open;
+                // Closing the inspector stops the sound it was playing.
+                if !self.panel().inspector.open && self.sh.player.owner == panel {
+                    self.sh.player.stop();
+                }
             }
+            A::InspectorFind => self.with_inspector(|i| {
+                i.open = true;
+                i.find_open = !i.find_open;
+                i.find_focus = i.find_open;
+                i.find.clear();
+            }),
+            A::InspectorRaw => self.with_inspector(|i| i.raw = !i.raw),
+            A::InspectorNextPage => self.with_inspector(|i| i.view.page_step += 1),
+            A::InspectorPreviousPage => self.with_inspector(|i| i.view.page_step -= 1),
+            A::PlayPause => self.with_inspector(|i| {
+                i.open = true;
+                i.view.toggle_play = true;
+            }),
             A::InspectorDetails => self.with_inspector(|i| i.details = !i.details),
             A::InspectorLayout => {
                 let current = self.panel().inspector.side.unwrap_or(self.sh.settings.inspector_side);

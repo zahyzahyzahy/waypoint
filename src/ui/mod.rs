@@ -5,7 +5,7 @@ pub mod connect;
 pub mod settings_page;
 mod context_menu;
 mod files;
-mod inspector;
+pub mod inspector;
 mod options;
 mod overlays;
 mod sidebar;
