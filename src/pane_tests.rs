@@ -605,3 +605,51 @@ fn a_view_saved_before_extension_sorting_still_loads() {
     let back: ViewSettings = ron::from_str(&ron::ser::to_string(&new).unwrap()).unwrap();
     assert_eq!(back.sort, SortKey::Extension);
 }
+
+/// The index's results are shown in the order it gave them, until a column header is clicked;
+/// choosing one of the index's own orders again goes back to that.
+#[test]
+fn index_results_follow_a_clicked_column() {
+    let (mut pane, ctx) = pane_with(&["b.txt", "c.txt", "a.txt"]);
+    // As the index might give them: best match first, which is no column's order.
+    pane.entries.sort_by(|x, y| y.name.cmp(&x.name));
+    pane.deep = true;
+    pane.indexed = true;
+    pane.view_settings.sort = SortKey::Name;
+    pane.view_settings.ascending = true;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["c.txt", "b.txt", "a.txt"], "the index's order is kept");
+    assert_eq!(pane.cursor, Some(0), "the best match is ready for Enter");
+
+    pane.sort_index_by_column(SortKey::Name, true, &ctx);
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["a.txt", "b.txt", "c.txt"], "sorted by the clicked column");
+    assert!(pane.deep_start_at.is_none(), "nothing was capped, so the index isn't asked again");
+
+    pane.view_settings.ascending = false;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["c.txt", "b.txt", "a.txt"], "and either way round");
+
+    // Outside the index's results, a header click changes nothing about this.
+    pane.indexed = false;
+    pane.index_by_column = false;
+    pane.sort_index_by_column(SortKey::Name, true, &ctx);
+    assert!(!pane.index_by_column);
+    cleanup(&pane);
+}
+
+/// When the index kept only the best of many, a column it can order by asks it again that way.
+#[test]
+fn a_capped_index_search_is_asked_again_in_the_columns_order() {
+    let (mut pane, ctx) = pane_with(&["a.txt"]);
+    pane.deep = true;
+    pane.indexed = true;
+    pane.search_note = Some("50,000 found, showing the best 20,000".into());
+    pane.sort_index_by_column(SortKey::Size, false, &ctx);
+    assert_eq!(pane.index_sort, crate::index::ResultSort::Size);
+    assert!(pane.deep_start_at.is_some(), "searched again, biggest first");
+    pane.deep_start_at = None;
+    pane.sort_index_by_column(SortKey::Size, true, &ctx);
+    assert!(pane.deep_start_at.is_none(), "the index has no smallest-first order to ask for");
+    cleanup(&pane);
+}

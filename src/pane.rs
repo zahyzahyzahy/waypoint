@@ -124,6 +124,9 @@ pub struct Pane {
     pub indexed: bool,
     index: Option<crate::index::IndexHandle>,
     pub index_sort: crate::index::ResultSort,
+    /// A column header was clicked while showing the index's results, so they're sorted by the
+    /// view's column rather than shown in the index's order. Choosing an index order clears it.
+    pub index_by_column: bool,
     /// What the search had to say about its results, such as how many there were.
     pub search_note: Option<String>,
     deep_guard: Option<CancelOnDrop>,
@@ -202,6 +205,7 @@ impl Pane {
             indexed: false,
             index: None,
             index_sort: crate::index::ResultSort::Relevance,
+            index_by_column: false,
             search_note: None,
             deep_guard: None,
             deep_start_at: None,
@@ -528,12 +532,40 @@ impl Pane {
         self.index = Some(index);
         let resort = self.indexed && self.deep && self.index_sort != sort;
         self.index_sort = sort;
+        if std::mem::take(&mut self.index_by_column) {
+            self.mark_view_dirty();
+        }
         if resort {
             self.deep_start_at = Some(Instant::now());
             ctx.request_repaint();
         } else {
             self.set_search_scope(SearchScope::Index, &[], ctx);
         }
+    }
+
+    /// A column header was clicked while the index's results are shown: they're sorted by that
+    /// column from now on. When the index caps what it gives, it's asked again in the nearest of
+    /// its own orders, so the ones kept are the first by that column, not only the best matches.
+    pub fn sort_index_by_column(&mut self, key: crate::fsops::SortKey, ascending: bool, ctx: &egui::Context) {
+        use crate::{fsops::SortKey, index::ResultSort};
+        if !(self.deep && self.indexed) {
+            return;
+        }
+        self.index_by_column = true;
+        let nearest = match (key, ascending) {
+            (SortKey::Name, true) => Some(ResultSort::Name),
+            (SortKey::Modified, false) => Some(ResultSort::Modified),
+            (SortKey::Size, false) => Some(ResultSort::Size),
+            _ => None,
+        };
+        let capped = self.search_note.as_deref().is_some_and(|note| note.contains("showing the best"));
+        if let Some(nearest) = nearest.filter(|nearest| capped && *nearest != self.index_sort) {
+            self.index_sort = nearest;
+            self.quiet_rerun = true;
+            self.deep_start_at = Some(Instant::now());
+            ctx.request_repaint();
+        }
+        self.mark_view_dirty();
     }
 
     /// Searches the index again without emptying the list first, for a collection whose results
@@ -898,9 +930,11 @@ impl Pane {
         self.last_rebuild = Instant::now();
         self.view_generation += 1;
         let cursor_entry = self.cursor.and_then(|at| self.view.get(at).copied());
-        // The index has already matched and ordered its results; they're shown as they came.
-        let index_order = self.deep && self.indexed;
-        let needle = if index_order { String::new() } else { self.filter.trim().to_lowercase() };
+        // The index has already matched and ordered its results; they're shown as they came,
+        // unless a column header has been clicked since.
+        let index_results = self.deep && self.indexed;
+        let index_order = index_results && !self.index_by_column;
+        let needle = if index_results { String::new() } else { self.filter.trim().to_lowercase() };
 
         for entry in &mut self.entries {
             entry.recent = opts.recents.contains_key(&entry.path);
@@ -962,7 +996,7 @@ impl Pane {
 
         self.cursor = cursor_entry.and_then(|entry| self.view.iter().position(|&i| i == entry));
         self.anchor = self.cursor.or(self.anchor.filter(|a| *a < self.view.len()));
-        if self.cursor.is_none() && (!needle.is_empty() || index_order) && !self.view.is_empty() {
+        if self.cursor.is_none() && (!needle.is_empty() || index_results) && !self.view.is_empty() {
             // While filtering, the best match is ready for Enter.
             self.cursor = Some(0);
             self.anchor = Some(0);

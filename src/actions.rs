@@ -693,19 +693,19 @@ impl App {
                 *spacing = (*spacing + if action == A::SpacingMore { 1.0 } else { -1.0 }).clamp(*SPACING_RANGE.start(), *SPACING_RANGE.end());
             }
 
-            A::SortName => self.sort_by(SortKey::Name),
-            A::SortModified => self.sort_by(SortKey::Modified),
-            A::SortCreated => self.sort_by(SortKey::Created),
-            A::SortAccessed => self.sort_by(SortKey::Accessed),
-            A::SortType => self.sort_by(SortKey::Kind),
-            A::SortSize => self.sort_by(SortKey::Size),
-            A::SortItems => self.sort_by(SortKey::Items),
-            A::SortDeleted => self.sort_by(SortKey::Deleted),
-            A::SortOriginal => self.sort_by(SortKey::Original),
-            A::SortFree => self.sort_by(SortKey::FreeSpace),
-            A::SortFileSystem => self.sort_by(SortKey::FileSystem),
-            A::SortPercent => self.sort_by(SortKey::PercentFull),
-            A::SortExtension => self.sort_by(SortKey::Extension),
+            A::SortName => self.sort_by(SortKey::Name, ctx),
+            A::SortModified => self.sort_by(SortKey::Modified, ctx),
+            A::SortCreated => self.sort_by(SortKey::Created, ctx),
+            A::SortAccessed => self.sort_by(SortKey::Accessed, ctx),
+            A::SortType => self.sort_by(SortKey::Kind, ctx),
+            A::SortSize => self.sort_by(SortKey::Size, ctx),
+            A::SortItems => self.sort_by(SortKey::Items, ctx),
+            A::SortDeleted => self.sort_by(SortKey::Deleted, ctx),
+            A::SortOriginal => self.sort_by(SortKey::Original, ctx),
+            A::SortFree => self.sort_by(SortKey::FreeSpace, ctx),
+            A::SortFileSystem => self.sort_by(SortKey::FileSystem, ctx),
+            A::SortPercent => self.sort_by(SortKey::PercentFull, ctx),
+            A::SortExtension => self.sort_by(SortKey::Extension, ctx),
 
             A::GroupNone => self.group_by(GroupKey::None),
             A::GroupName => self.group_by(GroupKey::Name),
@@ -1007,9 +1007,13 @@ impl App {
         }
     }
 
-    pub fn sort_by(&mut self, key: SortKey) {
+    pub fn sort_by(&mut self, key: SortKey, ctx: &egui::Context) {
+        let pane = self.pane();
+        // The first click on a column over the index's results sorts by it as it stands, rather
+        // than turning round an order that was never shown.
+        let first_over_index = pane.deep && pane.indexed && !pane.index_by_column;
         self.edit_view(|view| {
-            if view.sort == key {
+            if view.sort == key && !first_over_index {
                 view.ascending = !view.ascending;
             } else {
                 view.sort = key;
@@ -1017,6 +1021,8 @@ impl App {
                 view.ascending = matches!(key, SortKey::Name | SortKey::Kind | SortKey::Extension | SortKey::Original | SortKey::FileSystem);
             }
         });
+        let ascending = self.pane().view_settings.ascending;
+        self.pane_mut().sort_index_by_column(key, ascending, ctx);
     }
 
     fn group_by(&mut self, key: GroupKey) {

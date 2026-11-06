@@ -624,7 +624,7 @@ fn search_scope_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
             ui.separator();
             ui.label(RichText::new("Order results by").size(11.5).color(faint));
             for (sort, label) in crate::index::RESULT_SORTS {
-                if ui.radio(sh.settings.index.sort == *sort, *label).clicked() {
+                if ui.radio(sh.settings.index.sort == *sort && !panel.pane().index_by_column, *label).clicked() {
                     sh.settings.index.sort = *sort;
                     let handle = index.handle();
                     panel.pane_mut().search_index(handle, *sort, &ctx);
