@@ -33,10 +33,22 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - An operation history inside Transfers, kept between runs: search and filters, retry of what's still there, undo
   that refuses if anything changed since or something new is in the way, and jobs cut off by a crash shown as
   interrupted with what looks done and a link to clean up unfinished copies.
+- Richer previews in the inspector: coloured code in twenty languages with find, JSON trees with copying and exact
+  error places, sortable CSV and TSV tables, PDFs page by page, sound with tags, cover art and playback, and video
+  frames and details. Every reader is bounded and tested against damaged and cut-off files.
 
 ## Worth some thought
 
-- **Next:** richer previews (video, audio, code colours, JSON, CSV and PDF pages).
+- **Previews, what's left:** sound plays inside Waypoint only on Windows and Macs (Linux opens the system's
+  player), there's no seeking on a Mac, and video always opens in the system's player: playing it in the window
+  would need a decoder library, and the ones that exist compile C code. A pure-Rust sound library (rodio) was
+  considered and left out, because its Linux sound backend builds against the system's C sound library and it brings
+  a large set of decoders. Only the first page of a PDF shows on a Mac, as PDFKit isn't linked. Video details come
+  from Waypoint's own reading for MP4 and MOV, and from the system for everything else, so on Linux an MKV or AVI
+  shows no length. Colours come from a small tokenizer per language, not a full parser, so unusual code (heredocs,
+  nested template strings, Markdown emphasis) can be coloured slightly wrong; HTML's scripts and styles stay plain.
+  Find works in text and JSON trees, not tables (the filter box does that). Playback in the window hasn't been heard
+  on this build machine, which has no sound output; Windows's error is shown when that's so.
 - **Operation history, what's left:** Ctrl/Cmd+Z only reaches this run's jobs (older ones are undone from Transfers);
   there's no redo; deleting for good and emptying the trash can't be undone, and restoring from the trash isn't kept
   for retrying after a restart; an interrupted duplicate, link, resize or extraction can't tell how far it got, so it's
@@ -59,7 +71,6 @@ background thread and only touches what's on screen. Roughly in the order they'd
   folder), but haven't been seen for real. On Windows, hard links in the space map and folder sizes are counted once
   per name, since telling them apart would mean opening every file.
 - **Rules for tidying:** move or rename files that match a pattern, previewed first, then carried out as a job.
-- **Previews:** video and audio playback, syntax colours for code, and tables for JSON and CSV in the inspector.
 - **File details:** show and edit picture details (EXIF), dates and permissions.
 - **Pinned tabs, saved searches and smart collections:** a filter and its search kept as a sidebar item.
 - **Workspace profiles:** named sets of layout and settings, building on saved layouts.
@@ -77,7 +88,8 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - **Browse the network:** list computers on the network, not only shares you type in.
 - **More of GitHub:** commits, pull requests, and thumbnails of pictures in a repository. It's read only for now.
 - **Trash on other Mac drives:** put back from a USB drive's own trash as well as the home one.
-- **Pictures for every kind of file (Windows):** ask Windows's own thumbnail store, so videos and documents get pictures too.
+- **Pictures for every kind of file:** the inspector already asks the system's thumbnails for videos; the list's
+  icon views could do the same for videos and documents.
 - **Plugins:** let people add commands to the menu and the command list.
 - **Drag files out to other apps:** needs the system's own drag support, which the window library doesn't offer yet.
 - **Real window translucency (Mac):** the sidebar showing the desktop through it, as Finder's does.

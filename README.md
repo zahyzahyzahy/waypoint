@@ -37,7 +37,34 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Hints:** rest the pointer on a file or folder for three quarters of a second to see its details. Buttons and
   other controls say what they do and which keys do the same.
 - **Folder sizes:** worked out in the background and usable for sorting.
-- **Inspector:** details and previews of pictures and PDFs (zoom and pan), text (line numbers, wrap, filter) and folders.
+- **Inspector:** details and previews of pictures (zoom and pan), text (line numbers, wrap, filter) and folders, plus:
+  - **Code** in Rust, C and C++, JavaScript and TypeScript, Python, Go, Java, C#, shell and PowerShell, HTML and XML,
+    CSS, JSON, YAML, TOML, settings files, SQL and Markdown is coloured. The find button (Alt+Shift+F) marks every
+    match; Enter and Shift+Enter, or the arrows, step through them. Only the first 512 KB of a file is read, and it
+    says so.
+  - **JSON** opens as a tree: click the arrows to open and close objects and lists, or open or close everything from
+    the toolbar. Find searches names and values and opens whatever holds a match. Right-click a value to copy it (a
+    string's text, anything else as the file writes it), its path such as `$.users[2].name`, or its name. JSON that
+    doesn't parse says what's wrong and where (line and column), and is shown as coloured text with that line marked.
+    Files up to 16 MB become trees; bigger ones are shown as text. The tree button switches between tree and text.
+  - **CSV and TSV** open as a table. The delimiter is worked out (comma, semicolon, tab or bar), quoted fields can
+    hold commas, doubled quotes and line breaks, and rows with too many or too few fields are kept and counted.
+    Click a heading to sort, and again to reverse; columns that are all numbers (with `$`, `%` or `1,234` allowed)
+    sort as numbers. The filter box keeps matching rows. Right-click to copy a cell or a row. The first 10,000 rows
+    (or 32 MB) are read, and it says when there's more.
+  - **PDFs** page by page, with the arrows above the page or Alt+PageDown and Alt+PageUp, and zoom with the scroll
+    wheel. Pages are drawn in the background, sharper once zoomed in, and the next page is drawn ahead. On a Mac
+    only the first page can be shown, since the system's thumbnail maker draws nothing else.
+  - **Sound:** length, format, sample rate, channels, bit depth and bit rate, and the title, artist, album, year,
+    track, genre and cover art inside MP3 (ID3v1 and ID3v2.2 to 2.4), FLAC, Ogg Vorbis and Opus, WAV and M4A files,
+    all read by Waypoint itself. Play, pause and stop in the inspector: on Windows through the system's Media Control
+    Interface (click the bar to move through it), on a Mac with the system's `afplay` (no moving through it there).
+    Choosing something else stops it. On Linux the Play button opens the system's player.
+  - **Video:** a frame from the system's thumbnails (Windows Explorer's, or Quick Look's on a Mac), and the length,
+    picture size, frame rate and codecs, read from MP4 and MOV files directly and from the system's file properties
+    for others such as MKV and AVI. Videos don't play inside Waypoint: Play opens the system's player.
+  - Everything is read in the background with limits on size and depth, and files are only read, never run. Damaged
+    or truncated files show what could be read.
 - **Thumbnails:** pictures, SVG drawings and the first page of PDFs, using the system's own PDF reader.
 - **Resizing pictures:** right-click pictures and choose a size to make resized copies. The sizes, how pictures
   fit and the JPEG quality are under Settings, Resizing pictures.
@@ -153,6 +180,7 @@ Cmd on a Mac, Ctrl elsewhere. Press Cmd/Ctrl+Shift+P to see and change every key
 | Tab | Next panel |
 | Cmd/Ctrl+Shift+1 to 6 | Change view |
 | Space | Quick Look on a Mac, the inspector elsewhere |
+| Alt+Shift+F | Find in the inspector's preview |
 | F2 | Rename (Tab carries on to the next item) |
 | Shift+F2 | Rename many at once |
 | Cmd/Ctrl+C, X, V, D | Copy, cut, paste, duplicate |
