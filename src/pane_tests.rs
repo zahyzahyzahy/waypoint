@@ -547,3 +547,41 @@ fn speed_on_a_huge_folder() {
     pane.move_cursor(1, false);
     println!("arrow key with everything selected: {:?}", started.elapsed());
 }
+
+#[test]
+fn wildcards_select_what_fits_and_can_add_to_the_selection() {
+    let (mut pane, _ctx) = pane_with(&["a.JPG", "b.jpg", "c.png", "d.txt", "photos/"]);
+    assert_eq!(pane.select_matching("*.jpg", false), 2, "case doesn't matter");
+    assert_eq!(pane.selected_count, 2);
+    assert_eq!(pane.select_matching("*.png; *.txt", true), 2);
+    assert_eq!(pane.selected_count, 4, "added to what was selected");
+    assert_eq!(pane.select_matching("?.txt", false), 1);
+    assert_eq!(pane.selected_count, 1, "without adding, the rest is let go");
+    pane.filter = "png".into();
+    pane.rebuild_view(&opts());
+    assert_eq!(pane.select_matching("*", false), 1, "only what's listed is ever selected");
+    cleanup(&pane);
+}
+
+#[test]
+fn sorting_by_extension_groups_endings_then_names() {
+    let (mut pane, _ctx) = pane_with(&["b.txt", "a.zip", "c.TXT", "readme", "a.txt", "docs/"]);
+    pane.view_settings.sort = SortKey::Extension;
+    pane.view_settings.folder_order = FolderOrder::Mixed;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["docs", "readme", "a.txt", "b.txt", "c.TXT", "a.zip"]);
+    pane.view_settings.ascending = false;
+    pane.rebuild_view(&opts());
+    assert_eq!(visible(&pane), ["a.zip", "c.TXT", "b.txt", "a.txt", "readme", "docs"]);
+    cleanup(&pane);
+}
+
+#[test]
+fn a_view_saved_before_extension_sorting_still_loads() {
+    let old = ron::ser::to_string(&ViewSettings::default()).unwrap();
+    let back: ViewSettings = ron::from_str(&old).unwrap();
+    assert_eq!(back.sort, SortKey::Name);
+    let new = ViewSettings { sort: SortKey::Extension, ..ViewSettings::default() };
+    let back: ViewSettings = ron::from_str(&ron::ser::to_string(&new).unwrap()).unwrap();
+    assert_eq!(back.sort, SortKey::Extension);
+}

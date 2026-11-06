@@ -244,6 +244,8 @@ pub enum Modal {
     ContextMenu(Box<crate::menu::MenuState>),
     Connect(crate::ui::connect::ConnectState),
     Organize(Box<crate::ui::organize::OrganizeState>),
+    /// Selecting by a pattern such as *.jpg; added to what's selected, or instead of it.
+    SelectPattern { text: String, add: bool, fresh: bool },
 }
 
 pub struct Toast {
@@ -361,6 +363,8 @@ pub struct Shared {
     pub folder_views: HashMap<PathBuf, SavedView>,
     pub quick_commands: Vec<String>,
     pub menu_pins: Vec<String>,
+    /// What was last typed into Select by pattern, offered again next time.
+    pub last_pattern: String,
     /// Jobs in the transfer list that Undo takes back, newest last. Only this run's.
     pub undo: Vec<u64>,
     /// The Transfers window's search, filters and questions.
@@ -601,6 +605,7 @@ impl App {
             folder_views: saved.folder_views,
             quick_commands: if saved.quick_commands.is_empty() { default_quick_commands() } else { saved.quick_commands },
             menu_pins: saved.menu_pins,
+            last_pattern: "*.".to_owned(),
             undo: Vec::new(),
             history_view: Default::default(),
             #[cfg(target_os = "macos")]

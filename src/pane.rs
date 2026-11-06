@@ -1116,7 +1116,17 @@ impl Pane {
         self.recount();
     }
 
+    /// Selects what's listed whose name fits the patterns, such as `*.jpg; *.png`. With `add`, it
+    /// keeps what's selected already. Gives back how many matched.
+    pub fn select_matching(&mut self, patterns: &str, add: bool) -> usize {
+        let matching: Vec<usize> = self.view.iter().enumerate().filter(|(_, index)| crate::organize::matches_any(patterns, &self.entries[**index as usize].name)).map(|(at, _)| at).collect();
+        let count = matching.len();
+        self.select_positions(matching.into_iter(), add);
+        count
+    }
+
     pub fn select_all(&mut self) {
+
         for pos in 0..self.view.len() {
             let index = self.view[pos] as usize;
             self.entries[index].selected = true;

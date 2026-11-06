@@ -336,6 +336,7 @@ fn view_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
             ("Date created", SortKey::Created, Action::SortCreated),
             ("Date accessed", SortKey::Accessed, Action::SortAccessed),
             ("Type", SortKey::Kind, Action::SortType),
+            ("Extension", SortKey::Extension, Action::SortExtension),
             ("Size", SortKey::Size, Action::SortSize),
             ("Number of items", SortKey::Items, Action::SortItems),
         ];

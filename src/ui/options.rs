@@ -261,7 +261,43 @@ pub fn save_layout(app: &mut App, ui: &mut Ui, mut name: String, mut fresh: bool
     Some(Modal::SaveLayout { name, fresh })
 }
 
-pub fn confirm_delete(app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option<Modal> {
+/// A small prompt for a pattern such as `*.jpg`, selecting what fits it in the active panel.
+pub fn select_pattern(app: &mut App, ui: &mut Ui, mut text: String, mut add: bool, mut fresh: bool) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    let p = app.sh.palette;
+    let (mut apply, mut close) = (false, false);
+    let count = app.pane().view.iter().filter(|&&index| crate::organize::matches_any(&text, &app.pane().entries[index as usize].name)).count();
+    egui::Modal::new(gid("select-pattern")).frame(Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(16))).show(&ctx, |ui| {
+        ui.set_width(360.0);
+        ui.label(RichText::new("Select by pattern").size(16.0).strong());
+        ui.label(RichText::new("* stands for anything, ? for one character. Separate several with ;").color(p.dim));
+        let response = ui.add(TextEdit::singleline(&mut text).hint_text("*.jpg; *.png").desired_width(f32::INFINITY));
+        if fresh {
+            response.request_focus();
+            fresh = false;
+        }
+        apply = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.checkbox(&mut add, "Add to what's selected");
+        ui.label(RichText::new(format!("{count} of {} items match", app.pane().view.len())).size(12.0).color(p.faint));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            apply |= ui.button("Select").clicked();
+            close = ui.button("Cancel").clicked();
+        });
+    });
+    if close || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        return None;
+    }
+    if apply {
+        let selected = app.pane_mut().select_matching(&text, add);
+        app.sh.last_pattern = text;
+        app.sh.say(format!("{selected} {} match", if selected == 1 { "item" } else { "items" }), false);
+        return None;
+    }
+    Some(Modal::SelectPattern { text, add, fresh })
+}
+
+pub fn confirm_delete(
+app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option<Modal> {
     let ctx = ui.ctx().clone();
     let p = app.sh.palette;
     let in_trash = fsextra::is_trash(&app.pane().dir);

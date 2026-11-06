@@ -101,6 +101,7 @@ impl App {
                 pane.select_positions(matching.into_iter(), false);
             }
             A::ComparePanels => self.compare_panels(ctx),
+            A::SelectPattern => self.sh.modal = Some(Modal::SelectPattern { text: self.sh.last_pattern.clone(), add: false, fresh: true }),
             A::SyncPanels => {
                 if let Some((here, there)) = self.panel_pair() {
                     // Left and right as they are on screen: the panel that comes first is the left.
@@ -447,20 +448,31 @@ impl App {
                 pane.center_on = pane.cursor;
             }
 
-            A::CopyPath | A::CopyPathSmart => {
+            A::CopyPath | A::CopyPathSmart | A::CopyPathPlain | A::CopyPathUrl | A::CopyPathMarkdown | A::CopyPathForward => {
                 let mut paths = self.pane().selected_paths();
                 if paths.is_empty() {
                     paths.push(self.pane().dir.clone());
                 }
+                let format = match action {
+                    A::CopyPath => Some(fsextra::PathFormat::Quoted),
+                    A::CopyPathPlain => Some(fsextra::PathFormat::Plain),
+                    A::CopyPathUrl => Some(fsextra::PathFormat::Url),
+                    A::CopyPathMarkdown => Some(fsextra::PathFormat::Markdown),
+                    A::CopyPathForward => Some(fsextra::PathFormat::ForwardSlashes),
+                    _ => None,
+                };
                 let text: Vec<String> = paths
                     .iter()
                     .map(|p| {
                         let text = p.to_string_lossy();
-                        if action == A::CopyPathSmart { fsextra::quote_if_needed(&text) } else { format!("\"{text}\"") }
+                        match format {
+                            Some(format) => fsextra::path_as(p, format),
+                            None => fsextra::quote_if_needed(&text),
+                        }
                     })
                     .collect();
                 self.sh.copy_text(text.join("\n"));
-                self.sh.say("Path copied", false);
+                self.sh.say(if paths.len() == 1 { "Path copied".to_owned() } else { format!("{} paths copied", paths.len()) }, false);
             }
 
             A::ToggleBookmark => {
@@ -666,6 +678,7 @@ impl App {
             A::SortFree => self.sort_by(SortKey::FreeSpace),
             A::SortFileSystem => self.sort_by(SortKey::FileSystem),
             A::SortPercent => self.sort_by(SortKey::PercentFull),
+            A::SortExtension => self.sort_by(SortKey::Extension),
 
             A::GroupNone => self.group_by(GroupKey::None),
             A::GroupName => self.group_by(GroupKey::Name),
@@ -974,7 +987,7 @@ impl App {
             } else {
                 view.sort = key;
                 // People usually want the newest and biggest first.
-                view.ascending = matches!(key, SortKey::Name | SortKey::Kind | SortKey::Original | SortKey::FileSystem);
+                view.ascending = matches!(key, SortKey::Name | SortKey::Kind | SortKey::Extension | SortKey::Original | SortKey::FileSystem);
             }
         });
     }

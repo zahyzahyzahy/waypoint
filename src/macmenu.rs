@@ -155,6 +155,7 @@ impl MacMenu {
             Some(("Select None", A::SelectNone)),
             Some(("Invert Selection", A::InvertSelection)),
             Some(("Select Same Type", A::SelectSameType)),
+            Some(("Select by Pattern…", A::SelectPattern)),
             Some(("Compare with Next Panel", A::ComparePanels)),
             Some(("Compare and Sync…", A::SyncPanels)),
             None,

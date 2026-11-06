@@ -518,6 +518,8 @@ pub enum SortKey {
     FreeSpace,
     FileSystem,
     PercentFull,
+    /// The ending after the last dot, then the name. Folders and files without one come first.
+    Extension,
 }
 
 /// Where folders go relative to files in a listing.
@@ -624,6 +626,7 @@ pub fn compare(a: &Entry, b: &Entry, key: SortKey, ascending: bool, order: Folde
         SortKey::FreeSpace => free(a).cmp(&free(b)),
         SortKey::FileSystem => optional_text(a.drive.as_ref().map(|d| d.file_system.as_str()), b.drive.as_ref().map(|d| d.file_system.as_str())),
         SortKey::PercentFull => full(a).cmp(&full(b)),
+        SortKey::Extension => a.extension().cmp(b.extension()),
     };
     let by_key = by_key.then_with(|| natural_cmp(&a.name, &b.name));
     let by_key = if ascending { by_key } else { by_key.reverse() };

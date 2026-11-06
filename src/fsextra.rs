@@ -592,6 +592,57 @@ pub fn quote_if_needed(path: &str) -> String {
     }
 }
 
+/// The ways a path can be copied as text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathFormat {
+    Plain,
+    Quoted,
+    /// A `file://` address, with anything unusual written as %XX.
+    Url,
+    /// `[name](file:///...)`.
+    Markdown,
+    /// With / between folders, even on Windows.
+    ForwardSlashes,
+}
+
+/// A path written out in one of the forms people paste elsewhere.
+pub fn path_as(path: &Path, format: PathFormat) -> String {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| text.trim_start_matches(r"\\?\").to_owned());
+    match format {
+        PathFormat::Plain => text,
+        PathFormat::Quoted => format!("\"{text}\""),
+        PathFormat::ForwardSlashes => text.replace('\\', "/"),
+        PathFormat::Url => file_url(&text),
+        PathFormat::Markdown => {
+            let name = path.file_name().map_or_else(|| text.clone(), |name| name.to_string_lossy().into_owned());
+            let name = name.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
+            format!("[{name}]({})", file_url(&text))
+        }
+    }
+}
+
+/// `C:\My files\a.txt` becomes `file:///C:/My%20files/a.txt`; `\\server\share` becomes `file://server/share`.
+fn file_url(text: &str) -> String {
+    let slashed = text.replace('\\', "/");
+    let (prefix, rest) = if let Some(share) = slashed.strip_prefix("//") {
+        ("file://", share.to_owned())
+    } else if slashed.starts_with('/') {
+        ("file://", slashed)
+    } else {
+        ("file:///", slashed)
+    };
+    let mut out = String::from(prefix);
+    for byte in rest.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------------------------------------------
 // Renaming many files at once
 
@@ -736,6 +787,22 @@ pub fn run_batch(plan: &[(PathBuf, String)]) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_copy_in_every_form() {
+        let path = if cfg!(windows) { PathBuf::from(r"C:\My files\a (1).txt") } else { PathBuf::from("/My files/a (1).txt") };
+        let start = if cfg!(windows) { "C:\\My files\\a (1).txt" } else { "/My files/a (1).txt" };
+        assert_eq!(path_as(&path, PathFormat::Plain), start);
+        assert_eq!(path_as(&path, PathFormat::Quoted), format!("\"{start}\""));
+        let url = if cfg!(windows) { "file:///C:/My%20files/a%20%281%29.txt" } else { "file:///My%20files/a%20%281%29.txt" };
+        assert_eq!(path_as(&path, PathFormat::Url), url);
+        assert_eq!(path_as(&path, PathFormat::Markdown), format!("[a (1).txt]({url})"));
+        assert_eq!(path_as(&path, PathFormat::ForwardSlashes), start.replace('\\', "/"));
+        assert_eq!(file_url(r"\\server\share\b.txt"), "file://server/share/b.txt");
+        assert_eq!(path_as(Path::new(r"\\?\C:\x"), PathFormat::Plain), r"C:\x");
+        assert_eq!(file_url("C:/caf\u{e9}"), "file:///C:/caf%C3%A9");
+        assert_eq!(path_as(Path::new("/a/[b].md"), PathFormat::Markdown), "[\\[b\\].md](file:///a/%5Bb%5D.md)");
+    }
 
     #[test]
     fn time_taken_reads_as_the_original_writes_it() {

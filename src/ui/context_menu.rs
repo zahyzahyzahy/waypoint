@@ -37,6 +37,8 @@ pub const FILE_ITEMS: &[(&str, &str)] = &[
     ("Copy", "Copy"),
     ("CopyName", "Copy name"),
     ("SelectSameType", "Select same type"),
+    ("SelectPattern", "Select by pattern"),
+    ("Copy path as", "Copy path as"),
     ("CopyToNextPanel", "Copy to next panel"),
     ("MoveToNextPanel", "Move to next panel"),
     ("Duplicate", "Duplicate"),
@@ -66,6 +68,8 @@ pub const FOLDER_ITEMS: &[(&str, &str)] = &[
     ("PasteShortcut", "Paste shortcut"),
     ("New", "New"),
     ("CopyPath", "Copy path"),
+    ("Copy path as", "Copy path as"),
+    ("SelectPattern", "Select by pattern"),
     ("ToggleBookmark", "Bookmark this folder"),
     ("OpenTerminal", "Open terminal here"),
     ("SplitRight", "Split right"),
@@ -96,7 +100,7 @@ fn sort_group(keymap: &Keymap, current: SortKey, dir: &std::path::Path) -> MenuI
     } else if fsextra::is_trash(dir) {
         choices.extend([("Original location", Action::SortOriginal, SortKey::Original), ("Date deleted", Action::SortDeleted, SortKey::Deleted), ("Type", Action::SortType, SortKey::Kind), ("Size", Action::SortSize, SortKey::Size)]);
     } else {
-        choices.extend([("Date modified", Action::SortModified, SortKey::Modified), ("Date created", Action::SortCreated, SortKey::Created), ("Date accessed", Action::SortAccessed, SortKey::Accessed), ("Type", Action::SortType, SortKey::Kind), ("Size", Action::SortSize, SortKey::Size), ("Number of items", Action::SortItems, SortKey::Items)]);
+        choices.extend([("Date modified", Action::SortModified, SortKey::Modified), ("Date created", Action::SortCreated, SortKey::Created), ("Date accessed", Action::SortAccessed, SortKey::Accessed), ("Type", Action::SortType, SortKey::Kind), ("Extension", Action::SortExtension, SortKey::Extension), ("Size", Action::SortSize, SortKey::Size), ("Number of items", Action::SortItems, SortKey::Items)]);
     }
     let mut children: Vec<MenuItem> = choices.into_iter().map(|(label, action, key)| MenuItem::action(keymap, label, action).choice(key == current)).collect();
     children.push(MenuItem::action(keymap, "Folders first, files first or mixed", Action::CycleFolderOrder).starting_group());
@@ -116,7 +120,21 @@ fn group_group(keymap: &Keymap, current: GroupKey, dir: &std::path::Path) -> Men
     MenuItem::group("Group by", children)
 }
 
+fn copy_path_group(keymap: &Keymap) -> MenuItem {
+    MenuItem::group(
+        "Copy path as",
+        vec![
+            MenuItem::action(keymap, "Plain text", Action::CopyPathPlain),
+            MenuItem::action(keymap, "In quotes", Action::CopyPath),
+            MenuItem::action(keymap, "file:// link", Action::CopyPathUrl),
+            MenuItem::action(keymap, "Markdown link", Action::CopyPathMarkdown),
+            MenuItem::action(keymap, "With forward slashes", Action::CopyPathForward),
+        ],
+    )
+}
+
 fn open_in_group(keymap: &Keymap) -> MenuItem {
+
     MenuItem::group(
         "Open in",
         vec![
@@ -211,6 +229,9 @@ fn add_our_selection_items(items: &mut Vec<MenuItem>, app: &App, any_folder: boo
     }
     insert_after(items, "Copy", MenuItem::action(keymap, "Copy name", Action::CopyName));
     insert_after(items, "CopyName", MenuItem::action(keymap, "Select same type", Action::SelectSameType));
+    insert_after(items, "SelectSameType", MenuItem::action(keymap, "Select by pattern…", Action::SelectPattern));
+    let copy_at = if items.iter().any(|item| item.id == "CopyPath") { "CopyPath" } else { "SelectPattern" };
+    insert_after(items, copy_at, copy_path_group(keymap));
     let can_change = !pane.is_virtual();
     if can_change && many {
         insert_after(items, "Rename", MenuItem::action(keymap, "New folder with selection", Action::NewFolderWithSelection));
@@ -350,6 +371,8 @@ fn background_menu(app: &mut App, state: &mut MenuState, _extended: bool) {
     }
     let extras = vec![
         MenuItem::action(keymap, "Copy path", Action::CopyPath).starting_group(),
+        copy_path_group(keymap),
+        MenuItem::action(keymap, "Select by pattern…", Action::SelectPattern),
         MenuItem::action(keymap, "Bookmark this folder", Action::ToggleBookmark),
         MenuItem::action(keymap, "Open terminal here", Action::OpenTerminal),
         MenuItem::action(keymap, "Split right", Action::SplitRight),

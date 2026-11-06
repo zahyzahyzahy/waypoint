@@ -257,7 +257,6 @@ pub fn wildcard_match(pattern: &str, name: &str) -> bool {
 }
 
 /// Whether a name fits any of the patterns in the text, as typed in a "select by pattern" box.
-#[allow(dead_code)]
 pub fn matches_any(patterns: &str, name: &str) -> bool {
     split_patterns(patterns).iter().any(|pattern| wildcard_match(pattern, name))
 }
