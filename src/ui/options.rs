@@ -331,7 +331,73 @@ pub fn confirm_close_pinned(app: &mut App, ui: &mut Ui, panel: u64, uid: u64) ->
     }
 }
 
+/// Names a search being saved, or renames one already in the sidebar.
+pub fn name_search(app: &mut App, ui: &mut Ui, at: Option<usize>, mut name: String, collection: bool, mut fresh: bool) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    let p = app.sh.palette;
+    let (mut save, mut close) = (false, false);
+    let search = match at {
+        Some(index) => app.sh.saved_searches.get(index)?.clone(),
+        None => crate::settings::SavedSearch { collection, ..crate::settings::SavedSearch::of_pane(app.pane(), &name) },
+    };
+    let title = match (at, search.collection) {
+        (Some(_), _) => "Rename",
+        (None, true) => "Make a smart collection",
+        (None, false) => "Save this search",
+    };
+    egui::Modal::new(gid("name-search")).frame(Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(16))).show(&ctx, |ui| {
+        ui.set_width(380.0);
+        ui.label(RichText::new(title).size(16.0).strong());
+        ui.label(RichText::new(search.describe()).color(p.dim));
+        if search.collection && at.is_none() {
+            ui.label(RichText::new("It shows in the sidebar like a folder, and its results follow the index as files come and go.").size(12.0).color(p.faint));
+        }
+        let response = ui.add(TextEdit::singleline(&mut name).hint_text("Name").desired_width(f32::INFINITY));
+        if fresh {
+            response.request_focus();
+            fresh = false;
+        }
+        save = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            save |= ui.button(if at.is_some() { "Rename" } else { "Save" }).clicked();
+            close = ui.button("Cancel").clicked();
+        });
+    });
+    if close || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        return None;
+    }
+    let trimmed = name.trim().to_owned();
+    if save && !trimmed.is_empty() {
+        let searches = &mut app.sh.saved_searches;
+        match at {
+            Some(index) => {
+                if let Some(search) = searches.get_mut(index) {
+                    search.name = trimmed.clone();
+                }
+                // A collection's open tabs take the new name too.
+                for tab in app.panels.iter_mut().flat_map(|panel| panel.tabs.iter_mut()) {
+                    if tab.collection.as_deref() == Some(search.name.as_str()) {
+                        tab.collection = Some(trimmed.clone());
+                    }
+                }
+            }
+            None => {
+                // A name already used is updated rather than repeated.
+                searches.retain(|old| !(old.name == trimmed && old.collection == search.collection));
+                searches.push(crate::settings::SavedSearch { name: trimmed.clone(), ..search.clone() });
+                if search.collection {
+                    app.pane_mut().collection = Some(trimmed.clone());
+                }
+            }
+        }
+        app.sh.say(format!("Saved \"{trimmed}\" in the sidebar"), false);
+        return None;
+    }
+    Some(Modal::NameSearch { at, name, collection, fresh })
+}
+
 pub fn confirm_delete(
+
 
 app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option<Modal> {
     let ctx = ui.ctx().clone();

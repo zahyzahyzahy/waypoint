@@ -24,6 +24,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         .flat_map(|panel| panel.tabs.iter().enumerate().map(move |(index, tab)| (panel.id, index, tab.title(), tab.dir.clone())))
         .collect();
     let many_panels = app.panels.len() > 1;
+    let active_collection = app.pane().collection.clone();
     let sh = &mut app.sh;
 
     if crate::theme::mac_window() {
@@ -64,6 +65,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 place_menu(ui, &response, sh, &path, PlaceKind::Bookmark);
             }
         }
+
+        saved_searches(ui, sh, &matches, &active_collection);
 
         ui.add_space(6.0);
         if section(ui, sh, "Storage") {
@@ -211,6 +214,57 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
         }
     });
+}
+
+/// Saved searches, and smart collections, each in its own section once there are any. A click
+/// runs one in the active panel; right-click to rename or remove it.
+fn saved_searches(ui: &mut Ui, sh: &mut Shared, matches: &dyn Fn(&str, &str) -> bool, active_collection: &Option<String>) {
+    let p = sh.palette;
+    for (title, collections) in [("Saved searches", false), ("Collections", true)] {
+        let listed: Vec<(usize, crate::settings::SavedSearch)> = sh.saved_searches.iter().cloned().enumerate().filter(|(_, search)| search.collection == collections).collect();
+        if listed.is_empty() {
+            continue;
+        }
+        ui.add_space(6.0);
+        if !section(ui, sh, title) {
+            continue;
+        }
+        if collections && sh.index.is_none() {
+            let tip = "Collections come from the search index. Click to turn it on";
+            let response = command_row(ui, sh, "index-off", "The search index is off", Icon::Hidden, false).on_hover_text(tip);
+            if response.clicked() {
+                sh.pending.push(Action::IndexSettings);
+            }
+        }
+        for (at, search) in listed {
+            if !matches(&search.name, "search saved collection") {
+                continue;
+            }
+            let icon = if collections { Icon::Layers } else { Icon::Search };
+            let lit = collections && active_collection.as_deref() == Some(search.name.as_str());
+            let off = search.scope == crate::pane::SearchScope::Index && sh.index.is_none();
+            let response = command_row(ui, sh, &format!("search-{at}-{}", search.name), &search.name, icon, lit);
+            if off {
+                ui.painter().rect_filled(response.rect, p.radius, p.side.gamma_multiply(0.5));
+            }
+            let tip = if off { format!("{}\nThe search index is off, so this can't be shown", search.describe()) } else { search.describe() };
+            let response = response.on_hover_text(tip);
+            if response.clicked() {
+                sh.requests.push(Request::RunSearch(at));
+            }
+            response.context_menu(|ui| {
+                if ui.button("Run").clicked() {
+                    sh.requests.push(Request::RunSearch(at));
+                }
+                if ui.button("Rename…").clicked() {
+                    sh.modal = Some(crate::app::Modal::NameSearch { at: Some(at), name: search.name.clone(), collection: search.collection, fresh: true });
+                }
+                if ui.button("Remove from the sidebar").clicked() {
+                    sh.requests.push(Request::ForgetSearch(at));
+                }
+            });
+        }
+    }
 }
 
 fn name_of(path: &Path) -> String {

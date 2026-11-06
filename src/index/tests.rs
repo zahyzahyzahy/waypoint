@@ -475,6 +475,51 @@ fn a_panel_lists_index_results_with_where_they_are() {
     assert!(!pane.indexed && !pane.deep);
 }
 
+#[test]
+fn a_collection_catches_up_with_the_index_without_emptying_first() {
+    let sandbox = Sandbox::new("collection");
+    sandbox.file("first.jpg", "x");
+    let service = IndexService::start(config(std::slice::from_ref(&sandbox.0)), None, false);
+    assert!(wait_for(|| service.status().state == State::Ready));
+    let ctx = egui::Context::default();
+    let mut pane = crate::pane::Pane::new(sandbox.0.clone(), &ctx);
+    let recents = std::collections::HashMap::new();
+    let opts = crate::pane::ListOptions { show_hidden: true, show_system: true, sort_recents: false, folder_sizes: false, folder_sizes_hard_disk: false, folder_sizes_network: false, recents: &recents };
+    let settle = |pane: &mut crate::pane::Pane| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            pane.poll(&opts, &ctx, false);
+            if !pane.loading && !pane.search_waiting() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pane.rebuild_view(&opts);
+    };
+    settle(&mut pane);
+    pane.search_index(service.handle(), ResultSort::Name, &ctx);
+    pane.filter = "ext:jpg".into();
+    pane.filter_changed(&ctx);
+    settle(&mut pane);
+    pane.collection = Some("Pictures".into());
+    assert_eq!(pane.title(), "Pictures", "a collection is named like a folder");
+    assert_eq!(pane.view.len(), 1);
+    pane.select_all();
+
+    let before = service.status().items;
+    sandbox.file("second.jpg", "y");
+    assert!(wait_for(|| service.status().items > before), "the index notices the new file");
+    pane.rerun_quietly(&ctx);
+    pane.poll(&opts, &ctx, false);
+    assert!(!pane.entries.is_empty(), "what was listed stays while the search runs again");
+    settle(&mut pane);
+    let names: Vec<&str> = pane.view.iter().map(|&at| pane.entries[at as usize].name.as_str()).collect();
+    assert_eq!(names, ["first.jpg", "second.jpg"]);
+    assert_eq!(pane.selected_count, 1, "and what was selected still is");
+    pane.set_search_scope(crate::pane::SearchScope::Folder, &[], &ctx);
+    assert!(pane.collection.is_none(), "leaving the index leaves the collection");
+}
+
 /// Run with `cargo test --release -- --ignored --nocapture index_speed` to see the times.
 #[test]
 #[ignore]

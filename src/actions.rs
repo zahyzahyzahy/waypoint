@@ -630,7 +630,20 @@ impl App {
                 }
                 self.sh.focus_filter = Some(self.sh.active_panel);
             }
+            A::SaveSearch | A::SaveCollection => {
+                let collection = action == A::SaveCollection;
+                let pane = self.pane();
+                if collection && !pane.indexed {
+                    return self.sh.say("A smart collection is a search of the index. Choose the search index in the search box's menu first", false);
+                }
+                if pane.filter.trim().is_empty() && (collection || pane.hidden_types.is_empty()) {
+                    return self.sh.say("Type something to search for first", false);
+                }
+                let name = pane.filter.trim().chars().take(40).collect();
+                self.sh.modal = Some(Modal::NameSearch { at: None, name, collection, fresh: true });
+            }
             A::IndexSettings => {
+
                 let mut state = SettingsState::new(ctx);
                 state.page = crate::ui::settings_page::Page::Index;
                 self.sh.modal = Some(Modal::Options(Box::new(state)));
@@ -1614,7 +1627,70 @@ impl App {
         self.sh.say(format!("View saved for {scope}"), false);
     }
 
-    pub fn open_folder_dropdown(&mut self, dir: PathBuf, at: egui::Pos2) {
+    /// Runs a saved search in the active panel: back to its folder, with its text, where it
+    /// looked and the types it hid. A collection searches the index and follows it from then on.
+    pub fn run_saved_search(&mut self, search: &crate::settings::SavedSearch, ctx: &egui::Context) {
+        use crate::pane::SearchScope;
+        if search.scope == SearchScope::Index && self.sh.index.is_none() {
+            let what = if search.collection { "collection" } else { "search" };
+            return self.sh.say(format!("The search index is off, so \"{}\" can't be shown. This {what} searches it: turn it on under Settings, Search index", search.name), true);
+        }
+        if let Some(folder) = &search.folder {
+            if !folder.is_dir() {
+                return self.sh.say(format!("The folder \"{}\" searched isn't there any more", folder.display()), true);
+            }
+            if self.pane().dir != *folder || self.pane().deep {
+                self.go(folder.clone(), ctx);
+            }
+        }
+        let roots = self.sh.search_roots();
+        let sort = self.sh.settings.index.sort;
+        let handle = self.sh.index.as_ref().map(crate::index::IndexService::handle);
+        let pane = self.pane_mut();
+        pane.hidden_types = search.hidden_types.iter().cloned().collect();
+        pane.filter = search.text.clone();
+        pane.filter_start = None;
+        match (search.scope, handle) {
+            (SearchScope::Index, Some(handle)) => pane.search_index(handle, sort, ctx),
+            (SearchScope::Folder, _) => pane.set_deep(false, ctx),
+            (scope, _) => pane.set_search_scope(scope, &roots, ctx),
+        }
+        pane.filter_changed(ctx);
+        pane.collection = search.collection.then(|| search.name.clone());
+        pane.index_seen = None;
+        pane.mark_view_dirty();
+    }
+
+    /// Smart collections search the index again once it has changed and settled, keeping what's
+    /// listed (and selected) until the new results are in.
+    pub fn follow_collections(&mut self, ctx: &egui::Context) {
+        const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+        if !self.panels.iter().any(|panel| panel.tabs.iter().any(|tab| tab.collection.is_some())) {
+            return;
+        }
+        let Some(status) = self.sh.index.as_ref().map(crate::index::IndexService::status) else { return };
+        let Some(changed) = status.last_change else { return };
+        let settled = changed.elapsed().is_ok_and(|since| since >= SETTLE);
+        for panel in &mut self.panels {
+            for tab in &mut panel.tabs {
+                if tab.collection.is_none() || tab.index_seen == Some(changed) {
+                    continue;
+                }
+                if tab.index_seen.is_none() {
+                    // Just opened: its first search already has everything up to now.
+                    tab.index_seen = Some(changed);
+                } else if settled {
+                    tab.index_seen = Some(changed);
+                    tab.rerun_quietly(ctx);
+                } else {
+                    ctx.request_repaint_after(SETTLE);
+                }
+            }
+        }
+    }
+
+    pub fn open_folder_dropdown(
+&mut self, dir: PathBuf, at: egui::Pos2) {
         let (tx, rx) = std::sync::mpsc::channel();
         let list_dir = dir.clone();
         std::thread::spawn(move || {
@@ -1741,7 +1817,19 @@ impl App {
                     let outcome = crate::system::run_quick_action(&name, &paths);
                     self.say_if_failed(outcome);
                 }
+                Request::RunSearch(at) => {
+                    if let Some(search) = self.sh.saved_searches.get(at).cloned() {
+                        self.run_saved_search(&search, ctx);
+                    }
+                }
+                Request::ForgetSearch(at) => {
+                    if at < self.sh.saved_searches.len() {
+                        let gone = self.sh.saved_searches.remove(at);
+                        self.sh.say(format!("Removed \"{}\"", gone.name), false);
+                    }
+                }
                 Request::ForgetViewForFolder => {
+
                     self.pane_mut().use_default_view = false;
                     let dir = self.pane().dir.clone();
                     self.sh.folder_views.remove(&dir);

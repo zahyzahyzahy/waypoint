@@ -72,7 +72,9 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         let label = panel.tabs[index].title();
         let color = if active { p.text } else { p.dim };
         let icon = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(13.0, 13.0));
-        if panel.tabs[index].is_virtual() {
+        if panel.tabs[index].collection.is_some() {
+            draw_icon(ui.painter(), icon, Icon::Layers, p.accent);
+        } else if panel.tabs[index].is_virtual() {
             let which = if crate::github::is_github(&panel.tabs[index].dir) {
                 Icon::Repo
             } else if fsextra::is_trash(&panel.tabs[index].dir) {
@@ -641,6 +643,18 @@ fn search_scope_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     }
     if current != SearchScope::Index {
         drives_to_search(ui, sh, current, &mut chosen);
+    }
+    ui.separator();
+    let can_save = !panel.pane().filter.trim().is_empty() || (!panel.pane().hidden_types.is_empty() && current != SearchScope::Index);
+    if ui.add_enabled(can_save, egui::Button::new("Save this search…")).on_hover_text("Keeps it in the sidebar, to run again with a click").clicked() {
+        sh.active_panel = panel.id;
+        sh.pending.push(Action::SaveSearch);
+        ui.close();
+    }
+    if current == SearchScope::Index && ui.add_enabled(can_save, egui::Button::new("Make a smart collection…")).on_hover_text("A folder in the sidebar whose contents are this search, kept up to date by the index").clicked() {
+        sh.active_panel = panel.id;
+        sh.pending.push(Action::SaveCollection);
+        ui.close();
     }
     if let Some(scope) = chosen {
         let roots = sh.search_roots();

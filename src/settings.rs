@@ -205,7 +205,7 @@ const IS_MAC: bool = cfg!(target_os = "macos");
 pub const DEFAULT_FONT_SIZE: f32 = if IS_MAC { 10.0 } else { 9.0 };
 const CURRENT_DEFAULTS: u32 = 2;
 pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
-pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Storage", "Network", "GitHub", "Places", "Recent", "Open tabs"];
+pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Saved searches", "Collections", "Storage", "Network", "GitHub", "Places", "Recent", "Open tabs"];
 pub const DEFAULT_SPACING: f32 = 4.0;
 pub const DEFAULT_TREE_GAP: f32 = 10.0;
 pub const TREE_GAP_RANGE: std::ops::RangeInclusive<f32> = 0.0..=30.0;
@@ -315,7 +315,56 @@ pub struct SavedShare {
     pub user: String,
 }
 
+/// A search kept by name: what was typed, where it looked and which file types were hidden. A
+/// smart collection is one that searches the index, shown as a folder whose results follow the
+/// index as it changes.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub name: String,
+    pub text: String,
+    pub scope: crate::pane::SearchScope,
+    /// The folder searched, for a search of a folder or its subfolders.
+    pub folder: Option<PathBuf>,
+    pub hidden_types: Vec<String>,
+    pub collection: bool,
+}
+
+impl Default for SavedSearch {
+    fn default() -> Self {
+        SavedSearch { name: String::new(), text: String::new(), scope: crate::pane::SearchScope::Folder, folder: None, hidden_types: Vec::new(), collection: false }
+    }
+}
+
+impl SavedSearch {
+    /// The search a panel is showing now.
+    pub fn of_pane(pane: &crate::pane::Pane, name: &str) -> SavedSearch {
+        let scope = pane.search_scope();
+        let folder = matches!(scope, crate::pane::SearchScope::Folder | crate::pane::SearchScope::Subfolders).then(|| pane.dir.clone());
+        let mut hidden_types: Vec<String> = pane.hidden_types.iter().cloned().collect();
+        hidden_types.sort();
+        SavedSearch { name: name.trim().to_owned(), text: pane.filter.trim().to_owned(), scope, folder, hidden_types, collection: false }
+    }
+
+    /// "invoice" in Documents and its subfolders, and so on.
+    pub fn describe(&self) -> String {
+        let folder = self.folder.as_deref().map(|folder| folder.file_name().map_or_else(|| folder.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned())).unwrap_or_default();
+        let place = match self.scope {
+            crate::pane::SearchScope::Folder => format!("in {folder}"),
+            crate::pane::SearchScope::Subfolders => format!("in {folder} and its subfolders"),
+            crate::pane::SearchScope::Drives => "on whole drives".to_owned(),
+            crate::pane::SearchScope::Index => "in the search index".to_owned(),
+        };
+        let mut text = if self.text.is_empty() { format!("Everything {place}") } else { format!("\"{}\" {place}", self.text) };
+        if !self.hidden_types.is_empty() {
+            text.push_str(&format!(", hiding {}", self.hidden_types.iter().map(|ext| if ext.is_empty() { "files without an extension".to_owned() } else { format!(".{ext}") }).collect::<Vec<_>>().join(" ")));
+        }
+        text
+    }
+}
+
 /// A view remembered for one folder, and optionally everything below it.
+
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SavedView {
     pub view: ViewSettings,
@@ -361,6 +410,7 @@ pub struct Saved {
     pub collapsed_sections: Vec<String>,
     pub menu_pins: Vec<String>,
     pub shares: Vec<SavedShare>,
+    pub saved_searches: Vec<SavedSearch>,
 }
 
 /// The saved view that applies to a folder: its own, or one a parent passes down.
@@ -410,6 +460,36 @@ mod tests {
         assert_eq!(back.default_view.unwrap().content_zoom, 0.5);
         assert!(back.folder_views[&PathBuf::from("/d")].subfolders);
         assert_eq!(back.keys["Rename"], ["F9"]);
+    }
+
+    #[test]
+    fn saved_searches_come_back_the_same_and_older_saves_have_none() {
+        use crate::pane::SearchScope;
+        let search = SavedSearch { name: "Invoices".into(), text: "invoice 2026".into(), scope: SearchScope::Subfolders, folder: Some(PathBuf::from("/docs")), hidden_types: vec!["tmp".into()], collection: false };
+        let collection = SavedSearch { name: "Big videos".into(), text: "type:video size:>1gb".into(), scope: SearchScope::Index, collection: true, ..SavedSearch::default() };
+        let saved = Saved { saved_searches: vec![search.clone(), collection.clone()], ..Saved::default() };
+        let back: Saved = ron::from_str(&ron::ser::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.saved_searches, [search.clone(), collection.clone()]);
+        assert_eq!(search.describe(), "\"invoice 2026\" in docs and its subfolders, hiding .tmp");
+        assert_eq!(collection.describe(), "\"type:video size:>1gb\" in the search index");
+        let old: Saved = ron::from_str("(bookmarks: [\"/b\"])").unwrap();
+        assert!(old.saved_searches.is_empty());
+    }
+
+    #[test]
+    fn a_search_is_saved_as_the_panel_shows_it() {
+        let ctx = eframe::egui::Context::default();
+        let dir = std::env::temp_dir();
+        let mut pane = crate::pane::Pane::new(dir.clone(), &ctx);
+        pane.filter = "  report ".into();
+        pane.set_search_scope(crate::pane::SearchScope::Subfolders, &[], &ctx);
+        pane.hidden_types.insert("log".into());
+        let search = SavedSearch::of_pane(&pane, " Reports ");
+        assert_eq!((search.name.as_str(), search.text.as_str()), ("Reports", "report"));
+        assert_eq!(search.scope, crate::pane::SearchScope::Subfolders);
+        assert_eq!(search.folder, Some(dir));
+        assert_eq!(search.hidden_types, ["log"]);
+        assert!(!search.collection);
     }
 
     fn saved(subfolders: bool) -> SavedView {

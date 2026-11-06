@@ -36,7 +36,7 @@ pub enum Action {
     ShareFiles, NewFolderWithSelection, OpenPrivacySettings, GoHome, GoDesktop, GoDocuments, GoDownloads, GoApplications,
     Undo, CopyName, SelectSameType, ComparePanels, UiZoomIn, UiZoomOut, UiZoomReset,
     ContextMenu, ConnectShare, OpenWith, Properties, QuickLook, Compress, MakeShortcut,
-    Organize, SelectPattern, TogglePinTab,
+    Organize, SelectPattern, TogglePinTab, SaveSearch, SaveCollection,
 }
 
 pub struct Command {
@@ -165,6 +165,8 @@ pub const COMMANDS: &[Command] = &[
     g(A::SearchDrives, "Filter", "Search whole drives", "universal everywhere global all drives computer find", &["Mod+Alt+F"]),
     g(A::SearchIndex, "Filter", "Search the index", "indexed instant fast everything find names files filters", &[]),
     c(A::IndexSettings, "Filter", "Search index settings", "index rebuild pause resume status folders drives exclude contents", &[]),
+    c(A::SaveSearch, "Filter", "Save this search", "keep remember name sidebar filter query", &[]),
+    c(A::SaveCollection, "Filter", "Make a smart collection from this search", "virtual folder index query saved live sidebar", &[]),
     c(A::TogglePinFilter, "Filter", "Keep the filter when changing folder", "pin retain", &[]),
     c(A::TypesPopup, "Filter", "Show or hide file types", "extension filter dropdown", &["Alt+T"]),
     c(A::ToggleHidden, "Filter", "Show hidden files", "dot", &["Mod+H"]),

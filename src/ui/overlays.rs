@@ -52,6 +52,7 @@ pub fn modal(app: &mut App, ui: &mut Ui) {
         Modal::Connect(state) => super::connect::connect_window(app, ui, state),
         Modal::Organize(state) => super::organize::organize_window(app, ui, state),
         Modal::ConfirmClosePinned { panel, uid } => super::options::confirm_close_pinned(app, ui, panel, uid),
+        Modal::NameSearch { at, name, collection, fresh } => super::options::name_search(app, ui, at, name, collection, fresh),
         Modal::SelectPattern { text, add, fresh } => super::options::select_pattern(app, ui, text, add, fresh),
     };
     // Something inside may have opened a different pop-up, which then takes over.

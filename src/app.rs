@@ -297,6 +297,8 @@ pub enum Modal {
     SelectPattern { text: String, add: bool, fresh: bool },
     /// Closing a pinned tab asks first. The tab is known by its id, in case others move.
     ConfirmClosePinned { panel: u64, uid: u64 },
+    /// Naming a search: a new one from the active panel, or one already saved (by its place).
+    NameSearch { at: Option<usize>, name: String, collection: bool, fresh: bool },
 }
 
 pub struct Toast {
@@ -347,6 +349,9 @@ pub enum Request {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     QuickAction(String),
     ForgetViewForFolder,
+    /// A saved search or collection, by its place in the list.
+    RunSearch(usize),
+    ForgetSearch(usize),
 }
 
 pub struct ClosedTab {
@@ -414,6 +419,8 @@ pub struct Shared {
     pub folder_views: HashMap<PathBuf, SavedView>,
     pub quick_commands: Vec<String>,
     pub menu_pins: Vec<String>,
+    /// Searches kept by name, and smart collections, in the sidebar.
+    pub saved_searches: Vec<crate::settings::SavedSearch>,
     /// What was last typed into Select by pattern, offered again next time.
     pub last_pattern: String,
     /// Jobs in the transfer list that Undo takes back, newest last. Only this run's.
@@ -657,6 +664,7 @@ impl App {
             quick_commands: if saved.quick_commands.is_empty() { default_quick_commands() } else { saved.quick_commands },
             menu_pins: saved.menu_pins,
             last_pattern: "*.".to_owned(),
+            saved_searches: saved.saved_searches,
             undo: Vec::new(),
             history_view: Default::default(),
             #[cfg(target_os = "macos")]
@@ -894,6 +902,7 @@ impl App {
         }
         self.resolve_views();
         self.sh.sync_index();
+        self.follow_collections(ctx);
         if self.sh.index.is_none() {
             // The index was turned off: panels searching it go back to their own folder.
             for panel in &mut self.panels {
@@ -1182,6 +1191,7 @@ impl eframe::App for App {
             collapsed_sections: sh.collapsed_sections.iter().cloned().collect(),
             menu_pins: sh.menu_pins.clone(),
             shares: sh.shares.clone(),
+            saved_searches: sh.saved_searches.clone(),
         };
         eframe::set_value(storage, SAVE_KEY, &saved);
     }

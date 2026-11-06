@@ -50,7 +50,7 @@ pub struct Row {
 static NEXT_PANE: AtomicU64 = AtomicU64::new(1);
 
 /// Where the filter box looks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SearchScope {
     Folder,
     Subfolders,
@@ -65,6 +65,12 @@ pub struct Pane {
     pub uid: u64,
     /// A pinned tab stays at the start and isn't closed along with others.
     pub pinned: bool,
+    /// Showing a smart collection by this name: an index search that follows the index.
+    pub collection: Option<String>,
+    /// When the index last changed, as of this collection's last search.
+    pub index_seen: Option<std::time::SystemTime>,
+    /// The next search keeps what's listed until its results are in, as a refresh does.
+    quiet_rerun: bool,
     pub dir: PathBuf,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
@@ -161,6 +167,9 @@ impl Pane {
         let mut pane = Pane {
             uid: NEXT_PANE.fetch_add(1, Ordering::Relaxed),
             pinned: false,
+            collection: None,
+            index_seen: None,
+            quiet_rerun: false,
             dir: dir.clone(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -241,6 +250,9 @@ impl Pane {
 
     /// The tab's title.
     pub fn title(&self) -> String {
+        if let Some(name) = &self.collection {
+            return name.clone();
+        }
         if fsextra::is_computer(&self.dir) {
             return "Computer".to_owned();
         }
@@ -320,6 +332,7 @@ impl Pane {
         self.deep = false;
         self.everywhere = false;
         self.indexed = false;
+        self.collection = None;
         self.pending_select = select;
         self.note_trail(&dir);
         self.load(dir, ctx);
@@ -484,6 +497,7 @@ impl Pane {
         if !on {
             self.everywhere = false;
             self.indexed = false;
+            self.collection = None;
             self.search_note = None;
         }
         if on {
@@ -516,6 +530,16 @@ impl Pane {
             ctx.request_repaint();
         } else {
             self.set_search_scope(SearchScope::Index, &[], ctx);
+        }
+    }
+
+    /// Searches the index again without emptying the list first, for a collection whose results
+    /// may have changed.
+    pub fn rerun_quietly(&mut self, ctx: &egui::Context) {
+        if self.deep && self.indexed && self.deep_start_at.is_none() && !self.loading {
+            self.quiet_rerun = true;
+            self.deep_start_at = Some(Instant::now());
+            ctx.request_repaint();
         }
     }
 
@@ -558,6 +582,8 @@ impl Pane {
     }
 
     pub fn filter_changed(&mut self, ctx: &egui::Context) {
+        // Changing what's searched for makes it an ordinary search, not the collection any more.
+        self.collection = None;
         self.view_dirty = true;
         self.filter_kept = false;
         self.cursor = None;
@@ -680,18 +706,24 @@ impl Pane {
         if let Some(start_at) = self.deep_start_at {
             if Instant::now() >= start_at {
                 self.deep_start_at = None;
-                self.entries.clear();
-                self.view.clear();
-                self.groups.clear();
-                self.view_generation += 1;
-                self.cursor = None;
-                self.anchor = None;
+                // A collection catching up with the index keeps its list, and selection, until
+                // the new results are all in.
+                let quiet = std::mem::take(&mut self.quiet_rerun) && self.indexed && !self.entries.is_empty();
+                if !quiet {
+                    self.entries.clear();
+                    self.view.clear();
+                    self.groups.clear();
+                    self.view_generation += 1;
+                    self.cursor = None;
+                    self.anchor = None;
+                    self.search_note = None;
+                }
                 self.stats_rx = None;
                 self.stats_guard = None;
                 let query = self.filter.trim().to_owned();
-                self.refreshing = false;
+                self.refreshing = quiet;
+                self.incoming.clear();
                 self.list_started = Instant::now();
-                self.search_note = None;
                 self.error = None;
                 let index = self.index.clone().filter(|_| self.indexed);
                 if (self.everywhere || self.indexed) && (query.is_empty() || (self.everywhere && self.search_roots.is_empty())) {
