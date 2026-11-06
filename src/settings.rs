@@ -154,6 +154,8 @@ pub struct Settings {
     pub startup: Startup,
     pub new_tab: NewTabPlace,
     pub index: IndexSettings,
+    /// The rules for organizing files, in the order they're checked.
+    pub organize_rules: Vec<crate::organize::Rule>,
 }
 
 /// The optional search index.
@@ -301,6 +303,7 @@ impl Default for Settings {
             startup: Startup::LastSession,
             new_tab: NewTabPlace::Current,
             index: IndexSettings::default(),
+            organize_rules: Vec::new(),
         }
     }
 }

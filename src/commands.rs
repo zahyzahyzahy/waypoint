@@ -36,6 +36,7 @@ pub enum Action {
     ShareFiles, NewFolderWithSelection, OpenPrivacySettings, GoHome, GoDesktop, GoDocuments, GoDownloads, GoApplications,
     Undo, CopyName, SelectSameType, ComparePanels, UiZoomIn, UiZoomOut, UiZoomReset,
     ContextMenu, ConnectShare, OpenWith, Properties, QuickLook, Compress, MakeShortcut,
+    Organize,
 }
 
 pub struct Command {
@@ -137,6 +138,7 @@ pub const COMMANDS: &[Command] = &[
     c(A::Extract, "Files", "Extract", "unzip untar unpack archive zip tar", &[]),
     c(A::CleanLeftovers, "Files", "Clean up unfinished copies", "partial leftover temporary recover stopped", &[]),
     c(A::Checksums, "Files", "Checksums", "sha256 sha-256 hash verify integrity check download", &[]),
+    c(A::Organize, "Files", "Organize files by rules", "tidy sort rules move copy rename folders by date month year type kind downloads pictures automate", &[]),
     c(A::FindDuplicates, "Files", "Find duplicates", "same identical copies hash clean up free space", &[]),
     g(A::ShowTransfers, "Files", "Transfers", "copies moves renames jobs progress queue pause retry history undo interrupted log operations", &["Mod+Shift+J"]),
     c(A::CopyPathSmart, "Files", "Copy path, quoted if needed", "smart", &[]),

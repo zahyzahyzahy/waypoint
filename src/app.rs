@@ -243,6 +243,7 @@ pub enum Modal {
     FolderDropdown { dir: PathBuf, children: Option<Vec<String>>, rx: Option<Receiver<Vec<String>>>, query: String, selected: usize, fresh: bool, at: egui::Pos2 },
     ContextMenu(Box<crate::menu::MenuState>),
     Connect(crate::ui::connect::ConnectState),
+    Organize(Box<crate::ui::organize::OrganizeState>),
 }
 
 pub struct Toast {

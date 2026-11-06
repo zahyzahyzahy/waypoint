@@ -50,6 +50,7 @@ pub fn modal(app: &mut App, ui: &mut Ui) {
         Modal::ForgetPlace(path, state) => super::options::forget_place(app, ui, path, state),
         Modal::ContextMenu(state) => super::context_menu::context_menu(app, ui, state),
         Modal::Connect(state) => super::connect::connect_window(app, ui, state),
+        Modal::Organize(state) => super::organize::organize_window(app, ui, state),
     };
     // Something inside may have opened a different pop-up, which then takes over.
     if app.sh.modal.is_none() {

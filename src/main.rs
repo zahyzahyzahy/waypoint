@@ -25,6 +25,7 @@ mod macmenu;
 mod media;
 mod menu;
 mod network;
+mod organize;
 mod player;
 mod pane;
 mod preview;

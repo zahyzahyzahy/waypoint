@@ -135,6 +135,7 @@ impl MacMenu {
             Some(("Transfers", A::ShowTransfers)),
             Some(("Checksums…", A::Checksums)),
             Some(("Find Duplicates…", A::FindDuplicates)),
+            Some(("Organize Files…", A::Organize)),
             Some(("What's Using Space…", A::DiskUsage)),
             Some(("Search Index…", A::IndexSettings)),
             None,

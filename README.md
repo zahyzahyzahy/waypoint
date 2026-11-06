@@ -131,6 +131,19 @@ because it's signed for your own use rather than through an Apple developer acco
   file's contents are fingerprinted too, so even an edit that keeps the same size and time is caught.
 - **Links and loops:** folder sizes, the space map, duplicates, comparison and search never follow links, so a folder
   that links back to itself can't trap them, and a file with several names (a hard link) counts once.
+- **Organize files by rules:** Organize files by rules (in the menu and the command list) tidies the open folder, or
+  the one folder selected, with rules you write. A rule picks files by name pattern (`*.jpg; IMG_*`), extension,
+  kind, size range, modified or created dates (`2026-01-31`, or `30d` for 30 days ago) and the folder they're in;
+  every condition filled in must hold. It then moves or copies them to a folder, or renames them where they are. Folders
+  and names can use `{name}`, `{ext}`, `{kind}`, `{year}`, `{month}`, `{day}`, `{parent}` and dates such as
+  `{date:yyyy-MM-dd}` or `{created:MMMM yyyy}`, so `Pictures/{year}/{month}` sorts pictures by month; folders that
+  don't exist are made if the rule says so. Rules are checked in order and the first that matches a file decides;
+  ready-made ones (pictures by month, downloads by type, screenshots, old installers, dates in picture names) are a
+  start. The preview lists exactly where every file would go, which names are taken (they get a copy name, and
+  nothing is ever replaced), which files match more than one rule, and which are left alone and why. Nothing happens
+  until you press Apply (or Enter); then the work goes to Transfers as ordinary moves and copies, which can be stopped,
+  retried and undone, with renamed files going back under their old names. Esc closes it. The rules are kept in the
+  settings. Nothing runs by itself: there's no watching folders in the background.
 - **Checksums:** SHA-256 of the chosen files, compared with one you paste, saved as a `.sha256` file, or checked
   against a `.sha256` file you choose.
 - **Find duplicates:** files with the same contents below a folder, biggest savings first. Tick copies by hand or all

@@ -33,6 +33,9 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - An operation history inside Transfers, kept between runs: search and filters, retry of what's still there, undo
   that refuses if anything changed since or something new is in the way, and jobs cut off by a crash shown as
   interrupted with what looks done and a link to clean up unfinished copies.
+- Organizing files by rules: name, extension, kind, size, date and folder conditions, move, copy or rename with
+  templates such as `{year}/{month}` or `{kind}`, ready-made rules, a preview showing every file's destination, taken
+  names and rules that overlap, and Apply sending ordinary jobs to Transfers, where they can be undone.
 - Richer previews in the inspector: coloured code in twenty languages with find, JSON trees with copying and exact
   error places, sortable CSV and TSV tables, PDFs page by page, sound with tags, cover art and playback, and video
   frames and details. Every reader is bounded and tested against damaged and cut-off files.
@@ -70,7 +73,10 @@ background thread and only touches what's on screen. Roughly in the order they'd
   self-checks; both go through the same error path that's tested (an unreadable file, a destination that isn't a
   folder), but haven't been seen for real. On Windows, hard links in the space map and folder sizes are counted once
   per name, since telling them apart would mean opening every file.
-- **Rules for tidying:** move or rename files that match a pattern, previewed first, then carried out as a job.
+- **Organizing, what's left:** rules only run when asked, never by watching a folder; dates come from the file's
+  own times, not from picture details (EXIF) or a name; the folders a run makes stay if its moves are undone; a
+  file that appears where a planned name was, between the preview and Apply, still gets a copy name rather than
+  the one shown; a run looks at up to 50,000 files.
 - **File details:** show and edit picture details (EXIF), dates and permissions.
 - **Pinned tabs, saved searches and smart collections:** a filter and its search kept as a sidebar item.
 - **Workspace profiles:** named sets of layout and settings, building on saved layouts.

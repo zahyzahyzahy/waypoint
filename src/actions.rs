@@ -551,6 +551,16 @@ impl App {
                     self.sh.worker.submit(Job::new(JobKind::Extract, archives, None));
                 }
             }
+            A::Organize => {
+                // A single folder that's chosen is the one organized; otherwise the one that's open.
+                let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+                let folder = match &chosen[..] {
+                    [one] if self.pane().selected_count == 1 => one.clone(),
+                    _ => self.pane().dir.clone(),
+                };
+                let folder = if self.pane().is_virtual() { PathBuf::new() } else { folder };
+                self.sh.modal = Some(Modal::Organize(Box::new(crate::ui::organize::OrganizeState::new(&folder))));
+            }
             A::CleanLeftovers => {
                 let dir = self.pane().dir.clone();
                 if fsextra::is_virtual(&dir) {

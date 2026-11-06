@@ -113,7 +113,7 @@ pub fn check_undo(record: &UndoRecord) -> Result<(), String> {
     }
     let (renaming, done) = match record.step {
         UndoStep::Renamed(_) => (true, "renamed"),
-        UndoStep::Moved(_) => (false, "moved"),
+        UndoStep::Moved(_) | UndoStep::Placed(_) => (false, "moved"),
         UndoStep::Created(_) => (false, "made"),
     };
     for (path, was) in results.iter().zip(&record.shots) {
@@ -140,6 +140,18 @@ pub fn check_undo(record: &UndoRecord) -> Result<(), String> {
                 }
                 if fs::symlink_metadata(from.join(&name)).is_ok() {
                     return Err(format!("Something called \"{name}\" is now where it came from, and it's never replaced."));
+                }
+            }
+        }
+        UndoStep::Placed(list) => {
+            for (now, was) in list {
+                let name = shown(now);
+                let folder = was.parent().unwrap_or(was);
+                if !folder.is_dir() {
+                    return Err(format!("The folder \"{name}\" came from, {}, isn't there any more.", folder.display()));
+                }
+                if fs::symlink_metadata(was).is_ok() {
+                    return Err(format!("Something called \"{}\" is now where \"{name}\" came from, and it's never replaced.", shown(was)));
                 }
             }
         }
@@ -215,7 +227,8 @@ pub fn what_was_done(job: &Job) -> Option<(Vec<(PathBuf, bool)>, Job)> {
         JobKind::Copy => {
             let dest = job.dest.as_deref()?;
             for source in &job.sources {
-                let there = source.file_name().is_some_and(|name| !gone(&dest.join(name)));
+                let name = job.wanted_name(source).map(std::ffi::OsStr::new).or(source.file_name());
+                let there = name.is_some_and(|name| !gone(&dest.join(name)));
                 checked.push((source.clone(), there));
             }
         }
@@ -398,6 +411,9 @@ struct SavedJob {
     steps: Vec<SavedStep>,
     #[serde(default)]
     resize: Option<crate::resize::ResizeSpec>,
+    /// The names some sources get where they land.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    names: Vec<(PathBuf, String)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -464,7 +480,7 @@ fn saved_job(job: &Job) -> Option<SavedJob> {
             SyncStep::Trash { path, was } => SavedStep::Trash { path: path.clone(), was: saved_shot(was) },
         })
         .collect();
-    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone() })
+    Some(SavedJob { kind: job.kind, sources: job.sources.clone(), dest: job.dest.clone(), steps, resize: job.resize.clone(), names: job.names.clone() })
 }
 
 fn job_of(saved: SavedJob) -> Job {
@@ -476,7 +492,7 @@ fn job_of(saved: SavedJob) -> Job {
             SavedStep::Trash { path, was } => SyncStep::Trash { path: path.clone(), was: shot_of(was) },
         })
         .collect();
-    Job { steps, resize: saved.resize, ..Job::new(saved.kind, saved.sources, saved.dest) }
+    Job { steps, resize: saved.resize, names: saved.names, ..Job::new(saved.kind, saved.sources, saved.dest) }
 }
 
 pub fn record_of(transfer: &Transfer) -> Record {
@@ -899,6 +915,27 @@ mod tests {
         assert!(check_undo(&record).is_ok());
         sandbox.file("a.txt", "something new");
         assert!(check_undo(&record).unwrap_err().contains("never replaced"));
+    }
+
+    #[test]
+    fn a_move_that_renamed_keeps_its_names_and_goes_back_exactly() {
+        let sandbox = Sandbox::new("placed");
+        let now = sandbox.file("Sorted/2026 trip.jpg", "x");
+        let was = sandbox.0.join("trip.jpg");
+        let record = UndoRecord::taken(UndoStep::Placed(vec![(now.clone(), was.clone())]));
+        assert!(check_undo(&record).is_ok());
+        sandbox.file("trip.jpg", "something new");
+        assert!(check_undo(&record).unwrap_err().contains("never replaced"));
+
+        // The names survive being saved, so an interrupted organize run checks the right files.
+        let dest = sandbox.0.join("Sorted");
+        let mut running = Transfer::new(5, "Moving 1 item to Sorted".into(), JobKind::Copy);
+        running.state = TransferState::Running;
+        running.job = Some(Job { names: vec![(was.clone(), "2026 trip.jpg".into())], ..Job::new(JobKind::Copy, vec![was.clone()], Some(dest)) });
+        let file = sandbox.0.join("history.json.gz");
+        write(&file, &[record_of(&running)]).unwrap();
+        let back: Vec<Transfer> = read(&file).unwrap().into_iter().map(revive).collect();
+        assert_eq!(back[0].checked, [(was, true)], "found under the name it was given");
     }
 
     #[test]

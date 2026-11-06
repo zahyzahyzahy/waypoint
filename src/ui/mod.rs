@@ -12,6 +12,7 @@ mod sidebar;
 pub mod transfers;
 pub mod sync;
 pub mod tools;
+pub mod organize;
 pub mod space;
 
 use std::path::{Path, PathBuf};

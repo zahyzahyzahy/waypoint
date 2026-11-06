@@ -1082,11 +1082,24 @@ pub struct Job {
     pub steps: Vec<SyncStep>,
     /// For an undo: which job it takes back, and how that job's results looked when it ended.
     pub undo: Option<Box<crate::history::UndoJob>>,
+    /// For a copy or move: the name some sources get where they land, instead of their own. A
+    /// taken name still gets a copy name, so nothing is ever replaced. Empty keeps every name.
+    pub names: Vec<(PathBuf, String)>,
 }
 
 impl Job {
     pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
-        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new(), undo: None }
+        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new(), undo: None, names: Vec::new() }
+    }
+
+    /// The name a source is to get where it lands, if it isn't its own.
+    pub fn wanted_name(&self, source: &Path) -> Option<&str> {
+        self.names.iter().find(|(path, _)| path == source).map(|(_, name)| name.as_str())
+    }
+
+    /// A move whose every item stays in its own folder under a new name.
+    pub fn renames_in_place(&self) -> bool {
+        self.kind == JobKind::Move && !self.names.is_empty() && self.dest.as_deref().is_some_and(|dest| self.sources.iter().all(|source| source.parent() == Some(dest)))
     }
 
     /// Restoring from the trash, or removing from it.
@@ -1239,6 +1252,7 @@ pub fn job_title(job: &Job) -> String {
     let to = job.dest.as_deref().and_then(Path::file_name).map(|name| format!(" to {}", name.to_string_lossy())).unwrap_or_default();
     match job.kind {
         JobKind::Copy => format!("Copying {what}{to}"),
+        JobKind::Move if job.renames_in_place() => format!("Renaming {what}"),
         JobKind::Move => format!("Moving {what}{to}"),
         JobKind::Trash => format!("Moving {what} to the {}", if cfg!(windows) { "Recycle Bin" } else { "Trash" }),
         JobKind::Delete => format!("Deleting {what}"),
@@ -1266,6 +1280,9 @@ pub enum UndoStep {
     Moved(Vec<(PathBuf, PathBuf)>),
     /// New things that can go to the trash.
     Created(Vec<PathBuf>),
+    /// Where things are now, and exactly where each was before, name and all: a move that also
+    /// gave new names.
+    Placed(Vec<(PathBuf, PathBuf)>),
 }
 
 impl UndoStep {
@@ -1287,6 +1304,7 @@ impl UndoStep {
             UndoStep::Renamed(list) => list.iter().map(|(now, _)| now.as_path()).collect(),
             UndoStep::Moved(list) => list.iter().map(|(now, _)| now.as_path()).collect(),
             UndoStep::Created(list) => list.iter().map(PathBuf::as_path).collect(),
+            UndoStep::Placed(list) => list.iter().map(|(now, _)| now.as_path()).collect(),
         }
     }
 }
@@ -1658,6 +1676,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     let mut failures: Vec<String> = Vec::new();
     let mut finished = 0;
     let mut moved = Vec::new();
+    let mut placed = Vec::new();
     let mut created = Vec::new();
     let mut already_small = 0;
     if matches!(job.kind, JobKind::Restore | JobKind::Purge) {
@@ -1738,16 +1757,17 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 let dest = source.parent().unwrap_or(Path::new("."));
                 crate::archive::extract(source, "", dest, run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target))
             }
-            JobKind::Copy => copy_into(source, job.dest.as_deref().unwrap(), &mut run).map(|target| created.push(target)),
-            JobKind::Move => move_into(source, job.dest.as_deref().unwrap(), &mut run).map(|target| {
-                if let (Some(target), Some(parent)) = (target, source.parent()) {
-                    moved.push((target, parent.to_path_buf()));
-                }
+            JobKind::Copy => copy_into(source, job.dest.as_deref().unwrap(), job.wanted_name(source), &mut run).map(|target| created.push(target)),
+            JobKind::Move => move_into(source, job.dest.as_deref().unwrap(), job.wanted_name(source), &mut run).map(|target| match (target, source.parent()) {
+                // Given a new name, it goes back to exactly where it was, under its old one.
+                (Some(target), _) if !job.names.is_empty() => placed.push((target, source.clone())),
+                (Some(target), Some(parent)) => moved.push((target, parent.to_path_buf())),
+                _ => {}
             }),
             JobKind::Trash => trash_one(source, &mut run),
             JobKind::Delete => delete_one(source, &mut run),
             JobKind::Duplicate => match source.parent() {
-                Some(parent) => copy_into(source, parent, &mut run).map(|target| created.push(target)),
+                Some(parent) => copy_into(source, parent, None, &mut run).map(|target| created.push(target)),
                 None => Err("This can't be duplicated.".to_owned()),
             },
             JobKind::Link => {
@@ -1835,6 +1855,8 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     }
     let undo = if !moved.is_empty() {
         Some(UndoStep::Moved(moved))
+    } else if !placed.is_empty() {
+        Some(UndoStep::Placed(placed))
     } else if !created.is_empty() {
         Some(UndoStep::Created(created))
     } else {
@@ -1847,7 +1869,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
 fn undone_words(step: &UndoStep, count: usize) -> String {
     let what = match step {
         UndoStep::Renamed(_) => "renamed back",
-        UndoStep::Moved(_) => "moved back",
+        UndoStep::Moved(_) | UndoStep::Placed(_) => "moved back",
         UndoStep::Created(_) if cfg!(windows) => "moved to the Recycle Bin",
         UndoStep::Created(_) => "moved to the Trash",
     };
@@ -1881,6 +1903,16 @@ fn undo_now(record: &crate::history::UndoRecord, run: &mut Run, discard: &dyn Fn
                 }
                 let back = from.join(now.file_name().unwrap_or_default());
                 move_back(now, &back, run).map_err(|why| (done, format!("{}: {why}", named(now))))?;
+                done += 1;
+                run.advance(1, now.file_name().unwrap_or_default());
+            }
+        }
+        UndoStep::Placed(list) => {
+            for (now, was) in list {
+                if run.stopped() {
+                    return Err((done, STOPPED.to_owned()));
+                }
+                move_back(now, was, run).map_err(|why| (done, format!("{}: {why}", named(now))))?;
                 done += 1;
                 run.advance(1, now.file_name().unwrap_or_default());
             }
@@ -2004,9 +2036,21 @@ fn check_not_inside_itself(source: &Path, dest_dir: &Path) -> Result<(), String>
     Ok(())
 }
 
-fn copy_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<PathBuf, String> {
+/// A name asked for by a job, as one part of a path that names nothing else.
+fn checked_name(wanted: &str) -> Result<&OsStr, String> {
+    match invalid_name_reason(wanted) {
+        Some(reason) => Err(reason.to_owned()),
+        None if wanted.contains(['/', '\\']) || Path::new(wanted).components().count() != 1 => Err("A name can't contain a slash.".to_owned()),
+        None => Ok(OsStr::new(wanted)),
+    }
+}
+
+fn copy_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run) -> Result<PathBuf, String> {
     check_not_inside_itself(source, dest_dir)?;
-    let name = source.file_name().ok_or("This can't be copied.")?;
+    let name = match wanted {
+        Some(wanted) => checked_name(wanted)?,
+        None => source.file_name().ok_or("This can't be copied.")?,
+    };
     let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
     let target = copy_path(dest_dir, name, is_dir);
     if let Err(error) = copy_tree(source, &target, run) {
@@ -2188,10 +2232,14 @@ fn copy_link(source: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
-fn move_into(source: &Path, dest_dir: &Path, run: &mut Run) -> Result<Option<PathBuf>, String> {
+fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run) -> Result<Option<PathBuf>, String> {
     check_not_inside_itself(source, dest_dir)?;
-    let name = source.file_name().ok_or("This can't be moved.")?;
-    if source.parent().is_some_and(|parent| resolved(parent) == resolved(dest_dir)) {
+    let own = source.file_name().ok_or("This can't be moved.")?;
+    let name = match wanted {
+        Some(wanted) => checked_name(wanted)?,
+        None => own,
+    };
+    if name == own && source.parent().is_some_and(|parent| resolved(parent) == resolved(dest_dir)) {
         return Ok(None); // Already there.
     }
     let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
@@ -2862,7 +2910,7 @@ mod tests {
             let shared = Mutex::new(Progress::default());
             let ctx = egui::Context::default();
             let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
-            copy_into(&source, &dest, &mut run)
+            copy_into(&source, &dest, None, &mut run)
         })
     }
 
