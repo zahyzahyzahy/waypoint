@@ -11,8 +11,10 @@ mod fsguard;
 mod fsops;
 mod github;
 mod hashing;
+mod highlight;
 mod history;
 mod index;
+mod jsontree;
 #[cfg(target_os = "macos")]
 mod macfinder;
 mod rename;
@@ -20,14 +22,17 @@ mod resize;
 mod keys;
 #[cfg(target_os = "macos")]
 mod macmenu;
+mod media;
 mod menu;
 mod network;
+mod player;
 mod pane;
 mod preview;
 #[cfg(target_os = "macos")]
 mod quicklook;
 mod settings;
 mod sync;
+mod table;
 #[cfg(windows)]
 mod shellmenu;
 mod system;
