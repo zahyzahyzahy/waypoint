@@ -291,6 +291,35 @@ fn read_zip(path: &Path) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
+/// The unpacked bytes of the files in a ZIP whose names `wanted` picks, at most `most_parts` of
+/// them and `most_bytes` in all, however much they claim to hold. For reading the text inside
+/// documents that are ZIPs; the table of contents isn't kept, as it is for browsing.
+pub fn zip_parts(path: &Path, wanted: &dyn Fn(&str) -> bool, most_parts: usize, most_bytes: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
+    // Documents are ZIPs under other names, so it's the first bytes that tell.
+    let mut file = fs::File::open(path).map_err(|e| describe_error(&e))?;
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() || magic != *b"PK\x03\x04" {
+        return Err("That isn't a ZIP file.".into());
+    }
+    let items = read_zip(path)?;
+    let mut parts = Vec::new();
+    let mut left = most_bytes;
+    for item in items.iter().filter(|item| !item.is_dir && wanted(&item.name)).take(most_parts) {
+        if left == 0 {
+            break;
+        }
+        let mut bytes = Vec::new();
+        // A damaged part is passed over; the others may still be fine.
+        let Ok(reader) = zip_reader(&mut file, item) else { continue };
+        if reader.take(left).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        left -= bytes.len() as u64;
+        parts.push((item.name.clone(), bytes));
+    }
+    Ok(parts)
+}
+
 /// The bytes of one ZIP entry, checked against its checksum as they're read.
 fn zip_reader<'a>(file: &'a mut fs::File, item: &Item) -> Result<Box<dyn Read + 'a>, String> {
     let (local, packed, method, _) = item.zip.ok_or("Not a ZIP entry.")?;

@@ -171,7 +171,7 @@ pub struct IndexSettings {
     pub exclude_folders: Vec<String>,
     /// File endings that are left out, without the dot.
     pub exclude_extensions: Vec<String>,
-    /// Also keeps the words inside small text files, for `content:` searches.
+    /// Also keeps the words inside small text files and office documents, for `content:` searches.
     pub contents: bool,
     pub paused: bool,
     pub sort: crate::index::ResultSort,

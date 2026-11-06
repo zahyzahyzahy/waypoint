@@ -20,6 +20,9 @@ const TEXT_ENDINGS: &[&str] = &[
     "ts", "jsx", "tsx", "py", "go", "java", "rb", "php", "swift", "kt", "sh", "ps1", "bat", "html", "htm", "css", "scss", "sql", "lua", "r", "tex", "rst",
     "org", "srt", "vtt",
 ];
+/// Bigger documents are left out of content search. Only their text parts are unpacked, so a big
+/// one is mostly pictures and costs little more to read than a small one.
+pub const LARGEST_DOCUMENT: u64 = 64 << 20;
 /// Bigger text files are left out of content search.
 pub const LARGEST_TEXT_FILE: u64 = 256 * 1024;
 /// How much of each text file is kept.
@@ -120,11 +123,13 @@ impl Config {
     }
 
     fn wants_text(&self, folded_name: &str, size: u64) -> bool {
-        self.contents && size <= LARGEST_TEXT_FILE && fsops::extension_of(folded_name).is_some_and(|ext| TEXT_ENDINGS.contains(&ext))
+        let Some(ext) = fsops::extension_of(folded_name).filter(|_| self.contents) else { return false };
+        (size <= LARGEST_TEXT_FILE && TEXT_ENDINGS.contains(&ext)) || (size <= LARGEST_DOCUMENT && crate::doctext::DOCUMENT_ENDINGS.contains(&ext))
     }
 }
 
-/// The start of a file's text, case folded, or None if it doesn't look like text. Only a plain
+/// The start of a file's text, case folded, or None if it doesn't look like text. For an office
+/// document, its words. Only a plain
 /// file is opened: a link could lead anywhere, a pipe would never answer, and a file kept online
 /// would be downloaded just to be read.
 pub fn read_text(path: &Path) -> Option<Box<str>> {
@@ -132,7 +137,14 @@ pub fn read_text(path: &Path) -> Option<Box<str>> {
     if !meta.file_type().is_file() || kept_elsewhere(&meta) {
         return None;
     }
-    let mut bytes = Vec::with_capacity(4096);
+    if let Some(text) = crate::doctext::document_text(path, TEXT_KEPT) {
+        return Some(fold(&text).into_boxed_str());
+    }
+    if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| crate::doctext::DOCUMENT_ENDINGS.contains(&ext.to_ascii_lowercase().as_str())) {
+        // A document that can't be read isn't looked at as text: it's a ZIP.
+        return None;
+    }
+let mut bytes = Vec::with_capacity(4096);
     fs::File::open(path).ok()?.take(TEXT_KEPT as u64).read_to_end(&mut bytes).ok()?;
     if bytes.iter().take(8192).any(|&byte| byte == 0) {
         return None;

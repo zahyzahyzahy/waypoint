@@ -5,6 +5,7 @@ mod app;
 mod archive;
 mod commands;
 mod diskuse;
+mod doctext;
 mod dsstore;
 mod fsextra;
 mod fsguard;

@@ -513,7 +513,7 @@ const INDEX_HELP: &[&str] = &[
     "size:>10mb  size:<500kb  size:1mb..5mb",
     "modified:<7d  (in the last week)  modified:>1y  modified:today  modified:2024-03",
     "in:C:\\Work  for one folder, or in:photos for any folder with that in its name",
-    "content:word  for words inside small text files, when that's turned on",
+    "content:word  for words inside text files and office documents, when that's turned on",
     "-word  leaves out anything with that word, and sort:name, sort:date, sort:size or sort:location picks the order",
 ];
 
@@ -595,8 +595,8 @@ fn index_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState) {
     });
 
     heading(ui, "Inside files", cx.accent);
-    let tip = format!("Text, Markdown, CSV, JSON and code files up to {} each, for content:word. Uses more memory and takes longer.", fsops::format_size(crate::index::scan::LARGEST_TEXT_FILE));
-    cx.toggle(ui, "Index the words inside small text files", &tip, &mut s.contents);
+    let tip = format!("Text, Markdown, CSV, JSON and code files up to {} each, and Word, Excel, PowerPoint and OpenDocument files up to {}, for content:word. Uses more memory and takes longer.", fsops::format_size(crate::index::scan::LARGEST_TEXT_FILE), fsops::format_size(crate::index::scan::LARGEST_DOCUMENT));
+    cx.toggle(ui, "Index the words inside text files and documents", &tip, &mut s.contents);
 
     heading(ui, "How to search", cx.accent);
     for line in INDEX_HELP {

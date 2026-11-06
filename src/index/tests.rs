@@ -406,11 +406,18 @@ fn words_inside_text_files_can_be_searched() {
     sandbox.file("docs/recipe.md", "Flour, SUGAR and eggs");
     sandbox.sized("docs/huge.txt", scan::LARGEST_TEXT_FILE as usize + 10);
     fs::write(sandbox.0.join("docs/binary.txt"), b"sugar\0\0\0").unwrap();
+    // A Word document: a ZIP holding its words in word/document.xml.
+    sandbox.file("parts/word/document.xml", "<w:document><w:p><w:r><w:t>Holiday ITIN</w:t></w:r><w:r><w:t>ERARY</w:t></w:r></w:p></w:document>");
+    let parts = sandbox.0.join("parts");
+    let made = crate::archive::create_zip(&[parts.join("word")], &parts, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    fs::rename(made, sandbox.0.join("docs/plan.docx")).unwrap();
+    fs::remove_dir_all(&parts).unwrap();
     let indexer = build(Config::new(std::slice::from_ref(&sandbox.0), &[], &[], true, None));
     assert_eq!(find(&indexer, "content:sugar"), ["recipe.md"], "binary and big files are left out");
     assert_eq!(find(&indexer, "content:milk"), ["notes.txt"]);
     assert_eq!(find(&indexer, "content:flour content:eggs"), ["recipe.md"]);
     assert!(find(&indexer, "notes content:sugar").is_empty());
+    assert_eq!(find(&indexer, "content:itinerary"), ["plan.docx"], "words in a document, across Word's runs");
     let without = build(config(std::slice::from_ref(&sandbox.0)));
     assert!(find(&without, "content:sugar").is_empty(), "only when it's turned on");
 }
