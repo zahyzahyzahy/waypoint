@@ -107,7 +107,9 @@ because it's signed for your own use rather than through an Apple developer acco
   above it, and filters narrow things down: `ext:pdf`, `type:image` (or video, audio, document, code, archive, app,
   folder, file), `size:>10mb`, `size:1mb..5mb`, `modified:<7d`, `modified:2024-03`, `in:C:\Work` or `in:photos`,
   `-word` to leave something out, and `sort:name`, `date`, `size` or `location`; the same orders are in the button's
-  menu. The words inside small text and code files can be indexed too, for `content:word`. Changes are followed as
+  menu, and clicking a column header sorts the results by that column instead. The words inside small text and code
+  files, and inside Word, Excel, PowerPoint and OpenDocument files, can be indexed too, for `content:word` (only the
+  text inside a document is unpacked, never its pictures or macros). Changes are followed as
   they happen; at start, and when a drive comes back, only folders that changed are read again. A drive that isn't
   connected keeps its items, marked as not connected. The index is saved, compressed, in Waypoint's own data folder,
   replaced whole each time; a damaged one is noticed and built again. Pause, resume and rebuild are on the same page.
@@ -134,7 +136,8 @@ because it's signed for your own use rather than through an Apple developer acco
   (Cmd/Ctrl+Shift+J, or click the progress in the status bar), with progress and speed. Pause, resume or stop the
   running one, stop waiting ones, and retry what failed or wasn't reached. The list is kept between runs (the last 500
   jobs, for 90 days) and can be searched by name or folder and filtered by result and kind. Each entry can be retried,
-  leaving out anything that's no longer there (deleting or binning again asks first), or undone. An undo first checks
+  leaving out anything that's no longer there (deleting or binning again asks first; a retried delete also leaves
+  alone anything that has changed since, or been replaced by another file, and says so), or undone. An undo first checks
   that everything the job made or moved is still there and unchanged, down to a fingerprint of the bytes, and that
   nothing new is where an item would go back to; if anything has changed it refuses and says what, and nothing is
   ever replaced. If Waypoint closes while a job is running, the next start shows it as interrupted, with which items

@@ -34,6 +34,9 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - Organizing files by rules: name, extension, kind, size, date and folder conditions, move, copy or rename with
   templates such as `{year}/{month}` or `{kind}`, ready-made rules, a preview showing every file's destination, taken
   names and rules that overlap, and Apply sending ordinary jobs to Transfers, where they can be undone.
+- Searching the words inside Word, Excel, PowerPoint and OpenDocument files, and sorting index results by a clicked
+  column. A retried delete keeps how each item looked before the job began and what the disk calls it, so nothing
+  changed or replaced since is ever deleted; a turned-off index never saves again.
 - Richer previews in the inspector: coloured code in twenty languages with find, JSON trees with copying and exact
   error places, sortable CSV and TSV tables, PDFs page by page, sound with tags, cover art and playback, and video
   frames and details. Every reader is bounded and tested against damaged and cut-off files.
@@ -57,12 +60,14 @@ background thread and only touches what's on screen. Roughly in the order they'd
   undo after a copy of more than 200 files checks the rest by size and time only, and jobs of more than 20,000 items
   are listed without what's needed to retry or undo them after a restart; a second Waypoint window lists its own jobs
   only until it closes.
-- **Search index, what's left:** words inside PDFs and Office files (only plain text and code files are read now);
+- **Search index, what's left:** words inside PDFs (plain text, code and office documents are read; a PDF's text
+  needs its fonts' character maps to come out right, which is more than a small reader can promise);
   low priority on Mac and Linux (only Windows lowers the thread's priority, elsewhere it's paced with short rests);
   at start, a file edited in place in a folder whose own date didn't change is only caught once the watcher sees it
-  again; a folder renamed or moved is read again rather than moved inside the index; results come in the index's
-  order, so clicking a column header doesn't re-sort them; on Linux, very large trees can run out of the system's
-  folder watches, in which case changes are picked up at the next start.
+  again; a folder renamed or moved is read again rather than moved inside the index; when more than 20,000 match,
+  a clicked column sorts the ones kept, which the index picks by the nearest order it has (name, newest or biggest;
+  for smallest-first and other columns, the best matches are sorted); on Linux, very large trees can run out of the
+  system's folder watches, in which case changes are picked up at the next start.
 
 - **7z archives:** need a 7z library, which would add weight, so they're left out for now.
 - **Making TAR archives:** only ZIPs are made at the moment.
