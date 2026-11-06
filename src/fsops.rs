@@ -1445,13 +1445,24 @@ impl Worker {
                             left_alone = skipped;
                         }
                         Err(why) => {
-                            // Refused: the entry it came from keeps what's left, with the reason.
+                            // Refused: the entry it came from keeps what's left, with the reason. If
+                            // that entry has been cleared from the history meanwhile, this one
+                            // stays instead, as a failure, so what's left isn't lost unseen.
                             {
                                 let mut list = list.lock().unwrap();
-                                list.retain(|transfer| transfer.id != id);
-                                if let Some(original) = list.iter_mut().find(|transfer| transfer.id == of) {
-                                    original.retry = Some(job);
-                                    original.note = Some(why);
+                                let original = list.iter().any(|transfer| transfer.id == of);
+                                if original {
+                                    list.retain(|transfer| transfer.id != id);
+                                }
+                                let target = if original { of } else { id };
+                                if let Some(entry) = list.iter_mut().find(|transfer| transfer.id == target) {
+                                    if !original {
+                                        entry.state = TransferState::Failed;
+                                        entry.message = format!("Nothing was tried again. {why}");
+                                        entry.finished_at = Some(crate::history::now_ms());
+                                    }
+                                    entry.retry = Some(job);
+                                    entry.note = Some(why);
                                 }
                                 keep(&saved, &list);
                             }
@@ -2774,6 +2785,33 @@ mod tests {
         assert_eq!(entry.state, TransferState::Done);
         assert!(entry.finished_at.is_some());
         assert_eq!(saved.iter().find(|r| r.id == 41).unwrap().state, TransferState::Interrupted);
+    }
+
+    /// A retry with nothing left to do is refused on the worker's thread: it leaves the list, and
+    /// the entry it came from keeps what's left and says why.
+    #[test]
+    fn a_refused_retry_goes_back_to_its_entry() {
+        let sandbox = Sandbox::new("worker-refused");
+        let source = sandbox.file("a.txt", "a");
+        let dest = sandbox.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let file = sandbox.0.join("data/history.json.gz");
+        let mut running = Transfer::new(41, "Copying \"a.txt\" to dest".into(), JobKind::Copy);
+        running.state = TransferState::Running;
+        running.job = Some(Job::new(JobKind::Copy, vec![source.clone()], Some(dest.clone())));
+        crate::history::write(&file, &[crate::history::record_of(&running)]).unwrap();
+        let worker = Worker::with_history(egui::Context::default(), Some(file));
+        fs::remove_file(&source).unwrap();
+        let retried = worker.retry(41).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while worker.transfers.lock().unwrap().iter().any(|t| t.id == retried) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let list = worker.transfers.lock().unwrap();
+        assert!(!list.iter().any(|t| t.id == retried), "the refused retry leaves the list");
+        let original = list.iter().find(|t| t.id == 41).unwrap();
+        assert!(original.retry.is_some(), "what's left is kept to try again later");
+        assert!(original.note.as_deref().unwrap_or_default().contains("isn't there"), "{:?}", original.note);
     }
 
     #[test]

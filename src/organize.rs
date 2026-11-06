@@ -340,7 +340,9 @@ fn already_named(template: &str, file: &Facts) -> bool {
     let Ok(shape) = expand(template.trim(), &marked, false) else { return false };
     let shape = shape.trim();
     let pieces: Vec<&str> = shape.split(MARK).collect();
-    if pieces.len() < 2 {
+    // Nothing but the old name, as "{name}" alone, which drops the ending: any name fits that
+    // shape, so it tells nothing, and the rename is worked out as usual.
+    if pieces.len() < 2 || pieces.iter().all(|piece| piece.is_empty()) {
         return false;
     }
     let (first, last) = (pieces[0], pieces[pieces.len() - 1]);
@@ -360,15 +362,23 @@ fn already_named(template: &str, file: &Facts) -> bool {
 }
 
 /// Whether a file that's there already is an earlier copy of this one: the same size, and
-/// modified at the same time, give or take the two seconds some disks round to.
+/// modified at the same time, give or take the two seconds some disks round to. A link is never
+/// taken for a copy, and a small file must hold the same bytes, so a different file of the same
+/// name and size isn't mistaken for the backup.
 fn same_copy(path: &Path, file: &Facts) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false };
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
     let close = match (meta.modified().ok(), file.modified) {
         (Some(a), Some(b)) => a.duration_since(b).or_else(|_| b.duration_since(a)).is_ok_and(|gap| gap <= Duration::from_secs(2)),
         _ => false,
     };
-    meta.is_file() && meta.len() == file.size && close
+    if !(meta.is_file() && meta.len() == file.size && close) {
+        return false;
+    }
+    file.size > SAME_BYTES_UP_TO || fs::read(path).ok().zip(fs::read(&file.path).ok()).is_some_and(|(there, here)| there == here)
 }
+
+/// Copies up to this size are compared byte for byte before being taken as made already.
+const SAME_BYTES_UP_TO: u64 = 1 << 20;
 
 // ------------------------------------------------------------------------------------------------
 // Names from templates
@@ -1025,6 +1035,35 @@ mod tests {
         sandbox.file("Pictures/Trip - a.jpg", "x");
         let plan = plan(&[moving], &[facts(&at("Pictures/Trip - a.jpg"), 1, "2026-01-01")], &sandbox.0, SystemTime::now());
         assert!(plan.items.is_empty() && plan.in_place == 1, "{plan:?}");
+    }
+
+    /// "{name}" alone drops the ending; every name fits that shape, so it isn't taken as done.
+    #[test]
+    fn a_rename_to_the_bare_name_still_drops_the_ending() {
+        let sandbox = Sandbox::new("rename-bare");
+        let bare = Rule { action: RuleAction::Rename, rename: "{name}".into(), ..rule("bare") };
+        let path = sandbox.0.join("report.txt").to_string_lossy().into_owned();
+        let plan = plan(&[bare], &[facts(&path, 1, "2026-01-01")], &sandbox.0, SystemTime::now());
+        assert_eq!(plan.items.len(), 1, "{plan:?}");
+        assert_eq!(plan.items[0].target, sandbox.0.join("report"));
+    }
+
+    /// A different file of the same name, size and time isn't taken for the backup, nor is a link.
+    #[test]
+    fn a_look_alike_isnt_taken_for_a_copy() {
+        let sandbox = Sandbox::new("copy-lookalike");
+        let song = sandbox.file("song.mp3", "music");
+        let other = sandbox.file("Backup/song.mp3", "other");
+        let when = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        for path in [&song, &other] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+        }
+        let files = scan(&sandbox.0, false, false).unwrap();
+        let facts = files.iter().find(|file| file.path == song).unwrap();
+        assert!(!same_copy(&other, facts), "the same size and time, but other bytes");
+        fs::write(&other, "music").unwrap();
+        fs::File::options().write(true).open(&other).unwrap().set_modified(when).unwrap();
+        assert!(same_copy(&other, facts));
     }
 
     #[test]

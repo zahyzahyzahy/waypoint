@@ -31,6 +31,8 @@ pub struct MediaInfo {
 
 /// The most read of any tag, comment block or box.
 const MAX_TAG: usize = 16 * 1024 * 1024;
+/// The most frames of a tag stepped through when leaving out its pictures.
+const MOST_FRAMES: usize = 4096;
 const MAX_ARTWORK: usize = 16 * 1024 * 1024;
 const MAX_TEXT: usize = 4096;
 /// How far past the tags to look for the first MPEG frame.
@@ -310,7 +312,10 @@ fn id3_without_pictures<R: Read + Seek>(reader: &mut R, head: &[u8]) -> Option<(
     }
     let header = if major == 2 { 6 } else { 10 };
     let mut picture = false;
-    while at + header <= end {
+    // A tag made of millions of tiny frames is stepped through only so far: real ones have tens.
+    let mut frames = 0;
+    while at + header <= end && frames < MOST_FRAMES && tag.len() < MAX_TAG {
+        frames += 1;
         let frame = read_at(reader, at, header, header as usize)?;
         if frame.len() < header as usize {
             break;
