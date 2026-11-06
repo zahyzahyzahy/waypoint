@@ -1090,7 +1090,10 @@ impl Shared {
     fn sync_index(&mut self) {
         let settings = &self.settings.index;
         if !settings.enabled {
-            self.index = None;
+            // It saves on its own thread; the window doesn't wait for that.
+            if let Some(index) = self.index.take() {
+                index.turn_off();
+            }
             self.index_told = None;
             return;
         }

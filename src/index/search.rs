@@ -60,7 +60,13 @@ pub struct Query {
     pub sort: Option<ResultSort>,
     /// Filters that couldn't be understood, to tell the person about.
     pub problems: Vec<String>,
+    /// Words past [`MOST_WORDS`], which aren't looked for.
+    pub unused_words: usize,
 }
+
+/// The most words of each sort (in the name, in folders, left out, in contents) one search looks
+/// for. Each is checked against every name, so pasting a page of text mustn't stall a search.
+pub const MOST_WORDS: usize = 32;
 
 impl Query {
     /// Nothing typed that would narrow anything down.
@@ -327,6 +333,12 @@ pub fn parse(text: &str, now: i64) -> Query {
         };
         if !understood {
             query.problems.push(token);
+        }
+    }
+    for words in [&mut query.words, &mut query.folder_words, &mut query.without, &mut query.content] {
+        if words.len() > MOST_WORDS {
+            query.unused_words += words.len() - MOST_WORDS;
+            words.truncate(MOST_WORDS);
         }
     }
     query
@@ -625,8 +637,8 @@ pub fn entry_for(index: &Index, id: u32, offline_roots: &[u32]) -> Entry {
     let path = index.path(id);
     let name = index.name(id).to_owned();
     let is_link = flags & LINK != 0;
-    // A link to a folder opens as that folder, as it does in a listing.
-    let is_dir = flags & DIR != 0 || (is_link && std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()));
+    // A link to a folder is settled by `settle_link` once the index is let go, as that asks the disk.
+    let is_dir = flags & DIR != 0;
     let kind = fsops::kind_of(index.folded_name(id), is_dir);
     let mut entry = Entry::virtual_item(name, path, is_dir, kind);
     entry.is_link = is_link;
@@ -641,4 +653,13 @@ pub fn entry_for(index: &Index, id: u32, offline_roots: &[u32]) -> Entry {
     }
     entry.location = Some(location);
     entry
+}
+
+/// A link to a folder opens as that folder, as it does in a listing. This asks the disk, so it's
+/// done with the index let go: a link to a drive that's stopped answering holds up only this search.
+pub fn settle_link(entry: &mut Entry) {
+    if entry.is_link && !entry.is_dir && std::fs::metadata(&entry.path).is_ok_and(|meta| meta.is_dir()) {
+        entry.is_dir = true;
+        entry.kind = fsops::kind_of(&entry.name.to_lowercase(), true);
+    }
 }

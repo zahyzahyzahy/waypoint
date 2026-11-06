@@ -171,10 +171,60 @@ fn results_come_in_the_order_asked_for() {
     assert_eq!(find_in(&index, "item sort:size", ResultSort::Name)[0], "item two.txt", "sort: in the text wins");
 }
 
+/// A page of pasted text looks for the first words only, and says how many it left out.
+#[test]
+fn only_so_many_words_are_looked_for() {
+    let many: Vec<String> = (0..search::MOST_WORDS + 5).map(|n| format!("w{n}")).collect();
+    let query = parse(&many.join(" "), now());
+    assert_eq!(query.words.len(), search::MOST_WORDS);
+    assert_eq!(query.unused_words, 5);
+    assert_eq!(query.words[0], "w0", "the first words are the ones kept");
+    let few = parse("one two -three", now());
+    assert_eq!(few.unused_words, 0);
+}
+
+/// Names the index couldn't hold, and folders that aren't in it, are refused rather than stored.
+#[test]
+fn odd_items_are_refused() {
+    let mut index = Index::default();
+    let root = index.add_root(Path::new("/r"), 0, true).unwrap();
+    let item = |name: &str| Item { name: name.to_owned(), size: 0, modified: 0, flags: 0 };
+    assert!(index.add(root, &item("")).is_none(), "an empty name");
+    assert!(index.add(root, &item("a\0b")).is_none(), "a name with a zero in it");
+    assert!(index.add(root, &item(&"x".repeat(u16::MAX as usize + 1))).is_none(), "a name too long to note");
+    assert!(index.add(root + 100, &item("orphan")).is_none(), "a folder that isn't there");
+    assert!(index.add(root, &item("fine.txt")).is_some());
+}
+
+/// Only Waypoint's own unfinished saves from another run are tidied away, never the index itself,
+/// this run's saves, or anything else that happens to look alike.
+#[test]
+fn only_leftover_saves_are_tidied() {
+    let sandbox = Sandbox::new("leftovers");
+    let file = sandbox.0.join("index.bin");
+    let other = std::process::id().wrapping_add(1);
+    let names = [
+        ("index.bin", true),
+        (&*format!("index.new-{other}-3"), false),
+        (&*format!("index.new-{other}"), false),
+        (&*format!("index.new-{}-1", std::process::id()), true),
+        ("index.new-abc", true),
+        (&*format!("index.new-{other}-3-9"), true),
+        (&*format!("notes.new-{other}-3"), true),
+    ];
+    for (name, _) in &names {
+        fs::write(sandbox.0.join(name), b"x").unwrap();
+    }
+    store::clear_leftovers_older_than(&file, Duration::ZERO);
+    for (name, kept) in &names {
+        assert_eq!(sandbox.0.join(name).exists(), *kept, "{name}");
+    }
+}
+
 #[test]
 fn results_are_capped_but_counted() {
     let mut index = Index::default();
-    let root = index.add_root(Path::new("/r"), 0, true);
+    let root = index.add_root(Path::new("/r"), 0, true).unwrap();
     for n in 0..50 {
         index.add(root, &Item { name: format!("file {n}.txt"), size: n, modified: 0, flags: 0 }).unwrap();
     }
@@ -525,7 +575,7 @@ fn a_collection_catches_up_with_the_index_without_emptying_first() {
 #[ignore]
 fn index_speed_over_a_million_names() {
     let mut index = Index::default();
-    let root = index.add_root(Path::new("/data"), 0, true);
+    let root = index.add_root(Path::new("/data"), 0, true).unwrap();
     let words = ["report", "photo", "invoice", "holiday", "draft", "summary", "budget", "notes", "scan", "letter"];
     let endings = ["pdf", "jpg", "txt", "docx", "png", "xlsx", "md", "zip"];
     let started = Instant::now();

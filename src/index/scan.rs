@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime};
 
-use super::store::{fold, stamp_of, Index, Item, DIR, HIDDEN, LINK, ROOT, SYSTEM};
+use super::store::{below, fold, is_within, same_place, stamp_of, ChildNames, Index, Item, DIR, HIDDEN, LINK, NO_TIME, ROOT, SYSTEM};
 use crate::fsguard::{Seen, MOST_DEPTH};
 use crate::fsops;
 
@@ -28,6 +28,17 @@ const TEXT_KEPT: usize = 64 * 1024;
 pub const MOST_TEXT: usize = 256 << 20;
 /// Roughly how many items are read before they're put in the index together.
 const BATCH: usize = 3000;
+/// A folder holding more than this has many changes in it looked up by name together.
+const MANY_CHILDREN: usize = 64;
+/// The longest path taken as a chosen folder.
+const LONGEST_ROOT: usize = 32_767;
+
+/// Whether a path from the settings can be a chosen folder: a whole path with nothing odd in it.
+/// A hand-edited settings file could hold anything, and an empty path would hold every other.
+fn usable_root(root: &Path) -> bool {
+    let len = root.as_os_str().len();
+    len > 0 && len <= LONGEST_ROOT && root.is_absolute() && !root.to_string_lossy().contains('\0')
+}
 
 /// What to index and what to leave out.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -52,9 +63,9 @@ impl Config {
         };
         // A folder inside another chosen one is indexed with it already.
         let mut kept: Vec<PathBuf> = Vec::new();
-        for root in roots {
-            if !kept.iter().any(|other| root.starts_with(other)) {
-                kept.retain(|other| !other.starts_with(root));
+        for root in roots.iter().filter(|root| usable_root(root)) {
+            if !kept.iter().any(|other| is_within(root, other)) {
+                kept.retain(|other| !is_within(other, root));
                 kept.push(root.clone());
             }
         }
@@ -67,12 +78,20 @@ impl Config {
     }
 
     pub fn skips_folder(&self, path: &Path, folded_name: &str) -> bool {
-        if self.own_folder.as_deref().is_some_and(|own| path.starts_with(own)) || fsops::left_out_of_search(path) {
+        if self.own_folder.as_deref().is_some_and(|own| is_within(path, own)) || fsops::left_out_of_search(path) {
             return true;
         }
         self.exclude_folders.iter().any(|rule| {
             if rule.contains(['/', '\\']) {
-                Path::new(&fold(&path.to_string_lossy())).starts_with(Path::new(rule))
+                // A whole path leaves out that folder. Part of one, such as .local/share/Trash,
+                // leaves out any folder whose path ends that way.
+                let folded = fold(&path.to_string_lossy());
+                let (path, rule) = (Path::new(&folded), Path::new(rule));
+                if rule.has_root() {
+                    path.starts_with(rule)
+                } else {
+                    path.ends_with(rule)
+                }
             } else {
                 rule == folded_name
             }
@@ -85,8 +104,8 @@ impl Config {
 
     /// For a change the folder watcher saw: whether it's somewhere left out.
     pub fn skips_path(&self, path: &Path) -> bool {
-        let Some(root) = self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count()) else { return true };
-        let Ok(rest) = path.strip_prefix(root) else { return true };
+        let Some(root) = self.roots.iter().filter(|root| is_within(path, root)).max_by_key(|root| root.components().count()) else { return true };
+        let Some(rest) = below(path, root) else { return true };
         let mut at = root.clone();
         let parts: Vec<_> = rest.components().collect();
         for (index, part) in parts.iter().enumerate() {
@@ -105,14 +124,43 @@ impl Config {
     }
 }
 
-/// The start of a file's text, case folded, or None if it doesn't look like text.
+/// The start of a file's text, case folded, or None if it doesn't look like text. Only a plain
+/// file is opened: a link could lead anywhere, a pipe would never answer, and a file kept online
+/// would be downloaded just to be read.
 pub fn read_text(path: &Path) -> Option<Box<str>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || kept_elsewhere(&meta) {
+        return None;
+    }
     let mut bytes = Vec::with_capacity(4096);
     fs::File::open(path).ok()?.take(TEXT_KEPT as u64).read_to_end(&mut bytes).ok()?;
     if bytes.iter().take(8192).any(|&byte| byte == 0) {
         return None;
     }
     Some(fold(&String::from_utf8_lossy(&bytes)).into_boxed_str())
+}
+
+/// A file whose data isn't on this computer, such as one OneDrive or iCloud keeps online only.
+pub fn kept_elsewhere(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_OPEN: u32 = 0x4_0000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        meta.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        meta.st_flags() & SF_DATALESS != 0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 pub fn item_from(name: String, meta: &fs::Metadata) -> Item {
@@ -140,8 +188,9 @@ struct Found {
 
 /// Something still to do.
 enum Work {
-    /// A folder new to the index: everything in it is added.
-    Scan(u32, PathBuf, usize),
+    /// A folder new to the index, with the time it had when it was found: everything in it is
+    /// added, and then it's given that time.
+    Scan(u32, PathBuf, usize, i64),
     /// A folder already in the index: read again only if it changed since.
     Check(u32, PathBuf, usize),
     /// A text file whose words are wanted.
@@ -149,7 +198,7 @@ enum Work {
 }
 
 enum Outcome {
-    Scan(u32, PathBuf, usize, Option<Vec<Found>>),
+    Scan(u32, PathBuf, usize, i64, Option<Vec<Found>>),
     Gone(u32),
     Same(u32, PathBuf, usize),
     Changed(u32, PathBuf, usize, i64, Option<Vec<Found>>),
@@ -163,11 +212,15 @@ pub struct Indexer {
     seen: Seen,
     pub dirty: bool,
     pub changed_at: Option<(Instant, SystemTime)>,
+    /// A look at everything is under way, until there's nothing left to do.
+    full_check: bool,
+    /// Another was asked for meanwhile, so one more starts when this one's done.
+    check_again: bool,
 }
 
 impl Indexer {
     pub fn new(data: Arc<RwLock<Index>>, config: Config) -> Indexer {
-        Indexer { data, config, queue: VecDeque::new(), seen: Seen::default(), dirty: false, changed_at: None }
+        Indexer { data, config, queue: VecDeque::new(), seen: Seen::default(), dirty: false, changed_at: None, full_check: false, check_again: false }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Index> {
@@ -199,36 +252,47 @@ impl Indexer {
         self.queue.clear();
         self.seen = Seen::default();
         let key = self.config.settings_key();
-        let wanted = self.config.roots.clone();
+        // The drives are looked at before the index is locked: one that's stopped answering can
+        // take a minute, and every search would wait for the lock. The chosen folder itself may be
+        // a link; it was chosen, so it's followed.
+        let wanted: Vec<(PathBuf, Option<fs::Metadata>)> = self.config.roots.iter().map(|path| (path.clone(), fs::metadata(path).ok().filter(fs::Metadata::is_dir))).collect();
         let mut index = self.write();
+        let before = index.generation();
+        let new_key = index.settings_key != key;
         index.settings_key = key;
-        let unwanted: Vec<u32> = index.roots.iter().filter(|root| !wanted.contains(&root.path)).map(|root| root.item).collect();
+        let unwanted: Vec<u32> = index.roots.iter().filter(|root| !wanted.iter().any(|(path, _)| *path == root.path)).map(|root| root.item).collect();
         for item in unwanted {
             index.remove_tree(item);
         }
         let mut work = Vec::new();
-        for path in &wanted {
-            // The chosen folder itself may be a link; it was chosen, so it's followed.
-            let meta = fs::metadata(path).ok().filter(fs::Metadata::is_dir);
+        for (path, meta) in wanted {
             let online = meta.is_some();
-            match index.roots.iter().position(|root| root.path == *path) {
+            match index.roots.iter().position(|root| root.path == path) {
                 Some(at) => {
-                    index.roots[at].online = online;
+                    index.set_online(at, online);
                     if online {
-                        work.push(Work::Check(index.roots[at].item, path.clone(), 0));
+                        work.push(Work::Check(index.roots[at].item, path, 0));
                     }
                 }
                 None => {
-                    let id = index.add_root(path, stamp_of(meta.as_ref().and_then(|meta| meta.modified().ok())), online);
+                    // Its time is only kept once it's been read, so a first reading that's cut
+                    // short is finished another time.
+                    let Some(id) = index.add_root(&path, NO_TIME, online) else { continue };
                     if online {
-                        work.push(Work::Scan(id, path.clone(), 0));
+                        work.push(Work::Scan(id, path, 0, stamp_of(meta.and_then(|meta| meta.modified().ok()))));
                     }
                 }
             }
         }
+        let changed = new_key || index.generation() != before;
         drop(index);
         self.queue.extend(work);
-        self.changed();
+        // Everything is looked at, which is a full check.
+        self.full_check = self.busy();
+        self.check_again = false;
+        if changed {
+            self.changed();
+        }
     }
 
     /// Throws everything away and reads it all again.
@@ -238,8 +302,14 @@ impl Indexer {
     }
 
     /// Looks again at every connected chosen folder for changes, as after the watcher lost track.
+    /// If that's already happening, it's done once more afterwards rather than twice at once.
     pub fn check_everything(&mut self) {
+        if self.full_check {
+            self.check_again = true;
+            return;
+        }
         let roots: Vec<(u32, PathBuf)> = self.read().roots.iter().filter(|root| root.online).map(|root| (root.item, root.path.clone())).collect();
+        self.full_check = !roots.is_empty();
         for (item, path) in roots {
             self.queue.push_back(Work::Check(item, path, 0));
         }
@@ -254,9 +324,9 @@ impl Indexer {
             let now = fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
             if now != was {
                 let mut index = self.write();
-                if let Some(root) = index.roots.get_mut(at).filter(|root| root.path == path) {
-                    root.online = now;
-                    let item = root.item;
+                if index.roots.get(at).is_some_and(|root| root.path == path) {
+                    index.set_online(at, now);
+                    let item = index.roots[at].item;
                     drop(index);
                     if now {
                         self.queue.push_back(Work::Check(item, path.clone(), 0));
@@ -305,10 +375,10 @@ impl Indexer {
         while read < BATCH {
             let Some(work) = self.queue.pop_front() else { break };
             let outcome = match work {
-                Work::Scan(id, path, depth) => {
+                Work::Scan(id, path, depth, modified) => {
                     let found = self.read_folder(&path, depth);
                     read += found.as_ref().map_or(1, Vec::len);
-                    Outcome::Scan(id, path, depth, found)
+                    Outcome::Scan(id, path, depth, modified, found)
                 }
                 Work::Check(id, path, depth) => {
                     let (known, stored) = {
@@ -341,14 +411,27 @@ impl Indexer {
             outcomes.push(outcome);
         }
         if !outcomes.is_empty() {
-            let mut more = Vec::new();
+            let (mut more, mut tidy) = (Vec::new(), Vec::new());
             let mut index = self.write();
+            let before = index.generation();
             for outcome in outcomes {
-                self.apply(&mut index, outcome, &mut more);
+                self.apply(&mut index, outcome, &mut more, &mut tidy);
             }
+            index.tidy_children(tidy);
+            // Looking without finding anything new isn't a change: nothing needs saving, and
+            // collections needn't search again.
+            let changed = index.generation() != before;
             drop(index);
             self.queue.extend(more);
-            self.changed();
+            if changed {
+                self.changed();
+            }
+        }
+        if self.queue.is_empty() {
+            self.full_check = false;
+            if std::mem::take(&mut self.check_again) {
+                self.check_everything();
+            }
         }
         self.busy()
     }
@@ -360,38 +443,51 @@ impl Indexer {
     }
 
     fn wants_text(&self, index: &Index, item: &Item) -> bool {
-        item.flags & DIR == 0 && index.content_bytes < MOST_TEXT && self.config.wants_text(&fold(&item.name), item.size)
+        item.flags & (DIR | LINK) == 0 && index.content_bytes < MOST_TEXT && self.config.wants_text(&fold(&item.name), item.size)
     }
 
-    fn add_found(&self, index: &mut Index, parent: u32, path: &Path, depth: usize, found: &Found, more: &mut Vec<Work>) {
-        let Some(id) = index.add(parent, &found.item) else { return };
+    fn add_found(&self, index: &mut Index, parent: u32, path: &Path, depth: usize, found: &Found, more: &mut Vec<Work>) -> Option<u32> {
+        let id = index.add(parent, &found.item)?;
         let child = path.join(&found.item.name);
         if found.walk {
-            more.push(Work::Scan(id, child, depth + 1));
+            // A folder's time is only kept once what's in it has been read. Should that never
+            // happen, because the reading was cut short or failed, the next check reads it then.
+            index.set_modified(id, NO_TIME);
+            more.push(Work::Scan(id, child, depth + 1, found.item.modified));
         } else if self.wants_text(index, &found.item) {
             more.push(Work::Text(id, child));
         }
+        Some(id)
     }
 
-    fn apply(&self, index: &mut Index, outcome: Outcome, more: &mut Vec<Work>) {
+    /// Puts in what was read. Removed items stay listed in their folders until the folders in
+    /// `tidy` are tidied, once for the whole batch.
+    fn apply(&self, index: &mut Index, outcome: Outcome, more: &mut Vec<Work>, tidy: &mut Vec<u32>) {
         match outcome {
-            Outcome::Scan(id, path, depth, Some(found)) => {
+            Outcome::Scan(id, path, depth, modified, Some(found)) => {
+                if !index.is_live(id) {
+                    return;
+                }
+                // The watcher may have put some of this in already. A folder with nothing in it
+                // yet, as almost every one read for the first time is, needn't be looked through.
+                let known: Option<ChildNames> = (!index.children_of(id).is_empty()).then(|| index.child_names(id));
                 for found in &found {
-                    // The watcher may have put this in already.
-                    if index.child_named(id, &found.item.name).is_none() {
+                    if known.as_ref().is_none_or(|known| known.get(index, &found.item.name).is_none()) {
                         self.add_found(index, id, &path, depth, found, more);
                     }
                 }
+                index.set_modified(id, modified);
             }
+            // It couldn't be read, so it keeps no time and is tried again at the next check.
             Outcome::Scan(..) => {}
             Outcome::Gone(id) => {
                 if index.flags(id) & ROOT != 0 {
                     // A drive that's gone keeps everything; it's only marked as not there.
-                    if let Some(root) = index.roots.iter_mut().find(|root| root.item == id) {
-                        root.online = false;
+                    if let Some(at) = index.roots.iter().position(|root| root.item == id) {
+                        index.set_online(at, false);
                     }
                 } else {
-                    index.remove_tree(id);
+                    tidy.extend(index.remove_tree_later(id));
                 }
             }
             Outcome::Same(id, path, depth) => {
@@ -402,7 +498,10 @@ impl Indexer {
                 }
             }
             Outcome::Changed(id, path, depth, modified, Some(found)) => {
-                let mut known: HashMap<String, u32> = index.children_of(id).iter().map(|&child| (index.name(child).to_owned(), child)).collect();
+                if !index.is_live(id) {
+                    return;
+                }
+                let mut known: HashMap<String, u32> = index.children_of(id).iter().filter(|&&child| index.is_live(child)).map(|&child| (index.name(child).to_owned(), child)).collect();
                 for found in &found {
                     match known.remove(&found.item.name) {
                         Some(child) if index.flags(child) & (DIR | LINK) == found.item.flags & (DIR | LINK) => {
@@ -417,14 +516,16 @@ impl Indexer {
                             }
                         }
                         Some(child) => {
-                            index.remove_tree(child);
+                            tidy.extend(index.remove_tree_later(child));
                             self.add_found(index, id, &path, depth, found, more);
                         }
-                        None => self.add_found(index, id, &path, depth, found, more),
+                        None => {
+                            self.add_found(index, id, &path, depth, found, more);
+                        }
                     }
                 }
                 for (_, gone) in known {
-                    index.remove_tree(gone);
+                    tidy.extend(index.remove_tree_later(gone));
                 }
                 index.set_modified(id, modified);
             }
@@ -453,24 +554,39 @@ impl Indexer {
                 (path, item)
             })
             .collect();
-        let mut more = Vec::new();
+        let (mut more, mut tidy) = (Vec::new(), Vec::new());
+        // Thousands of changes in one big folder are looked up together, not one by one.
+        let mut lookups: HashMap<u32, ChildNames> = HashMap::new();
+        let mut folders: HashMap<PathBuf, u32> = HashMap::new();
         let mut index = self.write();
+        let before = index.generation();
         for (path, item) in looked {
             let Some(root_at) = index.root_for(&path) else { continue };
             let root = index.roots[root_at].clone();
-            if path == root.path {
+            if same_place(&path, &root.path) {
                 if root.online {
                     more.push(Work::Check(root.item, path, 0));
                 }
                 continue;
             }
             let (Some(parent_path), Some(name)) = (path.parent(), path.file_name()) else { continue };
-            let Some(parent) = index.find(parent_path) else { continue };
+            let parent = match folders.get(parent_path).copied().filter(|&id| index.is_live(id)) {
+                Some(id) => id,
+                None => {
+                    let Some(id) = index.find(parent_path) else { continue };
+                    folders.insert(parent_path.to_path_buf(), id);
+                    id
+                }
+            };
             let name = name.to_string_lossy().into_owned();
-            let existing = index.child_named(parent, &name);
+            let existing = if index.children_of(parent).len() > MANY_CHILDREN {
+                lookups.entry(parent).or_insert_with(|| index.child_names(parent)).get(&index, &name)
+            } else {
+                index.child_named(parent, &name)
+            };
             let depth = path.components().count().saturating_sub(root.path.components().count());
             match (existing, item) {
-                (Some(id), None) => index.remove_tree(id),
+                (Some(id), None) => tidy.extend(index.remove_tree_later(id)),
                 (Some(id), Some(item)) if index.name(id) == name && index.flags(id) & (DIR | LINK) == item.flags & (DIR | LINK) => {
                     let is_dir = item.flags & DIR != 0;
                     let edited = index.size_of(id) != item.size || index.modified_of(id) != item.modified;
@@ -481,7 +597,7 @@ impl Indexer {
                 }
                 (existing, Some(item)) => {
                     if let Some(id) = existing {
-                        index.remove_tree(id);
+                        tidy.extend(index.remove_tree_later(id));
                     }
                     let folded = fold(&item.name);
                     let is_dir = item.flags & DIR != 0;
@@ -489,13 +605,21 @@ impl Indexer {
                         continue;
                     }
                     let found = Found { walk: is_dir && depth < MOST_DEPTH, item };
-                    self.add_found(&mut index, parent, parent_path, depth.saturating_sub(1), &found, &mut more);
+                    if let Some(id) = self.add_found(&mut index, parent, parent_path, depth.saturating_sub(1), &found, &mut more) {
+                        if let Some(names) = lookups.get_mut(&parent) {
+                            names.insert(&index, id);
+                        }
+                    }
                 }
                 (None, None) => {}
             }
         }
+        index.tidy_children(tidy);
+        let changed = index.generation() != before;
         drop(index);
         self.queue.extend(more);
-        self.changed();
+        if changed {
+            self.changed();
+        }
     }
 }

@@ -108,12 +108,13 @@ enum Command {
     Stop,
 }
 
-/// The running index. Dropping it stops the thread, after a last save.
+/// The running index. Dropping it stops the thread, after a last save, waiting a little for that
+/// unless it was let go with `turn_off`.
 pub struct IndexService {
     data: Arc<RwLock<Index>>,
     status: Arc<Mutex<Status>>,
     commands: Sender<Command>,
-    finished: Receiver<()>,
+    finished: Option<Receiver<()>>,
 }
 
 /// What a panel keeps to search the index. It doesn't keep the index alive.
@@ -138,7 +139,13 @@ impl IndexService {
         if spawned.is_err() {
             status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note = Some("The index couldn't be started.".into());
         }
-        IndexService { data, status, commands, finished }
+        IndexService { data, status, commands, finished: Some(finished) }
+    }
+
+    /// Stops indexing without waiting: the thread finishes and saves on its own. For turning the
+    /// index off while Waypoint carries on, which mustn't hold up the window.
+    pub fn turn_off(mut self) {
+        self.finished = None;
     }
 
     pub fn configure(&self, config: Config) {
@@ -166,7 +173,9 @@ impl Drop for IndexService {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Stop);
         // A drive that's stopped answering mustn't hold up closing; the save is skipped then.
-        let _ = self.finished.recv_timeout(Duration::from_secs(5));
+        if let Some(finished) = &self.finished {
+            let _ = finished.recv_timeout(Duration::from_secs(5));
+        }
     }
 }
 
@@ -179,7 +188,8 @@ impl IndexHandle {
         let stop = cancel.clone();
         let (data, status) = (self.data.clone(), self.status.clone());
         std::thread::spawn(move || {
-            let outcome = search_now(&data, &text, sort, &stop, &tx, &ctx);
+            // Whatever goes wrong, the panel hears that the search is over, so it doesn't wait forever.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search_now(&data, &text, sort, &stop, &tx, &ctx))).unwrap_or_else(|_| Err("The search stopped because something went wrong.".to_owned()));
             if let Ok(Some(note)) = &outcome {
                 // Results from an index still being built may be missing things; it's worth saying.
                 let busy = status.upgrade().is_some_and(|status| matches!(status.lock().map(|status| status.state), Ok(State::Starting | State::Working)));
@@ -203,29 +213,48 @@ fn search_now(data: &Weak<RwLock<Index>>, text: &str, sort: ResultSort, stop: &A
         return Ok(None);
     }
     let data = data.upgrade().ok_or("The search index is turned off.")?;
-    let index = data.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let found = search::run(&index, &query, query.sort.unwrap_or(sort), MOST_RESULTS, now, stop);
-    let offline: Vec<u32> = index.roots.iter().filter(|root| !root.online).map(|root| root.item).collect();
-    // The first few go straight away, so the best matches show at once.
-    let mut sent = 0;
-    while sent < found.ids.len() {
+    let (entries, total) = {
+        let index = data.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let found = search::run(&index, &query, query.sort.unwrap_or(sort), MOST_RESULTS, now, stop);
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);
         }
-        let size = if sent == 0 { 200 } else { 2000 };
-        let batch: Vec<_> = found.ids[sent..(sent + size).min(found.ids.len())].iter().map(|&id| search::entry_for(&index, id, &offline)).collect();
-        sent += batch.len();
+        let offline: Vec<u32> = index.roots.iter().filter(|root| !root.online).map(|root| root.item).collect();
+        let entries: Vec<fsops::Entry> = found.ids.iter().map(|&id| search::entry_for(&index, id, &offline)).collect();
+        (entries, found.total)
+    };
+    // The index is let go before anything on disk is looked at, so a link to a drive that's
+    // stopped answering holds up only this search, never indexing or other searches.
+    drop(data);
+    let shown = entries.len();
+    let mut entries = entries.into_iter();
+    // The first few go straight away, so the best matches show at once.
+    let mut size = 200;
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let mut batch: Vec<fsops::Entry> = entries.by_ref().take(size).collect();
+        if batch.is_empty() {
+            break;
+        }
+        size = 2000;
+        for entry in &mut batch {
+            search::settle_link(entry);
+        }
         if tx.send(ListMsg::Batch(batch)).is_err() {
             return Ok(None);
         }
         ctx.request_repaint();
     }
-    drop(index);
-    let mut note = if found.total > found.ids.len() {
-        format!("{} found, showing the best {}", fsops::format_count(found.total as u64), fsops::format_count(found.ids.len() as u64))
+    let mut note = if total > shown {
+        format!("{} found, showing the best {}", fsops::format_count(total as u64), fsops::format_count(shown as u64))
     } else {
-        format!("{} found in the index", found.total)
+        format!("{total} found in the index")
     };
+    if query.unused_words > 0 {
+        note = format!("{note}. Only the first {} words were looked for", search::MOST_WORDS);
+    }
     if !query.problems.is_empty() {
         note = format!("{note}. {}", not_understood(&query.problems));
     }
@@ -287,6 +316,9 @@ fn open_saved(file: Option<&Path>, config: &Config) -> (Option<Index>, Option<St
 /// The index thread.
 fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Command>, config: Config, file: Option<PathBuf>, mut paused: bool) {
     be_gentle();
+    if let Some(file) = &file {
+        store::clear_leftovers(file);
+    }
     let (saved, mut note) = open_saved(file.as_deref(), &config);
     let started_from_saved = saved.is_some();
     if let Some(index) = saved {
