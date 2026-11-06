@@ -151,6 +151,9 @@ pub fn read(mut reader: impl Read, delimiter: u8, max_rows: usize, max_bytes: u6
     let mut buffer = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     let mut first = true;
+    // A record just ended at a carriage return, so a line feed straight after is part of the same
+    // break. A lone carriage return ends a record too, as in files from old Macs.
+    let mut after_cr = false;
     'reading: loop {
         if !keep_going() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "no longer wanted"));
@@ -180,13 +183,21 @@ pub fn read(mut reader: impl Read, delimiter: u8, max_rows: usize, max_bytes: u6
             first = false;
         }
         for &byte in chunk {
+            if std::mem::take(&mut after_cr) && byte == b'\n' {
+                continue;
+            }
             if builder.full && state == Field::Start && builder.record.is_empty() && !matches!(byte, b'\r' | b'\n') {
                 builder.table.cut = Some(Cut::Rows);
                 break 'reading;
             }
             state = match (state, byte) {
                 (Field::Start, b'"') => Field::Quoted,
-                (Field::Start | Field::Unquoted | Field::QuoteInQuoted, b'\r') => state,
+                (Field::Start | Field::Unquoted | Field::QuoteInQuoted, b'\r') => {
+                    builder.end_field();
+                    builder.end_record();
+                    after_cr = true;
+                    Field::Start
+                }
                 (Field::Start | Field::Unquoted | Field::QuoteInQuoted, b'\n') => {
                     builder.end_field();
                     builder.end_record();
@@ -320,6 +331,24 @@ mod tests {
         assert_eq!(t.rows[1], ["Lee", "", "3.5"]);
         assert_eq!(t.numeric, [false, false, true]);
         assert_eq!((t.cut, t.ragged, t.unclosed_quote), (None, 0, false));
+    }
+
+    #[test]
+    fn line_breaks_of_every_kind_end_rows() {
+        let expected = [["1", "2"], ["3", "4"]];
+        for text in ["a,b\r1,2\r3,4\r", "a,b\r\n1,2\r\n3,4\r\n", "a,b\n1,2\n3,4", "a,b\r\n1,2\r3,4\n"] {
+            let t = table(text);
+            assert_eq!(t.headers, ["a", "b"], "{text:?}");
+            assert_eq!(t.rows, expected, "{text:?}");
+            assert_eq!(t.ragged, 0, "{text:?}");
+        }
+        // A carriage return inside quotes is part of the cell; a blank line between is no row.
+        let t = table("a,b\r\"x\ry\",2\r\r3,4");
+        assert_eq!(t.rows, [["x\ry", "2"], ["3", "4"]]);
+        let limited = read("a\r1\r2\r3\r".as_bytes(), b',', 2, MAX_BYTES, &|| true).unwrap();
+        assert_eq!((limited.rows.len(), limited.cut), (2, Some(Cut::Rows)));
+        let exact = read("a\r\n1\r\n2\r\n".as_bytes(), b',', 2, MAX_BYTES, &|| true).unwrap();
+        assert_eq!((exact.rows.len(), exact.cut), (2, None));
     }
 
     #[test]

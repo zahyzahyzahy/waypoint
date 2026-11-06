@@ -54,6 +54,26 @@ pub struct PreviewState {
     pub toggle_play: bool,
     /// Where the JSON stops making sense has been brought into view once.
     error_shown: bool,
+    /// Which reading of the file the rest is about (see [`Details::generation`]).
+    generation: u64,
+}
+
+impl PreviewState {
+    /// When the file has been read again, as when it changes on disk while shown, forgets
+    /// everything that points into the old contents: matches, open and closed nodes, rows, column
+    /// widths and the sort. `None`, while the details are still being read, changes nothing.
+    fn follow(&mut self, generation: Option<u64>) {
+        let Some(generation) = generation.filter(|&generation| generation != self.generation) else { return };
+        *self = PreviewState {
+            path: self.path.take(),
+            generation,
+            page: self.page,
+            pages: self.pages,
+            page_step: self.page_step,
+            toggle_play: self.toggle_play,
+            ..PreviewState::default()
+        };
+    }
 }
 
 /// What the preview area shows.
@@ -79,11 +99,14 @@ pub fn draw(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, area: Rect) {
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::LEFT)));
     let selected_count = pane.selected_count;
     let single = if selected_count > 1 { None } else { pane.cursor_entry() };
-    let details = single.map(|entry| sh.loader.details(&entry.path).cloned().unwrap_or_default());
+    let loaded = single.and_then(|entry| sh.loader.details(&entry.path, (entry.size, entry.modified)).cloned());
+    let generation = loaded.as_ref().map(|details| details.generation);
+    let details = single.map(|_| loaded.unwrap_or_default());
     let shown_path = single.map(|entry| entry.path.clone());
     if inspector.view.path != shown_path {
         inspector.view = PreviewState { path: shown_path.clone(), ..PreviewState::default() };
     }
+    inspector.view.follow(generation);
     if !inspector.view.error_shown && matches!(details.as_ref().and_then(|d| d.json.as_deref()), Some(JsonPreview::Invalid(_))) {
         inspector.view.error_shown = true;
         inspector.view.scroll_to_match = true;
@@ -349,19 +372,28 @@ fn update_text_matches(view: &mut PreviewState, lines: &[String], find: &str) {
     if view.found.as_ref().is_some_and(|(text, tree, _)| *text == needle && !tree) {
         return;
     }
+    view.found = Some((needle.clone(), false, text_matches(lines, &needle)));
+    view.current = 0;
+}
+
+/// The most matches the find box collects.
+const MAX_MATCHES: usize = 100_000;
+
+/// Each place a lower-case needle appears, as line, start and end, up to [`MAX_MATCHES`].
+fn text_matches(lines: &[String], needle: &str) -> Vec<(u32, u32, u32)> {
     let mut found = Vec::new();
-    if !needle.is_empty() {
-        for (at, line) in lines.iter().enumerate() {
-            for (start, end) in match_ranges(line, &needle) {
-                found.push((at as u32, start as u32, end as u32));
-                if found.len() >= 100_000 {
-                    break;
-                }
+    if needle.is_empty() {
+        return found;
+    }
+    'lines: for (at, line) in lines.iter().enumerate() {
+        for (start, end) in match_ranges(line, needle) {
+            found.push((at as u32, start as u32, end as u32));
+            if found.len() >= MAX_MATCHES {
+                break 'lines;
             }
         }
     }
-    view.found = Some((needle, false, found));
-    view.current = 0;
+    found
 }
 
 fn update_tree_matches(view: &mut PreviewState, doc: &jsontree::Doc, find: &str) {
@@ -1002,11 +1034,12 @@ fn json_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, doc: &json
     let find_open = inspector.find_open;
     let view = &mut inspector.view;
     let collapsed = view.collapsed.get_or_insert_with(|| doc.starting_collapsed());
-    let found: Vec<u32> = match &view.found {
-        Some((text, true, found)) if find_open && !text.is_empty() => found.iter().map(|&(node, _, _)| node).collect(),
-        _ => Vec::new(),
+    // The tree's matches are nodes, kept in order in the first place of each.
+    let found: &[(u32, u32, u32)] = match &view.found {
+        Some((text, true, found)) if find_open && !text.is_empty() => found,
+        _ => &[],
     };
-    let current = found.get(view.current.min(found.len().saturating_sub(1))).copied();
+    let current = found.get(view.current.min(found.len().saturating_sub(1))).map(|&(node, _, _)| node);
     let mut target = None;
     if std::mem::take(&mut view.scroll_to_match) {
         if let Some(node) = current {
@@ -1032,7 +1065,7 @@ fn json_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, doc: &json
         ui.spacing_mut().item_spacing.y = 0.0;
         for index in range {
             let at = rows[index];
-            let node = &doc.nodes[at as usize];
+            let Some(node) = doc.nodes.get(at as usize) else { continue };
             let open = !collapsed.contains(&at);
             let mut job = LayoutJob::default();
             match &node.key {
@@ -1057,7 +1090,7 @@ fn json_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, doc: &json
             let (rect, response) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
             let fill = if current == Some(at) {
                 p.accent.gamma_multiply(0.55)
-            } else if found.binary_search(&at).is_ok() {
+            } else if found.binary_search_by_key(&at, |&(node, _, _)| node).is_ok() {
                 p.accent.gamma_multiply(0.22)
             } else if view.selected_node == Some(at) {
                 p.selected.gamma_multiply(0.6)
@@ -1118,7 +1151,7 @@ fn column_widths(table: &Table, size: f32) -> Vec<f32> {
     (0..table.headers.len())
         .map(|column| {
             let longest = std::iter::once(&table.headers[column])
-                .chain(table.rows.iter().take(200).map(|row| &row[column]))
+                .chain(table.rows.iter().take(200).filter_map(|row| row.get(column)))
                 .map(|cell| cell.chars().count().min(40))
                 .max()
                 .unwrap_or(0);
@@ -1152,7 +1185,12 @@ fn table_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, table: &T
         return;
     }
     let view = &mut inspector.view;
-    let widths = view.widths.get_or_insert_with(|| column_widths(table, size)).clone();
+    if view.widths.as_ref().is_none_or(|widths| widths.len() != table.headers.len()) {
+        view.widths = Some(column_widths(table, size));
+    }
+    let widths: &[f32] = view.widths.as_deref().unwrap_or_default();
+    let width_of = |column: usize| widths.get(column).copied().unwrap_or(48.0);
+    let numeric = |column: usize| table.numeric.get(column).copied().unwrap_or(false);
     let filter = inspector.filter.trim().to_owned();
     if !view.table_rows.as_ref().is_some_and(|(text, sort, _)| *text == filter && *sort == view.sort) {
         view.table_rows = Some((filter.clone(), view.sort, table::order(table, &filter, view.sort)));
@@ -1170,8 +1208,7 @@ fn table_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, table: &T
     let output = ScrollArea::both().id_salt("inspector-table").auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for index in range {
-            let at = rows[index] as usize;
-            let row = &table.rows[at];
+            let Some(row) = table.rows.get(rows[index] as usize) else { continue };
             let (rect, response) = ui.allocate_exact_size(vec2(total.max(ui.available_width()), row_h), Sense::click());
             if response.hovered() {
                 ui.painter().rect_filled(rect, 0.0, p.hover);
@@ -1181,24 +1218,24 @@ fn table_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, table: &T
             let mut x = rect.left();
             let mut under_pointer = None;
             for (column, cell) in row.iter().enumerate() {
-                let cell_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[column], row_h));
-                x += widths[column];
+                let cell_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(width_of(column), row_h));
+                x += width_of(column);
                 if !ui.clip_rect().intersects(cell_rect) {
                     continue;
                 }
                 if response.hovered() && ui.ctx().pointer_hover_pos().is_some_and(|pointer| cell_rect.contains(pointer)) {
                     under_pointer = Some(column);
                 }
-                cell_text(ui, cell, cell_rect, table.numeric[column], p.text);
+                cell_text(ui, cell, cell_rect, numeric(column), p.text);
             }
-            let response = match under_pointer.map(|column| &row[column]) {
+            let response = match under_pointer.and_then(|column| row.get(column)) {
                 Some(cell) if cell.chars().count() > 30 || cell.contains('\n') => response.on_hover_text(cell.chars().take(2000).collect::<String>()),
                 _ => response,
             };
             response.context_menu(|ui| {
-                if let Some(column) = under_pointer {
+                if let Some(cell) = under_pointer.and_then(|column| row.get(column)) {
                     if ui.button("Copy cell").clicked() {
-                        copy = Some(row[column].clone());
+                        copy = Some(cell.clone());
                         ui.close();
                     }
                 }
@@ -1216,8 +1253,8 @@ fn table_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, table: &T
     let mut x = header.left() - offset;
     let mut clicked = None;
     for (column, name) in table.headers.iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(x, header.top()), vec2(widths[column], row_h));
-        x += widths[column];
+        let cell = Rect::from_min_size(pos2(x, header.top()), vec2(width_of(column), row_h));
+        x += width_of(column);
         let visible = cell.intersect(header);
         if visible.width() <= 0.0 {
             continue;
@@ -1244,7 +1281,7 @@ fn table_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, table: &T
             painter.add(egui::Shape::convex_polygon(points, p.accent, Stroke::NONE));
         }
         painter.line_segment([pos2(cell.right(), cell.top() + 4.0), pos2(cell.right(), cell.bottom() - 4.0)], Stroke::new(1.0, p.border));
-        let kind = if table.numeric[column] { "Numbers, so they sort by value" } else { "Text" };
+        let kind = if numeric(column) { "Numbers, so they sort by value" } else { "Text" };
         response.on_hover_text(format!("{name}\n{kind}. Click to sort."));
     }
     if let Some(column) = clicked {
@@ -1257,5 +1294,49 @@ fn table_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, table: &T
     if let Some(text) = copy {
         ui.ctx().copy_text(text);
         sh.say("Copied", false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that changes while shown is read again for the same path; what was remembered about
+    /// the old contents mustn't be used to index the new.
+    #[test]
+    fn a_file_read_again_forgets_what_pointed_into_it() {
+        let mut view = PreviewState { path: Some(PathBuf::from("data.json")), ..PreviewState::default() };
+        view.follow(Some(1));
+        view.found = Some(("x".to_owned(), true, vec![(40, 0, 0)]));
+        view.current = 3;
+        view.collapsed = Some(HashSet::from([7]));
+        view.json_rows = Some(vec![0, 40]);
+        view.selected_node = Some(40);
+        view.sort = Some((5, true));
+        view.table_rows = Some((String::new(), Some((5, true)), vec![9]));
+        view.widths = Some(vec![60.0; 6]);
+        view.page = 2;
+        view.error_shown = true;
+
+        // Still loading, or the same reading again: nothing changes.
+        view.follow(None);
+        view.follow(Some(1));
+        assert!(view.found.is_some() && view.json_rows.is_some() && view.widths.is_some());
+
+        view.follow(Some(2));
+        assert_eq!(view.path, Some(PathBuf::from("data.json")));
+        assert!(view.found.is_none() && view.collapsed.is_none() && view.json_rows.is_none());
+        assert!(view.selected_node.is_none() && view.sort.is_none() && view.table_rows.is_none() && view.widths.is_none());
+        assert_eq!((view.current, view.error_shown, view.page, view.generation), (0, false, 2, 2));
+    }
+
+    #[test]
+    fn finding_stops_at_the_limit() {
+        let lines = vec!["a".repeat(1000); MAX_MATCHES / 1000 + 50];
+        let found = text_matches(&lines, "a");
+        assert_eq!(found.len(), MAX_MATCHES);
+        assert_eq!(found.last(), Some(&((MAX_MATCHES / 1000 - 1) as u32, 999, 1000)));
+        assert_eq!(text_matches(&["Hello hello".to_owned()], "hello"), [(0, 0, 5), (0, 6, 11)]);
+        assert!(text_matches(&lines, "").is_empty());
     }
 }

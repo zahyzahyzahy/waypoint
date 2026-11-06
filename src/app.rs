@@ -873,8 +873,9 @@ impl App {
         }
     }
 
+    /// Lists the folders on screen again. The inspector's preview follows by itself: it's read
+    /// again only if the listing shows the file's size or modified time has changed.
     pub fn refresh_visible(&mut self, ctx: &egui::Context) {
-        self.sh.loader.forget_details();
         for panel in &mut self.panels {
             let pane = panel.pane_mut();
             if !pane.deep {

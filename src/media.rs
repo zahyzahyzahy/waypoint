@@ -280,6 +280,63 @@ fn id3_picture(data: &[u8], old: bool) -> Option<(u8, &[u8])> {
     (!picture.is_empty()).then_some((kind, picture))
 }
 
+/// The size of the ID3v2 frame whose header starts at `at`.
+fn id3_frame_size(major: u8, body: &[u8], at: usize) -> Option<usize> {
+    Some(match major {
+        2 => be24(body, at + 3)? as usize,
+        3 => be32(body, at + 4)? as usize,
+        // Some programs write plain sizes in version 4 too.
+        _ => synchsafe(body, at + 4).map_or_else(|| be32(body, at + 4), Some)? as usize,
+    })
+}
+
+/// The ID3v2 tag at the start of a file, read a frame at a time and leaving out every frame but
+/// the text ones, so a big cover picture costs nothing to step over. Gives the smaller tag, which
+/// [`parse_id3v2`] reads as usual, and whether a picture was passed over. `None` for a tag that
+/// can't be stepped through like this (one unsynchronised as a whole); it's then read whole.
+fn id3_without_pictures<R: Read + Seek>(reader: &mut R, head: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let (major, flags) = (*head.get(3)?, *head.get(5)?);
+    if !(2..=4).contains(&major) || (flags & 0x80 != 0 && major < 4) {
+        return None;
+    }
+    let end = 10 + u64::from(synchsafe(head, 6)?);
+    let mut tag = head.get(..10)?.to_vec();
+    let mut at = 10u64;
+    if flags & 0x40 != 0 && major >= 3 {
+        let start = read_at(reader, 10, 4, 4)?;
+        let extended = if major == 3 { u64::from(be32(&start, 0)?) + 4 } else { u64::from(synchsafe(&start, 0)?) };
+        tag.extend(read_at(reader, 10, extended.min(end - 10), 64 * 1024)?);
+        at += extended;
+    }
+    let header = if major == 2 { 6 } else { 10 };
+    let mut picture = false;
+    while at + header <= end {
+        let frame = read_at(reader, at, header, header as usize)?;
+        if frame.len() < header as usize {
+            break;
+        }
+        let id = &frame[..if major == 2 { 3 } else { 4 }];
+        if !id.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            break;
+        }
+        let size = id3_frame_size(major, &frame, 0)? as u64;
+        let next = at + header + size;
+        if next > end {
+            break;
+        }
+        if matches!(id, b"APIC" | b"PIC") {
+            picture = true;
+        } else if id[0] == b'T' && size <= 64 * 1024 {
+            tag.extend(frame);
+            tag.extend(read_at(reader, at + header, size, 64 * 1024)?);
+        }
+        at = next;
+    }
+    let body = (tag.len() - 10) as u32;
+    tag[6..10].copy_from_slice(&[(body >> 21) as u8 & 0x7F, (body >> 14) as u8 & 0x7F, (body >> 7) as u8 & 0x7F, body as u8 & 0x7F]);
+    Some((tag, picture))
+}
+
 /// Reads an ID3v2 tag from its first byte; returns what it holds and the tag's whole length.
 /// `bytes` may be cut short, in which case whatever frames fit are read.
 pub fn parse_id3v2(bytes: &[u8], want_picture: bool) -> Option<(Tags, usize)> {
@@ -313,12 +370,7 @@ pub fn parse_id3v2(bytes: &[u8], want_picture: bool) -> Option<(Tags, usize)> {
         if !id.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
             break;
         }
-        let size = match major {
-            2 => be24(body, at + 3)? as usize,
-            3 => be32(body, at + 4)? as usize,
-            // Some programs write plain sizes in version 4 too.
-            _ => synchsafe(body, at + 4).map_or_else(|| be32(body, at + 4).map(|s| s as usize), |s| Some(s as usize))?,
-        };
+        let size = id3_frame_size(major, body, at)?;
         let frame_flags = if major == 2 { 0 } else { be16(body, at + 8)? };
         let start = at + header;
         let Some(end) = start.checked_add(size).filter(|&end| end <= body.len()) else { break };
@@ -463,8 +515,16 @@ fn mp3<R: Read + Seek>(reader: &mut R, length: u64, want_art: bool, info: &mut M
     let head = read_at(reader, 0, 10, 10)?;
     if head.starts_with(b"ID3") {
         let size = synchsafe(&head, 6).unwrap_or(0) as u64 + 10;
-        let tag = read_at(reader, 0, size, MAX_TAG)?;
-        if let Some((tags, total)) = parse_id3v2(&tag, want_art) {
+        // Without the cover wanted, only the text frames are read, not a picture of many megabytes.
+        let parsed = match (!want_art).then(|| id3_without_pictures(reader, &head)).flatten() {
+            Some((tag, picture)) => parse_id3v2(&tag, false).map(|(mut tags, _)| {
+                tags.has_picture |= picture;
+                let footer = if head[3] == 4 && head[5] & 0x10 != 0 { 10 } else { 0 };
+                (tags, size as usize + footer)
+            }),
+            None => parse_id3v2(&read_at(reader, 0, size, MAX_TAG)?, want_art),
+        };
+        if let Some((tags, total)) = parsed {
             length_ms = tags.length_ms;
             tags.fill(info, art);
             audio_start = total as u64;
@@ -886,7 +946,13 @@ fn walk_boxes<R: Read + Seek>(reader: &mut R, start: u64, end: u64, depth: usize
                 }
             }
             _ if depth > 0 && walk_in_ilst(&kind) => {
-                if let Some(data) = read_at(reader, body, size, if &kind == b"covr" { MAX_ARTWORK + 64 } else { MAX_TEXT + 64 }) {
+                // A cover that isn't wanted only needs its first bytes, to know it's there.
+                let cap = match &kind {
+                    b"covr" if walk.want_art => MAX_ARTWORK + 64,
+                    b"covr" => 64,
+                    _ => MAX_TEXT + 64,
+                };
+                if let Some(data) = read_at(reader, body, size, cap) {
                     ilst_item(&kind, &data, walk);
                 }
             }
@@ -1171,6 +1237,64 @@ mod tests {
         assert_eq!(tags.picture.as_deref(), Some(b"\x89PNG-bytes".as_slice()));
         let (without, _) = parse_id3v2(&tag, false).unwrap();
         assert!(without.has_picture && without.picture.is_none());
+    }
+
+    /// Counts the bytes read through it.
+    struct Counted<R> {
+        inner: R,
+        read: usize,
+    }
+
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.inner.read(buf)?;
+            self.read += count;
+            Ok(count)
+        }
+    }
+
+    impl<R: Seek> Seek for Counted<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Reading a sound's details steps over its cover rather than reading it, yet still knows
+    /// it's there, and finds the text after it and where the sound starts.
+    #[test]
+    fn details_skip_a_big_cover() {
+        let mut big = picture();
+        big.resize(4 * 1024 * 1024, 0xAB);
+        for major in [2u8, 3, 4] {
+            let (title, artist, pic) = if major == 2 { ("TT2", "TP1", "PIC") } else { ("TIT2", "TPE1", "APIC") };
+            let mut cover = big.clone();
+            if major == 2 {
+                cover.splice(1..11, b"PNG".iter().copied());
+            }
+            let tag = id3(major, 0, &[frame(title, &text(0, "Before"), major), frame(pic, &cover, major), frame(artist, &text(0, "After"), major)]);
+            let mut file = tag.clone();
+            file.extend(mpeg_frames(20, None));
+            let mut counted = Counted { inner: Cursor::new(file.clone()), read: 0 };
+            let (info, art) = probe(&mut counted, file.len() as u64, false).unwrap();
+            assert!(counted.read < 256 * 1024, "version {major} read {} bytes", counted.read);
+            assert!(art.is_none() && info.has_artwork, "version {major}");
+            assert_eq!((info.title.as_deref(), info.artist.as_deref()), (Some("Before"), Some("After")), "version {major}");
+            let (whole, art) = probe_bytes(&file, true).unwrap();
+            assert!(art.is_some());
+            assert_eq!((whole.duration, whole.bitrate, whole.title), (info.duration, info.bitrate, info.title));
+        }
+        // A tag unsynchronised as a whole is still read the old way.
+        let tag = id3(3, 0x80, &[frame("TIT2", &text(0, "Whole"), 3)]);
+        let mut file = tag;
+        file.extend(mpeg_frames(5, None));
+        assert_eq!(probe_bytes(&file, false).unwrap().0.title.as_deref(), Some("Whole"));
+        // So is one with an extended header, cut short, or damaged, without panicking.
+        let tag = id3(4, 0x40, &[vec![0, 0, 0, 6, 1, 0], frame("TIT2", &text(3, "Extended"), 4), frame("APIC", &picture(), 4)]);
+        let (info, _) = probe_bytes(&[tag.clone(), mpeg_frames(5, None)].concat(), false).unwrap();
+        assert_eq!((info.title.as_deref(), info.has_artwork), (Some("Extended"), true));
+        for cut in 0..tag.len() {
+            let _ = probe_bytes(&tag[..cut], false);
+        }
     }
 
     #[test]

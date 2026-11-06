@@ -14,6 +14,8 @@ pub struct Status {
     pub length: Option<f64>,
     pub can_seek: bool,
     pub error: Option<String>,
+    /// Which play this is about, so news of an earlier sound ending can't stop the next one.
+    track: u64,
 }
 
 #[derive(Default)]
@@ -65,12 +67,23 @@ impl Player {
         self.current = None;
     }
 
+    /// How it's going. Once a sound has played to the end it's let go, so the file isn't held
+    /// open and the inspector offers to play it again from the start.
     pub fn status(&mut self) -> Status {
-        match (&self.current, &mut self.engine) {
+        let status = match (&self.current, &mut self.engine) {
             (Some(_), Some(engine)) => engine.status(),
             _ => Status::default(),
+        };
+        if finished(&status) {
+            self.current = None;
         }
+        status
     }
+}
+
+/// A sound that's neither playing nor paused, and didn't fail (an error is kept on show), is done.
+fn finished(status: &Status) -> bool {
+    !status.playing && status.error.is_none()
 }
 
 /// Minutes and seconds, or hours too for long recordings.
@@ -97,7 +110,7 @@ mod engine {
     const ALIAS: &str = "waypoint_sound";
 
     enum Command {
-        Play(PathBuf),
+        Play(PathBuf, u64),
         Pause,
         Resume,
         Seek(f64),
@@ -107,6 +120,8 @@ mod engine {
     pub struct Engine {
         commands: Sender<Command>,
         status: Arc<Mutex<Status>>,
+        /// Counts the plays asked for.
+        track: u64,
     }
 
     impl Engine {
@@ -115,14 +130,15 @@ mod engine {
             let status = Arc::new(Mutex::new(Status::default()));
             let shared = status.clone();
             std::thread::spawn(move || run(&receive, &shared));
-            Engine { commands, status }
+            Engine { commands, status, track: 0 }
         }
 
         pub fn play(&mut self, path: &Path, length: Option<f64>) {
+            self.track += 1;
             if let Ok(mut status) = self.status.lock() {
-                *status = Status { playing: true, length, can_seek: true, ..Status::default() };
+                *status = Status { playing: true, length, can_seek: true, track: self.track, ..Status::default() };
             }
-            let _ = self.commands.send(Command::Play(path.to_path_buf()));
+            let _ = self.commands.send(Command::Play(path.to_path_buf(), self.track));
         }
 
         pub fn toggle_pause(&mut self) {
@@ -137,7 +153,7 @@ mod engine {
         pub fn stop(&mut self) {
             let _ = self.commands.send(Command::Stop);
             if let Ok(mut status) = self.status.lock() {
-                *status = Status::default();
+                *status = Status { track: self.track, ..Status::default() };
             }
         }
 
@@ -181,9 +197,18 @@ mod engine {
         // The player behind the "mpegvideo" device is built from COM parts.
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
         let mut open = false;
-        let update = |change: &dyn Fn(&mut Status)| {
+        // The play being worked on; news about any other is out of date.
+        let mut track = 0;
+        // Seeking stops the device, so after a seek while paused it says "stopped" though it's
+        // really waiting to carry on from there.
+        let mut held = false;
+        // It said "stopped" last time it was asked, too.
+        let mut stopped_before = false;
+        let update = |track: u64, change: &dyn Fn(&mut Status)| {
             if let Ok(mut status) = status.lock() {
-                change(&mut status);
+                if status.track == track {
+                    change(&mut status);
+                }
             }
         };
         loop {
@@ -198,10 +223,13 @@ mod engine {
                 }
             };
             match command {
-                Some(Command::Play(path)) => {
+                Some(Command::Play(path, play)) => {
                     if open {
                         let _ = mci(&format!("close {ALIAS}"));
                     }
+                    track = play;
+                    held = false;
+                    stopped_before = false;
                     // Paths can't hold a double quote on Windows, so quoting it is enough.
                     // The general player handles most formats; failing that, Windows picks by the ending.
                     let opened = mci(&format!("open \"{}\" type mpegvideo alias {ALIAS}", path.display()))
@@ -211,15 +239,19 @@ mod engine {
                         let _ = mci(&format!("set {ALIAS} time format milliseconds"));
                         let length = milliseconds(&format!("status {ALIAS} length")).filter(|&l| l > 0.0);
                         let played = mci(&format!("play {ALIAS}"));
-                        update(&|s| {
+                        if played.is_err() {
+                            let _ = mci(&format!("close {ALIAS}"));
+                            open = false;
+                        }
+                        update(track, &|s| {
                             s.length = length.or(s.length);
                             s.playing = played.is_ok();
                             s.error = played.as_ref().err().map(|&error| error_text(error));
                         });
                     } else {
                         let error = opened.err().map(error_text);
-                        update(&|s| {
-                            *s = Status { error: error.clone(), ..Status::default() };
+                        update(track, &|s| {
+                            *s = Status { error: error.clone(), track: s.track, ..Status::default() };
                         });
                     }
                 }
@@ -227,13 +259,17 @@ mod engine {
                     let _ = mci(&format!("pause {ALIAS}"));
                 }
                 Some(Command::Resume) if open => {
+                    // Without "from", it carries on from wherever it was paused or moved to.
                     let _ = mci(&format!("play {ALIAS}"));
+                    held = false;
                 }
                 Some(Command::Seek(seconds)) if open => {
-                    let playing = mci(&format!("status {ALIAS} mode")).is_ok_and(|mode| mode == "playing");
+                    let mode = mci(&format!("status {ALIAS} mode")).unwrap_or_default();
                     let _ = mci(&format!("seek {ALIAS} to {}", (seconds * 1000.0) as u64));
-                    if playing {
+                    if mode == "playing" {
                         let _ = mci(&format!("play {ALIAS}"));
+                    } else {
+                        held = true;
                     }
                 }
                 Some(Command::Stop) => {
@@ -241,17 +277,32 @@ mod engine {
                         let _ = mci(&format!("close {ALIAS}"));
                     }
                     open = false;
+                    held = false;
                 }
                 _ => {}
             }
             if open {
                 let mode = mci(&format!("status {ALIAS} mode")).unwrap_or_default();
                 let position = milliseconds(&format!("status {ALIAS} position")).unwrap_or(0.0);
-                update(&|s| {
-                    s.position = position;
-                    s.paused = mode == "paused";
-                    s.playing = mode == "playing" || mode == "paused" || mode == "seeking";
-                });
+                let stopped = mode == "stopped" && !held;
+                if stopped && stopped_before {
+                    // It played to the end. Closing lets go of the file, so it can be moved or
+                    // deleted, and the next play starts from the beginning.
+                    let _ = mci(&format!("close {ALIAS}"));
+                    open = false;
+                    update(track, &|s| {
+                        s.position = 0.0;
+                        s.paused = false;
+                        s.playing = false;
+                    });
+                } else {
+                    update(track, &|s| {
+                        s.position = position;
+                        s.paused = mode == "paused" || held;
+                        s.playing = matches!(mode.as_str(), "playing" | "paused" | "seeking") || held || stopped;
+                    });
+                }
+                stopped_before = stopped;
             }
         }
     }
@@ -340,7 +391,7 @@ mod engine {
                 let now = self.paused_at.unwrap_or_else(Instant::now);
                 now.saturating_duration_since(started).saturating_sub(self.paused_for)
             });
-            Status { playing, paused, position: if playing { elapsed.as_secs_f64() } else { 0.0 }, length: self.length, can_seek: false, error: self.error.clone() }
+            Status { playing, paused, position: if playing { elapsed.as_secs_f64() } else { 0.0 }, length: self.length, can_seek: false, error: self.error.clone(), ..Status::default() }
         }
     }
 
@@ -404,6 +455,61 @@ mod tests {
         player.toggle_pause();
         player.stop();
         assert_eq!(player.current(), None);
+    }
+
+    /// A sound that has played to the end is let go of; one that failed keeps its error on show.
+    #[test]
+    fn a_finished_sound_is_let_go() {
+        assert!(finished(&Status::default()));
+        assert!(!finished(&Status { playing: true, ..Status::default() }));
+        assert!(!finished(&Status { playing: true, paused: true, position: 12.0, ..Status::default() }));
+        assert!(!finished(&Status { error: Some("Windows couldn't play this file".to_owned()), ..Status::default() }));
+    }
+
+    /// Plays a short, silent sound made for the test to its end, and checks the file is released.
+    #[cfg(windows)]
+    #[test]
+    fn playing_to_the_end_releases_the_file() {
+        let folder = std::env::temp_dir().join(format!("waypoint-player-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("silence.wav");
+        let (rate, samples) = (8000u32, 2400u32);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples * 2).to_le_bytes());
+        wav.resize(wav.len() + samples as usize * 2, 0);
+        std::fs::write(&path, wav).unwrap();
+
+        let mut player = Player::default();
+        player.play(&path, Some(0.3));
+        let started = std::time::Instant::now();
+        while player.current().is_some() && started.elapsed() < std::time::Duration::from_secs(10) {
+            let status = player.status();
+            if status.error.is_some() {
+                // No sound device here: nothing more can be checked.
+                player.stop();
+                std::fs::remove_dir_all(&folder).unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(player.current(), None, "still playing after 10 seconds");
+        // Closing happens on the player's own thread just before it says so; give it a moment.
+        let released = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::remove_file(&path).is_ok()
+        });
+        assert!(released, "the finished sound is still held open");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
 

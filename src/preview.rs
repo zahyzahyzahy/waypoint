@@ -31,16 +31,18 @@ pub const PREVIEW_SIZE: u32 = 1400;
 type ImageKey = (PathBuf, u32, Option<SystemTime>);
 /// A PDF page: the file, the page, its size and the file's modified time.
 type PageKey = (PathBuf, usize, u32, Option<SystemTime>);
+/// A file's size and modified time, as the listing knows them, which tell when it has changed.
+pub type Stamp = (u64, Option<SystemTime>);
 
 enum Job {
     Image(ImageKey),
-    Details(PathBuf),
+    Details(PathBuf, Stamp),
     Page(PageKey),
 }
 
 enum Loaded {
     Image(ImageKey, Option<egui::ColorImage>),
-    Details(PathBuf, Details),
+    Details(PathBuf, Stamp, Details),
     Page(PageKey, Option<(egui::ColorImage, Option<usize>)>),
 }
 
@@ -69,6 +71,9 @@ pub struct Details {
     pub folder_items: Option<usize>,
     pub children: Arc<Vec<(String, bool, u64)>>,
     pub dimensions: Option<(u32, u32)>,
+    /// Counts up each time details arrive, so anything remembered about the last ones (such as
+    /// row numbers in a table) can tell they've been replaced. 0 is never given out.
+    pub generation: u64,
 }
 
 /// A PDF page as the inspector sees it.
@@ -93,10 +98,13 @@ pub struct Loader {
     /// `None` inside while a page loads; `Some(None)` if it couldn't be drawn.
     pages: HashMap<PageKey, PageSlot>,
     details: Option<(PathBuf, Details)>,
-    details_requested: Option<PathBuf>,
+    /// The item details were last asked for, and how it looked then.
+    details_requested: Option<(PathBuf, Stamp)>,
     /// What the inspector wants details of now, so work on anything else can stop early.
     wanted: Arc<Mutex<Option<PathBuf>>>,
     frame: u64,
+    /// The last generation given to details that arrived.
+    generation: u64,
 }
 
 impl Loader {
@@ -120,22 +128,33 @@ impl Loader {
             details_requested: None,
             wanted,
             frame: 0,
+            generation: 0,
         }
     }
 
-    fn push(&self, job: Job) {
+    fn push(&mut self, job: Job) {
         let (lock, wake) = &*self.queue;
-        let mut queue = lock.lock().unwrap();
-        // Only the newest details are wanted; older requests waiting in line are dropped.
-        if matches!(job, Job::Details(_)) {
-            queue.jobs.retain(|queued| !matches!(queued, Job::Details(_)));
-        }
-        queue.jobs.push(job);
-        // The newest request is what's on screen; the oldest are the ones scrolled past.
-        if queue.jobs.len() > MAX_QUEUE {
-            queue.jobs.remove(0);
-        }
+        let dropped = add_job(&mut lock.lock().unwrap().jobs, job);
         wake.notify_one();
+        // What was dropped would otherwise wait for an answer that never comes.
+        match dropped {
+            Some(Job::Image(key)) => {
+                if matches!(self.textures.get(&key), Some((None, _, false))) {
+                    self.textures.remove(&key);
+                }
+            }
+            Some(Job::Page(key)) => {
+                if matches!(self.pages.get(&key), Some((None, _))) {
+                    self.pages.remove(&key);
+                }
+            }
+            Some(Job::Details(path, stamp)) => {
+                if self.details_requested.as_ref() == Some(&(path, stamp)) {
+                    self.details_requested = None;
+                }
+            }
+            None => {}
+        }
     }
 
     /// Takes in finished work. Called once per frame.
@@ -150,8 +169,10 @@ impl Loader {
                     self.textures.insert(key, (texture, self.frame, true));
                 }
                 // Details that finished after something else was chosen are of no use.
-                Loaded::Details(path, details) => {
-                    if self.details_requested.as_ref() == Some(&path) {
+                Loaded::Details(path, stamp, mut details) => {
+                    if self.details_requested.as_ref().is_some_and(|(wanted, at)| *wanted == path && *at == stamp) {
+                        self.generation += 1;
+                        details.generation = self.generation;
                         self.details = Some((path, details));
                     }
                 }
@@ -212,13 +233,16 @@ impl Loader {
         PageState::Loading
     }
 
-    pub fn details(&mut self, path: &Path) -> Option<&Details> {
-        if self.details_requested.as_deref() != Some(path) {
-            self.details_requested = Some(path.to_path_buf());
+    /// The details of an item, read again whenever its size or modified time changes. Those come
+    /// from the listing, so nothing is asked of the disk here. While they're read again the old
+    /// ones are still given, so the preview doesn't flicker.
+    pub fn details(&mut self, path: &Path, stamp: Stamp) -> Option<&Details> {
+        if self.details_requested.as_ref().is_none_or(|(wanted, at)| wanted != path || *at != stamp) {
+            self.details_requested = Some((path.to_path_buf(), stamp));
             if let Ok(mut wanted) = self.wanted.lock() {
                 *wanted = Some(path.to_path_buf());
             }
-            self.push(Job::Details(path.to_path_buf()));
+            self.push(Job::Details(path.to_path_buf(), stamp));
         }
         match &self.details {
             Some((loaded, details)) if loaded == path => Some(details),
@@ -226,12 +250,27 @@ impl Loader {
         }
     }
 
-    /// Forgets what's cached for a path whose contents may have changed.
+    /// Reads the details again even if the item looks unchanged, as when asked to reload. PDF
+    /// pages needn't be forgotten: their key holds the modified time, so an edited file is drawn
+    /// afresh anyway.
     pub fn forget_details(&mut self) {
-        self.details = None;
         self.details_requested = None;
-        self.pages.clear();
     }
+}
+
+/// Adds a job to the queue, and returns any that had to be dropped to make room. Only the newest
+/// details are wanted, so older requests for them go. Past the limit the oldest picture goes, as
+/// the newest are what's on screen; details and PDF pages are few, and are kept.
+fn add_job(jobs: &mut Vec<Job>, job: Job) -> Option<Job> {
+    if matches!(job, Job::Details(..)) {
+        jobs.retain(|queued| !matches!(queued, Job::Details(..)));
+    }
+    jobs.push(job);
+    if jobs.len() <= MAX_QUEUE {
+        return None;
+    }
+    let oldest = jobs.iter().position(|queued| matches!(queued, Job::Image(_))).unwrap_or(0);
+    Some(jobs.remove(oldest))
 }
 
 /// Something inside an archive is previewed from a copy in the temporary folder.
@@ -261,13 +300,13 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
                 let image = load_image(&readable(&key.0), key.1);
                 Loaded::Image(key, image)
             }
-            Job::Details(path) => {
+            Job::Details(path, stamp) => {
                 let still_wanted = || wanted.lock().map_or(true, |wanted| wanted.as_deref() == Some(path.as_path()));
                 if !still_wanted() {
                     continue;
                 }
                 let details = load_details(&readable(&path), &still_wanted);
-                Loaded::Details(path, details)
+                Loaded::Details(path, stamp, details)
             }
             Job::Page(key) => {
                 let page = crate::system::pdf_page(&readable(&key.0), key.1, key.2).map(|page| (to_color_image(&page.image), page.pages));
@@ -339,6 +378,43 @@ pub fn media_kind(name: &str) -> Option<bool> {
     }
 }
 
+/// Like [`media_kind`], but looks inside files whose ending could be either: `.ts` and `.mts` are
+/// TypeScript as often as video. It reads the file, so it's for the loader's threads only.
+fn media_kind_of(path: &Path, name: &str) -> Option<bool> {
+    let kind = media_kind(name)?;
+    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    if matches!(extension.as_str(), "ts" | "mts") && !looks_like_transport_stream(path) {
+        return None;
+    }
+    Some(kind)
+}
+
+/// An MPEG transport stream is made of 188-byte packets that each start with 0x47; a camera's
+/// `.mts` puts a 4-byte time before each, making them 192 bytes.
+fn looks_like_transport_stream(path: &Path) -> bool {
+    let mut start = Vec::with_capacity(200);
+    let Ok(file) = fs::File::open(path) else { return false };
+    if file.take(200).read_to_end(&mut start).is_err() {
+        return false;
+    }
+    is_transport_stream(&start)
+}
+
+fn is_transport_stream(start: &[u8]) -> bool {
+    [(0, 188), (4, 192)].iter().any(|&(first, packet)| match start.get(first) {
+        Some(0x47) if start.len() > first + packet => start[first + packet] == 0x47,
+        // Too short to see a second packet: only if it isn't text, since "G" is 0x47 too.
+        Some(0x47) => first == 0 && text_from_bytes(start).is_none(),
+        _ => false,
+    })
+}
+
+/// Endings that mean JSON with comments or other loosenings the strict reader doesn't take, so a
+/// failure to read one isn't an error worth showing.
+fn is_loose_json(lower_name: &str) -> bool {
+    lower_name.rsplit_once('.').is_some_and(|(_, extension)| matches!(extension, "jsonc" | "json5" | "babelrc" | "eslintrc"))
+}
+
 /// Makes a picture from a file's bytes, with limits on how much it may take to decode.
 fn decode_limited(bytes: &[u8], size: u32) -> Option<egui::ColorImage> {
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
@@ -361,7 +437,7 @@ fn load_image(path: &Path, size: u32) -> Option<egui::ColorImage> {
         return None;
     }
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    match media_kind(&name) {
+    match media_kind_of(path, &name) {
         // Videos are pictured by the system; sounds by the cover inside them.
         Some(true) => return crate::system::system_thumbnail(path, size).map(|picture| to_color_image(&picture.thumbnail(size, size))),
         Some(false) => return crate::media::artwork(path).and_then(|bytes| decode_limited(&bytes, size)),
@@ -428,10 +504,10 @@ fn load_details(path: &Path, still_wanted: &dyn Fn() -> bool) -> Details {
         return Details::default();
     }
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    if media_kind(&name).is_some() {
+    if let Some(is_video) = media_kind_of(path, &name) {
         let ours = crate::media::read_info(path).unwrap_or_default();
         // The system fills in what Waypoint can't read itself, such as an MKV's length.
-        let complete = ours.duration.is_some() && (media_kind(&name) == Some(false) || ours.width.is_some());
+        let complete = ours.duration.is_some() && (!is_video || ours.width.is_some());
         let info = if complete { ours } else { merge_media(ours, crate::system::media_properties(path).unwrap_or_default()) };
         return Details { media: Some(Arc::new(info)), ..Details::default() };
     }
@@ -455,7 +531,9 @@ fn load_details(path: &Path, still_wanted: &dyn Fn() -> bool) -> Details {
         (Some(lines), Some(lang)) => Some(Arc::new(Highlighted { lang, spans: highlight::highlight(lines, lang) })),
         _ => None,
     };
-    let json = (lang == Some(Lang::Json) && text.is_some()).then(|| Arc::new(load_json(path, meta.len(), text_cut, text.as_deref(), still_wanted)));
+    let json = (lang == Some(Lang::Json) && text.is_some()).then(|| load_json(path, meta.len(), text_cut, text.as_deref(), still_wanted));
+    // Loose JSON gets a tree when it happens to be strict, and is otherwise simply shown as text.
+    let json = json.filter(|json| !(is_loose_json(&lower) && matches!(json, JsonPreview::Invalid(_)))).map(Arc::new);
     let table = (is_table && text.is_some()).then(|| Arc::new(load_table(path, &name, still_wanted)));
     Details { text: lines.map(Arc::new), text_cut, highlight, json, table, ..Details::default() }
 }
@@ -535,6 +613,85 @@ mod tests {
         assert_eq!(media_kind("Holiday video.mp4"), Some(true));
         assert_eq!(media_kind("notes.txt"), None);
         assert_eq!(media_kind("mp3"), None);
+    }
+
+    /// A full queue drops the oldest picture, never a PDF page or the details on screen, which
+    /// would otherwise wait for an answer forever.
+    #[test]
+    fn a_full_queue_drops_pictures_first() {
+        let image = |n: u32| Job::Image((PathBuf::from(format!("{n}.png")), 64, None));
+        let mut jobs = Vec::new();
+        assert!(add_job(&mut jobs, Job::Page((PathBuf::from("a.pdf"), 0, 64, None))).is_none());
+        assert!(add_job(&mut jobs, Job::Details(PathBuf::from("old"), (1, None))).is_none());
+        assert!(add_job(&mut jobs, Job::Details(PathBuf::from("a.pdf"), (1, None))).is_none());
+        assert_eq!(jobs.len(), 2);
+        for n in 0..(MAX_QUEUE as u32 + 10) {
+            match add_job(&mut jobs, image(n)) {
+                None => assert!(n < MAX_QUEUE as u32 - 2),
+                Some(Job::Image((path, _, _))) => assert_eq!(path, PathBuf::from(format!("{}.png", n - (MAX_QUEUE as u32 - 2)))),
+                Some(_) => panic!("only pictures should be dropped"),
+            }
+        }
+        assert_eq!(jobs.len(), MAX_QUEUE);
+        assert!(matches!(jobs[0], Job::Page(_)) && matches!(jobs[1], Job::Details(..)));
+    }
+
+    #[test]
+    fn transport_streams_are_told_from_typescript() {
+        let mut stream = vec![0u8; 188 * 3];
+        for packet in 0..3 {
+            stream[packet * 188] = 0x47;
+        }
+        assert!(is_transport_stream(&stream));
+        let mut camera = vec![0u8; 192 * 2];
+        camera[4] = 0x47;
+        camera[196] = 0x47;
+        assert!(is_transport_stream(&camera));
+        assert!(!is_transport_stream(b"export const x: number = 1;\n"));
+        assert!(!is_transport_stream(b"GET /index.html"));
+        let mut long_text = b"Greeting".to_vec();
+        long_text.resize(400, b' ');
+        assert!(!is_transport_stream(&long_text));
+        assert!(!is_transport_stream(b""));
+
+        let folder = std::env::temp_dir().join(format!("waypoint-preview-ts-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let code = folder.join("app.ts");
+        fs::write(&code, "export function greet(name: string): string {\n    return `Hi ${name}`;\n}\n").unwrap();
+        let details = load_details(&code, &|| true);
+        assert!(details.media.is_none());
+        assert_eq!(details.highlight.as_ref().map(|h| h.lang), Some(Lang::TypeScript));
+        let module = folder.join("tool.mts");
+        fs::write(&module, "import x from './x.js';\n").unwrap();
+        assert!(load_details(&module, &|| true).media.is_none());
+        let video = folder.join("clip.ts");
+        fs::write(&video, &stream).unwrap();
+        let details = load_details(&video, &|| true);
+        assert!(details.media.is_some() && details.text.is_none());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// JSON with comments isn't marked as broken, though it gets a tree if it's strict after all.
+    #[test]
+    fn loose_json_is_shown_as_text_without_an_error() {
+        let folder = std::env::temp_dir().join(format!("waypoint-preview-jsonc-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let loose = "{\n  // a comment\n  \"a\": 1,\n}\n";
+        for name in ["settings.jsonc", "config.json5", ".babelrc", ".eslintrc"] {
+            let path = folder.join(name);
+            fs::write(&path, loose).unwrap();
+            let details = load_details(&path, &|| true);
+            assert!(details.json.is_none(), "{name}");
+            assert_eq!(details.text.as_ref().map(|lines| lines.len()), Some(4));
+            assert_eq!(details.highlight.as_ref().map(|h| h.lang), Some(Lang::Json));
+        }
+        let strict = folder.join("strict.jsonc");
+        fs::write(&strict, "{\"a\": [1, 2]}").unwrap();
+        assert!(matches!(load_details(&strict, &|| true).json.as_deref(), Some(JsonPreview::Tree(_))));
+        let broken = folder.join("broken.json");
+        fs::write(&broken, loose).unwrap();
+        assert!(matches!(load_details(&broken, &|| true).json.as_deref(), Some(JsonPreview::Invalid(_))));
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     /// Large files are only read up to the limits, and each kind of preview is made from them.
