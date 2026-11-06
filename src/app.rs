@@ -419,6 +419,8 @@ pub struct Shared {
     pub folder_views: HashMap<PathBuf, SavedView>,
     pub quick_commands: Vec<String>,
     pub menu_pins: Vec<String>,
+    /// The workspace in use: the saved layout last loaded or saved, by name.
+    pub workspace: Option<String>,
     /// Searches kept by name, and smart collections, in the sidebar.
     pub saved_searches: Vec<crate::settings::SavedSearch>,
     /// What was last typed into Select by pattern, offered again next time.
@@ -437,7 +439,7 @@ pub struct Shared {
     pub window_size: Option<[f32; 2]>,
     pub style_dirty: bool,
     pub extra_fonts_requested: bool,
-    pub title_for: Option<PathBuf>,
+    pub title_for: Option<(PathBuf, Option<String>)>,
     pub watcher: Option<notify::RecommendedWatcher>,
     pub watched: Vec<PathBuf>,
     pub changed: Arc<AtomicBool>,
@@ -665,6 +667,7 @@ impl App {
             menu_pins: saved.menu_pins,
             last_pattern: "*.".to_owned(),
             saved_searches: saved.saved_searches,
+            workspace: None,
             undo: Vec::new(),
             history_view: Default::default(),
             #[cfg(target_os = "macos")]
@@ -690,8 +693,16 @@ impl App {
         let home = dirs::home_dir().filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));
         let start_layout = match (&options.start_dir, &sh.settings.startup) {
             (Some(_), _) => None,
-            (None, Startup::LastSession) => saved.session.clone(),
-            (None, Startup::Layout(name)) => sh.layouts.iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()).or(saved.session.clone()),
+            (None, Startup::LastSession) => {
+                // The last session was the workspace in use then, so that one carries on.
+                sh.workspace = saved.workspace.clone().filter(|name| sh.layouts.iter().any(|(n, _)| n == name));
+                saved.session.clone()
+            }
+            (None, Startup::Layout(name)) => {
+                let found = sh.layouts.iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
+                sh.workspace = found.as_ref().map(|_| name.clone());
+                found.or(saved.session.clone())
+            }
             (None, _) => None,
         };
         let mut panels = Vec::new();
@@ -760,13 +771,7 @@ impl App {
     fn snapshot_node(&self, node: &Node) -> SavedNode {
         match node {
             Node::Leaf(id) => {
-                let panel = &self.panels[self.panel_index(*id)];
-                SavedNode::Panel(SavedPanel {
-                    tabs: panel.tabs.iter().map(|tab| tab.dir.clone()).collect(),
-                    active: panel.active,
-                    inspector: panel.inspector.open,
-                    pinned: if panel.pinned_count() > 0 { panel.tabs.iter().map(|tab| tab.pinned).collect() } else { Vec::new() },
-                })
+                SavedNode::Panel(saved_panel(&self.panels[self.panel_index(*id)]))
             }
             Node::Split { below, ratio, first, second } => SavedNode::Split {
                 below: *below,
@@ -800,6 +805,11 @@ impl App {
                     continue;
                 }
                 pane.needs_view = false;
+                if std::mem::take(&mut pane.restored_view) && crate::settings::view_for(&sh.folder_views, &pane.dir).is_none() {
+                    // A tab coming back from a workspace keeps the view it was left with.
+                    pane.mark_view_dirty();
+                    continue;
+                }
                 let base = |columns: Vec<view::Column>| ViewSettings { columns, ..ViewSettings::default() };
                 if fsextra::is_computer(&pane.dir) {
                     pane.view_settings = base(view::drive_columns());
@@ -960,9 +970,14 @@ impl App {
         }
 
         let dir = self.pane().dir.clone();
-        if self.sh.title_for.as_ref() != Some(&dir) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — Waypoint", self.pane().title())));
-            self.sh.title_for = Some(dir);
+        let wanted = (dir, self.sh.workspace.clone());
+        if self.sh.title_for.as_ref() != Some(&wanted) {
+            let title = match &wanted.1 {
+                Some(workspace) => format!("{} — {workspace} — Waypoint", self.pane().title()),
+                None => format!("{} — Waypoint", self.pane().title()),
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            self.sh.title_for = Some(wanted);
         }
         self.sh.window_size = ctx.input(|i| i.viewport().inner_rect.map(|r| [r.width(), r.height()]));
     }
@@ -1118,31 +1133,62 @@ impl Shared {
     }
 }
 
-fn restore_node(node: &SavedNode, panels: &mut Vec<Panel>, sh: &mut Shared, ctx: &egui::Context) -> Node {
+/// One panel as it's saved: its tabs, which is active, which are pinned and how each shows its
+/// folder.
+pub fn saved_panel(panel: &Panel) -> SavedPanel {
+    SavedPanel {
+        tabs: panel.tabs.iter().map(|tab| tab.dir.clone()).collect(),
+        active: panel.active,
+        inspector: panel.inspector.open,
+        pinned: if panel.pinned_count() > 0 { panel.tabs.iter().map(|tab| tab.pinned).collect() } else { Vec::new() },
+        views: panel.tabs.iter().map(|tab| tab.view_settings.clone()).collect(),
+    }
+}
+
+/// A panel made again from how it was saved. Tabs whose folders have gone are left out; pinned
+/// ones come first; and each tab gets back the view it had, unless the place has its own (drives,
+/// the trash, or a folder with a saved view).
+pub fn panel_from_saved(saved: &SavedPanel, id: u64, ctx: &egui::Context) -> Panel {
+    let usable = |dir: &PathBuf| fsextra::is_virtual(dir) || dir.is_dir() || crate::archive::is_archive_file(dir);
+    let mut tabs = Vec::new();
+    let mut active = None;
+    for (at, dir) in saved.tabs.iter().enumerate().filter(|(_, dir)| usable(dir)) {
+        let mut tab = Pane::new(dir.clone(), ctx);
+        tab.pinned = saved.pinned.get(at).copied().unwrap_or(false);
+        if let Some(view) = saved.views.get(at).filter(|_| !fsextra::is_virtual(dir)) {
+            tab.view_settings = view.clone();
+            tab.view_is_special = false;
+            tab.restored_view = true;
+        }
+        if at == saved.active {
+            active = Some(tab.uid);
+        }
+        tabs.push(tab);
+    }
+    // Pinned tabs come first, whatever the save said.
+    tabs.sort_by_key(|tab| !tab.pinned);
+    if tabs.is_empty() {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));
+        tabs.push(Pane::new(home, ctx));
+    }
+    let active = active.and_then(|uid| tabs.iter().position(|tab| tab.uid == uid)).unwrap_or_else(|| saved.active.min(tabs.len() - 1));
+    Panel { id, tabs, active, inspector: Inspector::new(saved.inspector) }
+}
+
+/// Keeps a workspace's new state under its name, in the place it already had in the list.
+pub fn remember_workspace(layouts: &mut Vec<(String, SavedLayout)>, name: &str, layout: SavedLayout) {
+    match layouts.iter_mut().find(|(existing, _)| existing == name) {
+        Some((_, old)) => *old = layout,
+        None => layouts.push((name.to_owned(), layout)),
+    }
+}
+
+fn restore_node(node: &SavedNode,
+ panels: &mut Vec<Panel>, sh: &mut Shared, ctx: &egui::Context) -> Node {
     match node {
         SavedNode::Panel(saved) => {
             let id = sh.take_panel_id();
-            let usable = |dir: &&PathBuf| fsextra::is_virtual(dir) || dir.is_dir() || crate::archive::is_archive_file(dir);
-            let pinned = |at: usize| saved.pinned.get(at).copied().unwrap_or(false);
-            let mut tabs: Vec<Pane> = saved
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, dir)| usable(dir))
-                .map(|(at, dir)| {
-                    let mut tab = Pane::new(dir.clone(), ctx);
-                    tab.pinned = pinned(at);
-                    tab
-                })
-                .collect();
-            // Pinned tabs come first, whatever the save said.
-            tabs.sort_by_key(|tab| !tab.pinned);
-            if tabs.is_empty() {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));
-                tabs.push(Pane::new(home, ctx));
-            }
-            let active = saved.active.min(tabs.len() - 1);
-            panels.push(Panel { id, tabs, active, inspector: Inspector::new(saved.inspector) });
+            panels.push(panel_from_saved(saved, id, ctx));
             Node::Leaf(id)
         }
         SavedNode::Split { below, ratio, first, second } => Node::Split {
@@ -1177,6 +1223,13 @@ impl eframe::App for App {
         if self.screenshot.is_some() {
             return;
         }
+        // The workspace in use keeps how it was left, as switching away does.
+        if self.sh.settings.keep_workspace_changes {
+            if let Some(name) = self.sh.workspace.clone() {
+                let layout = self.snapshot_layout();
+                remember_workspace(&mut self.sh.layouts, &name, layout);
+            }
+        }
         let sh = &self.sh;
         let saved = Saved {
             settings: Some(sh.settings.clone()),
@@ -1192,6 +1245,7 @@ impl eframe::App for App {
             menu_pins: sh.menu_pins.clone(),
             shares: sh.shares.clone(),
             saved_searches: sh.saved_searches.clone(),
+            workspace: sh.workspace.clone(),
         };
         eframe::set_value(storage, SAVE_KEY, &saved);
     }
@@ -1297,11 +1351,72 @@ mod tests {
 
     #[test]
     fn pinned_tabs_are_saved_and_old_layouts_still_load() {
-        let saved = SavedPanel { tabs: vec![PathBuf::from("/a"), PathBuf::from("/b")], active: 0, inspector: false, pinned: vec![true, false] };
+        let saved = SavedPanel { tabs: vec![PathBuf::from("/a"), PathBuf::from("/b")], active: 0, inspector: false, pinned: vec![true, false], views: Vec::new() };
         let back: SavedPanel = ron::from_str(&ron::ser::to_string(&saved).unwrap()).unwrap();
         assert_eq!(back.pinned, [true, false]);
         let old: SavedPanel = ron::from_str("(tabs: [\"/a\"], active: 0, inspector: true)").unwrap();
         assert!(old.pinned.is_empty(), "a save from before pinning has no pinned tabs");
+    }
+
+    #[test]
+    fn a_workspace_comes_back_with_its_tabs_pins_and_views() {
+        let ctx = egui::Context::default();
+        let dirs: Vec<PathBuf> = (0..3)
+            .map(|n| {
+                let dir = std::env::temp_dir().join(format!("waypoint-workspace-{n}-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            })
+            .collect();
+        let tabs = dirs.iter().map(|dir| Pane::new(dir.clone(), &ctx)).collect();
+        let mut panel = Panel { id: 1, tabs, active: 1, inspector: Inspector::new(true) };
+        panel.set_pinned(2, true);
+        panel.pane_mut().view_settings.mode = view::ViewMode::Large;
+        panel.pane_mut().view_settings.sort = fsops::SortKey::Extension;
+        let active_dir = panel.pane().dir.clone();
+
+        let layout = SavedLayout { root: SavedNode::Panel(saved_panel(&panel)), sidebar: false, size: None };
+        let text = ron::ser::to_string(&layout).unwrap();
+        let back: SavedLayout = ron::from_str(&text).unwrap();
+        let SavedNode::Panel(saved) = &back.root else { panic!() };
+        let restored = panel_from_saved(saved, 7, &ctx);
+        assert_eq!(restored.tabs.iter().map(|tab| tab.dir.clone()).collect::<Vec<_>>(), [dirs[2].clone(), dirs[0].clone(), dirs[1].clone()]);
+        assert!(restored.tabs[0].pinned && !restored.tabs[1].pinned);
+        assert_eq!(restored.pane().dir, active_dir, "the same tab is active");
+        assert_eq!(restored.tabs[2].view_settings.mode, view::ViewMode::Large, "each tab keeps its view");
+        assert_eq!(restored.tabs[2].view_settings.sort, fsops::SortKey::Extension);
+        assert!(restored.tabs[2].restored_view);
+        assert!(restored.inspector.open);
+
+        // A folder that's gone is left out, and the rest still load.
+        std::fs::remove_dir_all(&dirs[0]).unwrap();
+        let restored = panel_from_saved(saved, 8, &ctx);
+        assert_eq!(restored.tabs.len(), 2);
+        for dir in &dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn layouts_saved_before_workspaces_still_load() {
+        let old = "(root: Panel((tabs: [\"/a\", \"/b\"], active: 1, inspector: false)), sidebar: true, size: None)";
+        let layout: SavedLayout = ron::from_str(old).unwrap();
+        let SavedNode::Panel(saved) = layout.root else { panic!() };
+        assert!(saved.views.is_empty() && saved.pinned.is_empty());
+        let old_saved: Saved = ron::from_str("(layouts: [(\"work\", (root: Panel((tabs: [\"/a\"], active: 0, inspector: false)), sidebar: true, size: None))])").unwrap();
+        assert_eq!(old_saved.layouts.len(), 1);
+        assert_eq!(old_saved.workspace, None);
+    }
+
+    #[test]
+    fn switching_workspaces_keeps_each_ones_place_in_the_list() {
+        let layout = |sidebar| SavedLayout { root: SavedNode::Panel(SavedPanel { tabs: vec![], active: 0, inspector: false, pinned: vec![], views: vec![] }), sidebar, size: None };
+        let mut layouts = vec![("home".to_owned(), layout(true)), ("work".to_owned(), layout(true))];
+        remember_workspace(&mut layouts, "home", layout(false));
+        assert_eq!(layouts.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["home", "work"]);
+        assert!(!layouts[0].1.sidebar, "updated where it was");
+        remember_workspace(&mut layouts, "photos", layout(true));
+        assert_eq!(layouts.len(), 3);
     }
 
     #[test]

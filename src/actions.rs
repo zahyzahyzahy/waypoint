@@ -1627,6 +1627,23 @@ impl App {
         self.sh.say(format!("View saved for {scope}"), false);
     }
 
+    /// Switches to a workspace, a saved layout, by name. The one being left keeps how it was left,
+    /// unless that's turned off.
+    pub fn switch_workspace(&mut self, name: &str, ctx: &egui::Context) {
+        let Some(layout) = self.sh.layouts.iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()) else {
+            return self.sh.say(format!("There's no workspace called \"{name}\" any more"), true);
+        };
+        if self.sh.settings.keep_workspace_changes {
+            if let Some(current) = self.sh.workspace.clone().filter(|current| current != name) {
+                let now = self.snapshot_layout();
+                crate::app::remember_workspace(&mut self.sh.layouts, &current, now);
+            }
+        }
+        self.load_layout(&layout, ctx);
+        self.sh.workspace = Some(name.to_owned());
+        self.sh.say(format!("Workspace \"{name}\""), false);
+    }
+
     /// Runs a saved search in the active panel: back to its folder, with its text, where it
     /// looked and the types it hid. A collection searches the index and follows it from then on.
     pub fn run_saved_search(&mut self, search: &crate::settings::SavedSearch, ctx: &egui::Context) {
@@ -1729,11 +1746,7 @@ impl App {
                 Request::OpenSplit(path, below) => self.split_panel(below, Some(path), ctx),
                 Request::Navigate(path) => self.go(path, ctx),
                 Request::OpenPathText(text) => self.open_path_text(&text, ctx),
-                Request::LoadLayout(name) => {
-                    if let Some(layout) = self.sh.layouts.iter().find(|(n, _)| *n == name).map(|(_, l)| l.clone()) {
-                        self.load_layout(&layout, ctx);
-                    }
-                }
+                Request::LoadLayout(name) => self.switch_workspace(&name, ctx),
                 Request::Drop { paths, dest, how } => {
                     // Files dropped from outside the app land in the current folder.
                     let dest = if dest.as_os_str().is_empty() { self.pane().dir.clone() } else { dest };

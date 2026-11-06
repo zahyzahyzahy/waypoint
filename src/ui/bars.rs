@@ -440,8 +440,8 @@ fn main_menu(ui: &mut Ui, sh: &mut Shared) {
     menu_item(ui, sh, "Split right", Action::SplitRight);
     menu_item(ui, sh, "Split below", Action::SplitBottom);
     menu_item(ui, sh, "Make all panels equal", Action::EvenPanels);
-    menu_item(ui, sh, "Save this layout", Action::SaveLayout);
-    menu_item(ui, sh, "Load a layout", Action::LoadLayout);
+    menu_item(ui, sh, "Save this workspace", Action::SaveLayout);
+    menu_item(ui, sh, "Switch workspace", Action::LoadLayout);
     ui.separator();
     menu_item(ui, sh, "Bookmark this folder", Action::ToggleBookmark);
     menu_item(ui, sh, "Remember this view for this folder", Action::CycleFolderView);

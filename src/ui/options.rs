@@ -224,9 +224,9 @@ pub fn save_layout(app: &mut App, ui: &mut Ui, mut name: String, mut fresh: bool
     let mut close = false;
     egui::Modal::new(gid("save-layout")).frame(Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(16))).show(&ctx, |ui| {
         ui.set_width(340.0);
-        ui.label(RichText::new("Save this layout").size(16.0).strong());
-        ui.label(RichText::new("Keeps the window size, panels and tabs. Using an existing name updates it.").color(p.dim));
-        let response = ui.add(TextEdit::singleline(&mut name).hint_text("Layout name").desired_width(f32::INFINITY));
+        ui.label(RichText::new("Save this workspace").size(16.0).strong());
+        ui.label(RichText::new("Keeps the window size, panels, tabs, pins and each tab's view, to switch back to later. Using an existing name updates it.").color(p.dim));
+        let response = ui.add(TextEdit::singleline(&mut name).hint_text("Workspace name").desired_width(f32::INFINITY));
         if fresh {
             response.request_focus();
             fresh = false;
@@ -242,6 +242,9 @@ pub fn save_layout(app: &mut App, ui: &mut Ui, mut name: String, mut fresh: bool
                 ui.label(RichText::new(&existing_name).color(p.dim));
                 if ui.small_button("Delete").clicked() {
                     app.sh.layouts.retain(|(n, _)| *n != existing_name);
+                    if app.sh.workspace.as_deref() == Some(existing_name.as_str()) {
+                        app.sh.workspace = None;
+                    }
                 }
             });
         }
@@ -253,9 +256,9 @@ pub fn save_layout(app: &mut App, ui: &mut Ui, mut name: String, mut fresh: bool
     let trimmed = name.trim().to_owned();
     if save && !trimmed.is_empty() {
         let layout = app.snapshot_layout();
-        app.sh.layouts.retain(|(n, _)| *n != trimmed);
-        app.sh.layouts.push((trimmed.clone(), layout));
-        app.sh.say(format!("Saved layout \"{trimmed}\""), false);
+        crate::app::remember_workspace(&mut app.sh.layouts, &trimmed, layout);
+        app.sh.workspace = Some(trimmed.clone());
+        app.sh.say(format!("Saved workspace \"{trimmed}\""), false);
         return None;
     }
     Some(Modal::SaveLayout { name, fresh })

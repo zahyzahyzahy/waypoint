@@ -252,8 +252,8 @@ pub const COMMANDS: &[Command] = &[
     c(A::PanelAbove, "Panels", "Panel above", "", &["Mod+Alt+ArrowUp"]),
     c(A::PanelBelow, "Panels", "Panel below", "", &["Mod+Alt+ArrowDown"]),
     c(A::EvenPanels, "Panels", "Make all panels equal", "even size", &[]),
-    c(A::SaveLayout, "Panels", "Save this layout", "window panels", &[]),
-    c(A::LoadLayout, "Panels", "Load a layout", "window panels", &[]),
+    c(A::SaveLayout, "Panels", "Save this workspace", "layout window panels tabs profile save", &[]),
+    g(A::LoadLayout, "Panels", "Switch workspace", "layout load window panels tabs profile", &["Mod+Alt+W"]),
     // Sorting
     c(A::SortName, "Sort", "Sort by name", "order", &[]),
     c(A::SortModified, "Sort", "Sort by date modified", "order", &[]),

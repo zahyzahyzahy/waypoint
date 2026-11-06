@@ -156,6 +156,8 @@ pub struct Settings {
     pub index: IndexSettings,
     /// The rules for organizing files, in the order they're checked.
     pub organize_rules: Vec<crate::organize::Rule>,
+    /// Switching away from a workspace, or closing, keeps how it was left.
+    pub keep_workspace_changes: bool,
 }
 
 /// The optional search index.
@@ -304,6 +306,7 @@ impl Default for Settings {
             new_tab: NewTabPlace::Current,
             index: IndexSettings::default(),
             organize_rules: Vec::new(),
+            keep_workspace_changes: true,
         }
     }
 }
@@ -380,6 +383,10 @@ pub struct SavedPanel {
     /// Which tabs are pinned, in the same order. Older saves have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<bool>,
+    /// How each tab was showing its folder, in the same order. Older saves have none, and those
+    /// tabs take the usual view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ViewSettings>,
 }
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -411,6 +418,8 @@ pub struct Saved {
     pub menu_pins: Vec<String>,
     pub shares: Vec<SavedShare>,
     pub saved_searches: Vec<SavedSearch>,
+    /// The workspace (a saved layout, by name) in use when Waypoint last closed.
+    pub workspace: Option<String>,
 }
 
 /// The saved view that applies to a folder: its own, or one a parent passes down.
@@ -429,7 +438,7 @@ mod tests {
     /// Everything saved goes through the same text format the app stores it in.
     #[test]
     fn saved_state_comes_back_the_same() {
-        let panel = |dir: &str| SavedNode::Panel(SavedPanel { tabs: vec![PathBuf::from(dir)], active: 0, inspector: true, pinned: Vec::new() });
+        let panel = |dir: &str| SavedNode::Panel(SavedPanel { tabs: vec![PathBuf::from(dir)], active: 0, inspector: true, pinned: Vec::new(), views: Vec::new() });
         let layout = SavedLayout {
             root: SavedNode::Split { below: true, ratio: 0.25, first: Box::new(panel("/a")), second: Box::new(panel("computer:")) },
             sidebar: false,

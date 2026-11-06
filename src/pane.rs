@@ -71,6 +71,8 @@ pub struct Pane {
     pub index_seen: Option<std::time::SystemTime>,
     /// The next search keeps what's listed until its results are in, as a refresh does.
     quiet_rerun: bool,
+    /// Its view came back from a saved workspace and is to be kept as it is.
+    pub restored_view: bool,
     pub dir: PathBuf,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
@@ -170,6 +172,7 @@ impl Pane {
             collection: None,
             index_seen: None,
             quiet_rerun: false,
+            restored_view: false,
             dir: dir.clone(),
             back: Vec::new(),
             forward: Vec::new(),

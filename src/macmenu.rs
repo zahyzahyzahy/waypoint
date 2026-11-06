@@ -185,6 +185,8 @@ impl MacMenu {
             None,
             Some(("Split Right", A::SplitRight)),
             Some(("Split Below", A::SplitBottom)),
+            Some(("Switch Workspace…", A::LoadLayout)),
+            Some(("Save Workspace…", A::SaveLayout)),
             None,
             Some(("Enter Full Screen", A::Fullscreen)),
         ]);

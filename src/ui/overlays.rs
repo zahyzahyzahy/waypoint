@@ -360,7 +360,10 @@ fn command_palette(app: &mut App, ui: &mut Ui, mut state: PaletteState) -> Optio
                 .layouts
                 .iter()
                 .filter(|(name, _)| fsops::fuzzy_score(&needle, &name.to_lowercase()).is_some())
-                .map(|(name, _)| (0, Row { label: name.clone(), tag: "Layout".to_owned(), ..Row::default() }, Item::Layout(name.clone())))
+                .map(|(name, _)| {
+                    let current = app.sh.workspace.as_deref() == Some(name.as_str());
+                    (0, Row { label: name.clone(), tag: "Workspace".to_owned(), right: if current { "in use".to_owned() } else { String::new() }, marked: current }, Item::Layout(name.clone()))
+                })
                 .collect()
         }
     };
@@ -398,18 +401,31 @@ fn command_palette(app: &mut App, ui: &mut Ui, mut state: PaletteState) -> Optio
         PaletteMode::Commands => "Type a command…",
         PaletteMode::Quick => "Your quick commands…",
         PaletteMode::GoTo => "Type a place, or a path (Tab fills it in)…",
-        PaletteMode::Layouts => "Choose a saved layout…",
+        PaletteMode::Layouts => "Switch to a workspace…",
     };
     let rows: Vec<Row> = items.iter().map(|(_, row, _)| Row { label: row.label.clone(), tag: row.tag.clone(), right: row.right.clone(), marked: row.marked }).collect();
     let is_commands = matches!(state.mode, PaletteMode::Commands | PaletteMode::Quick);
     let capture_name = state.capture.and_then(crate::commands::command_of).map(|c| c.label);
+    let is_workspaces = state.mode == PaletteMode::Layouts;
+    let no_workspaces = is_workspaces && app.sh.layouts.is_empty();
+    let mut keep_changes = app.sh.settings.keep_workspace_changes;
+    let mut save_clicked = false;
     let mut assign_clicked = false;
     let mut star_clicked = false;
     let mut restore_clicked = false;
     let mut query = std::mem::take(&mut state.query);
     let mut fresh = state.fresh;
     let (clicked, rect) = floating_list(&ctx, &p, "palette", top_center(&ctx, width), width, &mut query, hint, &mut fresh, &mut state.selected, down || up, &rows, |ui| {
-        if let Some(name) = capture_name {
+        if is_workspaces {
+            ui.add_space(4.0);
+            if no_workspaces {
+                ui.label(RichText::new("No workspaces yet. Save this one to come back to it.").size(12.5).color(p.dim));
+            }
+            ui.horizontal(|ui| {
+                save_clicked = ui.small_button("Save this workspace…").clicked();
+                ui.checkbox(&mut keep_changes, "Keep changes when switching away").on_hover_text("The workspace you leave keeps its panels, tabs and views as they are, and so does the one in use when Waypoint closes");
+            });
+        } else if let Some(name) = capture_name {
             ui.add_space(4.0);
             ui.label(RichText::new(format!("Press the new key for \"{name}\". Delete removes it, Esc cancels.")).color(p.accent).size(12.5));
         } else if is_commands {
@@ -425,6 +441,11 @@ fn command_palette(app: &mut App, ui: &mut Ui, mut state: PaletteState) -> Optio
     });
     state.query = query;
     state.fresh = fresh;
+    app.sh.settings.keep_workspace_changes = keep_changes;
+    if save_clicked {
+        app.sh.pending.push(Action::SaveLayout);
+        return None;
+    }
     if assign_clicked {
         state.capture = chosen_action;
     }
