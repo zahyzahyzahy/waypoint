@@ -243,10 +243,21 @@ fn empty_message(ui: &Ui, body: Rect, pane: &Pane, p: &Palette) {
     } else {
         "This folder is empty.".to_owned()
     };
-    let color = if pane.error.is_some() { p.danger } else { p.faint };
+    // Being kept out is shown calmly under a lock, as the original does (`0x140121a80`, icon
+    // `0xe001`); anything that actually went wrong stays in the warning colour.
+    let locked = pane.error.as_deref().is_some_and(fsops::is_permission_problem);
+    let color = if pane.error.is_some() && !locked { p.danger } else { p.faint };
     // A long message wraps rather than running off both sides.
     let galley = ui.painter().layout(message, FontId::proportional(13.5), color, (body.width() - 48.0).max(80.0));
-    let at = body.center() - galley.size() / 2.0;
+    let mut at = body.center() - galley.size() / 2.0;
+    if locked {
+        // The lock, a gap, then the words, centred together.
+        const LOCK: f32 = 28.0;
+        const GAP: f32 = 10.0;
+        let top = body.center().y - (LOCK + GAP + galley.size().y) / 2.0;
+        draw_icon(ui.painter(), Rect::from_min_size(pos2(body.center().x - LOCK / 2.0, top), vec2(LOCK, LOCK)), Icon::Lock, p.faint);
+        at.y = top + LOCK + GAP;
+    }
     ui.painter().galley(at, galley, color);
 }
 

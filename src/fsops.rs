@@ -486,15 +486,22 @@ pub fn ends_the_job(message: &str) -> bool {
     message.contains(DISK_FULL) || message.contains(DRIVE_GONE)
 }
 
+const NO_PERMISSION_MAC: &str = "The Mac is keeping Waypoint out of here. Allow it under System Settings, Privacy & Security, Files and Folders or Full Disk Access.";
+const NO_PERMISSION: &str = "You don't have permission to open this.";
+
+/// Whether a message from `describe_error` means the system said no, rather than something
+/// broke: the list shows those under a lock, as the original does (`0x140121a80`).
+pub fn is_permission_problem(message: &str) -> bool {
+    message == NO_PERMISSION || message == NO_PERMISSION_MAC
+}
+
 pub fn describe_error(err: &io::Error) -> String {
     if let Some(problem) = problem_for_everything(err) {
         return problem;
     }
     match err.kind() {
-        io::ErrorKind::PermissionDenied if cfg!(target_os = "macos") => {
-            "The Mac is keeping Waypoint out of here. Allow it under System Settings, Privacy & Security, Files and Folders or Full Disk Access.".into()
-        }
-        io::ErrorKind::PermissionDenied => "You don't have permission to open this.".into(),
+        io::ErrorKind::PermissionDenied if cfg!(target_os = "macos") => NO_PERMISSION_MAC.into(),
+        io::ErrorKind::PermissionDenied => NO_PERMISSION.into(),
         io::ErrorKind::NotFound => "This no longer exists.".into(),
         io::ErrorKind::AlreadyExists => "Something with that name already exists.".into(),
         _ => err.to_string(),
@@ -3053,6 +3060,15 @@ mod tests {
         assert!(describe_error(&gone).starts_with(DRIVE_GONE), "{}", describe_error(&gone));
         assert!(ends_the_job(&format!("report.pdf: {}", describe_error(&full))));
         assert!(!ends_the_job("report.pdf: You don't have permission to open this."));
+    }
+
+    #[test]
+    fn being_kept_out_is_told_apart_from_other_problems() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(is_permission_problem(&describe_error(&denied)));
+        assert!(!is_permission_problem(&describe_error(&io::Error::from(io::ErrorKind::NotFound))));
+        let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert!(!is_permission_problem(&describe_error(&full)));
     }
 
     #[test]

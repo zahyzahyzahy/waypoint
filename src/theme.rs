@@ -461,6 +461,7 @@ pub enum Icon {
     Repo,
     Eject,
     Pin,
+    Lock,
 }
 
 fn scaled(rect: Rect, x: f32, y: f32) -> egui::Pos2 {
@@ -649,6 +650,19 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(0.32, 0.14), (0.68, 0.14)]);
             line(&[(0.4, 0.14), (0.4, 0.4), (0.24, 0.6), (0.76, 0.6), (0.6, 0.4), (0.6, 0.14)]);
             line(&[(0.5, 0.6), (0.5, 0.9)]);
+        }
+        Icon::Lock => {
+            let body = Rect::from_min_max(scaled(rect, 0.22, 0.46), scaled(rect, 0.78, 0.88));
+            painter.rect_stroke(body, radius * 0.06, stroke, egui::StrokeKind::Middle);
+            let center = scaled(rect, 0.5, 0.46);
+            let shackle: Vec<_> = (0..=16)
+                .map(|step| {
+                    let angle = std::f32::consts::PI * (1.0 + step as f32 / 16.0);
+                    center + vec2(angle.cos() * 0.18, angle.sin() * 0.24) * radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(shackle, stroke));
+            line(&[(0.5, 0.62), (0.5, 0.72)]);
         }
         Icon::Eject => {
             line(&[(0.5, 0.18), (0.84, 0.58), (0.16, 0.58), (0.5, 0.18)]);
