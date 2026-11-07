@@ -35,7 +35,7 @@ pub enum Action {
     ToggleFolderView, FindReplaceNames, EjectDrive, ResizeCustom, ResizeSettings, MenuSettings,
     ShareFiles, NewFolderWithSelection, OpenPrivacySettings, GoHome, GoDesktop, GoDocuments, GoDownloads, GoApplications,
     Undo, CopyName, SelectSameType, ComparePanels, UiZoomIn, UiZoomOut, UiZoomReset,
-    ContextMenu, ConnectShare, OpenWith, Properties, QuickLook, Compress, MakeShortcut,
+    ContextMenu, ConnectShare, RemoteStorage, OpenWith, Properties, QuickLook, Compress, MakeShortcut,
     Organize, SelectPattern, TogglePinTab, SaveSearch, SaveCollection,
 }
 
@@ -92,6 +92,7 @@ pub const COMMANDS: &[Command] = &[
     c(A::ClearBookmarks, "Go", "Clear all bookmarks", "remove delete", &[]),
     c(A::ClearRecents, "Go", "Clear recent paths", "remove delete history", &[]),
     g(A::ConnectShare, "Go", "Connect to a shared folder", "smb network server share mount nas drive", &["Mod+K"]),
+    g(A::RemoteStorage, "Go", "Remote storage", "sftp ftp ftps webdav s3 server cloud bucket ssh connect remote", &[]),
     // Opening
     c(A::Open, "Open", "Open", "activate enter", &["Enter", "Mod+ArrowDown"]),
     c(A::OpenInTab, "Open", "Open in new tab", "", &["Mod+Enter"]),

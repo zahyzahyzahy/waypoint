@@ -321,6 +321,8 @@ pub enum Request {
     ContextMenu { target: crate::menu::MenuTarget, at: egui::Pos2, extended: bool },
     Bookmark(PathBuf),
     ConnectShare(String, String),
+    /// A saved remote connection, by name: opened, or its password asked for first.
+    OpenRemote(String),
     DisconnectShare(String),
     ForgetShare(String),
     RefreshVolumes,
@@ -444,6 +446,12 @@ pub struct Shared {
     pub watched: Vec<PathBuf>,
     /// Watched folders reached through a link, so what the watcher reports matches them.
     pub watch_aliases: crate::fsguard::LinkAliases,
+    /// The remote connections last handed to the remote layer.
+    pub remotes_told: Vec<crate::remote::Profile>,
+    /// Set by background work on a server; panels showing servers are listed again.
+    pub remote_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The Remote storage window, while it's open.
+    pub remote_manager: Option<crate::ui::remote::ManagerState>,
     pub changed: Arc<AtomicBool>,
     pub changed_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     pub reload_due: Option<Instant>,
@@ -684,6 +692,9 @@ impl App {
             watcher,
             watched: Vec::new(),
             watch_aliases: Default::default(),
+            remotes_told: Vec::new(),
+            remote_changed: Default::default(),
+            remote_manager: None,
             changed,
             changed_paths,
             reload_due: None,
@@ -693,6 +704,19 @@ impl App {
             settings,
         };
 
+        // Development builds can be given test connections (with their test passwords) in a file,
+        // for trying remote storage against throwaway servers without touching saved settings.
+        #[cfg(debug_assertions)]
+        if let Some(file) = std::env::var_os("WAYPOINT_TEST_REMOTES") {
+            if let Ok(list) = std::fs::read_to_string(&file).map(|text| serde_json::from_str::<Vec<(crate::remote::Profile, String)>>(&text)) {
+                for (profile, secret) in list.unwrap_or_default() {
+                    let _ = crate::remote::set_secret(&crate::remote::Profile { remember: false, ..profile.clone() }, &secret);
+                    sh.settings.remotes.retain(|other| other.name != profile.name);
+                    sh.settings.remotes.push(profile);
+                }
+                crate::remote::set_profiles(&sh.settings.remotes);
+            }
+        }
         let home = dirs::home_dir().filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from(fsextra::COMPUTER));
         let start_layout = match (&options.start_dir, &sh.settings.startup) {
             (Some(_), _) => None,
@@ -917,6 +941,18 @@ impl App {
         }
         self.resolve_views();
         self.sh.sync_index();
+        if self.sh.remote_changed.swap(false, Ordering::Relaxed) {
+            for panel in &mut self.panels {
+                if crate::remote::is_remote(&panel.pane().dir) {
+                    panel.pane_mut().refresh(ctx);
+                }
+            }
+        }
+        if self.sh.remotes_told != self.sh.settings.remotes {
+            // Listing and copying happen on other threads, which look connections up there.
+            crate::remote::set_profiles(&self.sh.settings.remotes);
+            self.sh.remotes_told = self.sh.settings.remotes.clone();
+        }
         self.follow_collections(ctx);
         if self.sh.index.is_none() {
             // The index was turned off: panels searching it go back to their own folder.

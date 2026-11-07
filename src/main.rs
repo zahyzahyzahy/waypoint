@@ -81,7 +81,7 @@ fn main() -> eframe::Result {
             return Ok(());
         } else {
             let path = PathBuf::from(arg);
-            if path.is_dir() || crate::archive::is_archive_file(&path) {
+            if path.is_dir() || crate::archive::is_archive_file(&path) || crate::remote::is_remote(&path) {
                 options.start_dir = Some(path);
             }
         }

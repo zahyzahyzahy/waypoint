@@ -77,6 +77,8 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         } else if panel.tabs[index].is_virtual() {
             let which = if crate::github::is_github(&panel.tabs[index].dir) {
                 Icon::Repo
+            } else if crate::remote::is_remote(&panel.tabs[index].dir) {
+                Icon::Network
             } else if fsextra::is_trash(&panel.tabs[index].dir) {
                 Icon::Trash
             } else {
@@ -706,6 +708,9 @@ fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
     }
     if crate::github::is_github(dir) {
         return crate::github::crumbs(dir);
+    }
+    if crate::remote::is_remote(dir) {
+        return crate::remote::crumbs(dir);
     }
     let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
     let mut so_far = PathBuf::new();

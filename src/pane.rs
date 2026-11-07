@@ -276,6 +276,9 @@ impl Pane {
         if crate::github::is_github(&self.dir) {
             return crate::github::title(&self.dir);
         }
+        if crate::remote::is_remote(&self.dir) {
+            return crate::remote::title(&self.dir);
+        }
         self.dir.file_name().map_or_else(|| self.dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
     }
 
@@ -379,6 +382,8 @@ impl Pane {
             return;
         }
         let parent = if let Some(higher) = crate::github::parent(&self.dir).filter(|_| crate::github::is_github(&self.dir)) {
+            higher
+        } else if let Some(higher) = crate::remote::parent(&self.dir) {
             higher
         } else if self.is_virtual() {
             PathBuf::from(fsextra::COMPUTER)

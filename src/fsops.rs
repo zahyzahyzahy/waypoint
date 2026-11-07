@@ -1993,6 +1993,30 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         let outcome = match (job.kind, job.dest.as_deref()) {
             // A damaged history can lose where a job was going; it's never guessed.
             (JobKind::Copy | JobKind::Move | JobKind::Link, None) => Err("It isn't known where this was going.".to_owned()),
+            // To, from or between servers: the same queue, progress, Stop and retry, through the
+            // remote layer, which keeps the same promises (no replacing, nothing half-made left).
+            (JobKind::Copy | JobKind::Move, Some(dest)) if crate::remote::is_remote(source) || crate::remote::is_remote(dest) => {
+                let before = if crate::remote::is_remote(source) { None } else { snapshot(source) };
+                let copied = crate::remote::transfer::copy(source, dest, wanted.get(source.as_path()).copied(), run.durable, &mut |bytes, name| {
+                    run.advance(bytes, OsStr::new(name));
+                    !run.stopped()
+                });
+                match (job.kind, copied) {
+                    (JobKind::Move, Ok(target)) => crate::remote::transfer::remove_original(source, before.as_ref(), &target),
+                    (_, copied) => copied.map(|_| ()),
+                }
+            }
+            (JobKind::Delete, _) if crate::remote::is_remote(source) => crate::remote::transfer::delete(source).map(|()| run.advance(1, &label)),
+            (JobKind::Duplicate, _) if crate::remote::is_remote(source) => match crate::remote::parent(source) {
+                Some(parent) => crate::remote::transfer::copy(source, &parent, None, false, &mut |bytes, name| {
+                    run.advance(bytes, OsStr::new(name));
+                    !run.stopped()
+                })
+                .map(|_| ()),
+                None => Err("This can't be duplicated.".to_owned()),
+            },
+            (JobKind::Trash, _) if crate::remote::is_remote(source) => Err("Servers have no trash. Use Delete permanently.".to_owned()),
+            (JobKind::Link | JobKind::Resize | JobKind::Extract, _) if crate::remote::is_remote(source) => Err("That can't be done on a server. Copy it here first.".to_owned()),
             // Out of an archive: what's copied is extracted.
             (JobKind::Copy, Some(dest)) if crate::archive::inside(source) => match crate::archive::split(source) {
                 Some((archive, inner)) => crate::archive::extract(&archive, &inner, dest, run.stop, &mut |bytes| { run.advance(bytes, &label); !run.stopped() }).map(|target| created.push(target)),
@@ -2328,6 +2352,9 @@ fn plural(count: usize) -> &'static str {
 
 /// Total bytes below a path, plus one per item so that empty files still move the progress bar.
 fn measure(path: &Path, stop: &AtomicBool) -> u64 {
+    if crate::remote::is_remote(path) {
+        return crate::remote::transfer::measure(path);
+    }
     let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
     if !meta.is_dir() {
         return meta.len() + 1;

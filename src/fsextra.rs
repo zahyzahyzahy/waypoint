@@ -19,13 +19,16 @@ pub const COMPUTER: &str = "computer:";
 pub const TRASH: &str = "trash:";
 
 pub fn is_virtual(path: &Path) -> bool {
-    path == Path::new(COMPUTER) || path == Path::new(TRASH) || crate::github::is_github(path) || crate::archive::inside(path)
+    path == Path::new(COMPUTER) || path == Path::new(TRASH) || crate::github::is_github(path) || crate::remote::is_remote(path) || crate::archive::inside(path)
 }
 
 /// Whether something deleted here can go to the Recycle Bin. On Windows only fixed drives have
 /// one: a network share or a USB stick would have it deleted for good, without a word. Macs and
 /// Linux keep a trash on each drive (or say they can't), so they're taken at their word.
 pub fn has_recycle_bin(path: &Path) -> bool {
+    if crate::remote::is_remote(path) {
+        return false; // Servers have no trash.
+    }
     #[cfg(windows)]
     {
         use windows::core::HSTRING;
@@ -428,6 +431,10 @@ pub(crate) fn list_virtual(dir: &Path, tx: &Sender<ListMsg>) -> bool {
     }
     if crate::github::is_github(dir) {
         crate::github::list(dir, tx);
+        return true;
+    }
+    if crate::remote::is_remote(dir) {
+        crate::remote::list(dir, tx);
         return true;
     }
     if is_computer(dir) {

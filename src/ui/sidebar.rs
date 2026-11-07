@@ -150,6 +150,37 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         }
 
         ui.add_space(6.0);
+        if section(ui, sh, "Remote") {
+            for profile in sh.settings.remotes.clone() {
+                if !matches(&profile.name, "remote server sftp ftp webdav s3 cloud") {
+                    continue;
+                }
+                let place = profile.place();
+                let here = crate::remote::split(&current).is_some_and(|(name, _)| name == profile.name);
+                let response = command_row(ui, sh, &format!("remote-{}", profile.name), &profile.name, Icon::Network, here).on_hover_text(profile.summary());
+                if response.clicked() {
+                    sh.requests.push(Request::OpenRemote(profile.name.clone()));
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Open in new tab").clicked() {
+                        sh.requests.push(Request::OpenTab(place.clone()));
+                    }
+                    if ui.button("Remote storage…").clicked() {
+                        sh.pending.push(Action::RemoteStorage);
+                    }
+                });
+            }
+            if matches("Remote storage", "sftp ftp ftps webdav s3 server cloud bucket ssh connect remote") {
+                let tip = super::tip_for(sh, "Add or manage connections to SFTP, FTP, WebDAV and S3 servers", Action::RemoteStorage);
+                let label = if sh.settings.remotes.is_empty() { "Connect to a server…" } else { "Remote storage…" };
+                let response = command_row(ui, sh, "remote-storage", label, Icon::Plus, false).on_hover_text(tip);
+                if response.clicked() {
+                    sh.pending.push(Action::RemoteStorage);
+                }
+            }
+        }
+
+        ui.add_space(6.0);
         if section(ui, sh, "GitHub") {
             let repositories = PathBuf::from(crate::github::ROOT);
             if matches("My repositories", "github git repo code") {

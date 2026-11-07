@@ -28,10 +28,6 @@ impl Call {
         self
     }
 
-    pub fn args<I: IntoIterator<Item = S>, S: Into<String>>(mut self, args: I) -> Call {
-        self.args.extend(args.into_iter().map(Into::into));
-        self
-    }
 
     /// The sign-in, as `user:password` (or an access key and secret).
     pub fn sign_in(mut self, user: &str, secret: &str) -> Call {

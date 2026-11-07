@@ -82,6 +82,11 @@ impl App {
                 self.open_context_menu(target, at, false, ctx);
             }
             A::ConnectShare => self.sh.modal = Some(Modal::Connect(ConnectState::new(String::new(), String::new()))),
+            A::RemoteStorage => {
+                if self.sh.remote_manager.is_none() {
+                    self.sh.remote_manager = Some(crate::ui::remote::ManagerState::new());
+                }
+            }
             A::Properties | A::OpenWith | A::Compress => self.system_command(action, ctx),
             A::QuickLook => self.toggle_quick_look(ctx),
             A::Undo => self.undo_last(ctx),
@@ -406,7 +411,8 @@ impl App {
             A::PasteShortcut => self.paste(true),
             A::Duplicate => {
                 let sources = self.pane().selected_paths();
-                if !sources.is_empty() && !self.refuse_if_virtual("a copy") {
+                let on_server = crate::remote::is_remote(&self.pane().dir);
+                if !sources.is_empty() && (on_server || !self.refuse_if_virtual("a copy")) {
                     self.sh.worker.submit(Job::new(JobKind::Duplicate, sources, None));
                 }
             }
@@ -750,6 +756,41 @@ impl App {
     fn toggle_palette(&mut self, mode: PaletteMode) {
         let same = matches!(&self.sh.modal, Some(Modal::Palette(state)) if state.mode == mode);
         self.sh.modal = if same { None } else { Some(Modal::Palette(App::palette_state(mode, String::new()))) };
+    }
+
+    /// Fetches a file from a server into a temporary folder and opens it there. Changes to that copy
+    /// stay on this computer; copy it back to the server to keep them there.
+    fn open_remote_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.sh.say(format!("Fetching {}…", crate::remote::title(&path)), false);
+        let tx = self.sh.notes.0.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let folder = std::env::temp_dir().join("Waypoint remote files").join(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
+            let opened = std::fs::create_dir_all(&folder)
+                .map_err(|e| fsops::describe_error(&e))
+                .and_then(|()| crate::remote::transfer::copy(&path, &folder, None, false, &mut |_, _| true))
+                .and_then(|file| open::that_detached(&file).map_err(|error| error.to_string()));
+            if let Err(message) = opened {
+                let _ = tx.send((message, true));
+            }
+            wake.request_repaint();
+        });
+    }
+
+    /// Does something on a server in the background, then says how it went and shows panels on
+    /// servers again. A slow server never holds up the window.
+    fn remote_task(&mut self, work: impl FnOnce() -> Result<String, String> + Send + 'static, ctx: &egui::Context) {
+        let tx = self.sh.notes.0.clone();
+        let changed = self.sh.remote_changed.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(match work() {
+                Ok(said) => (said, false),
+                Err(why) => (why, true),
+            });
+            changed.store(true, std::sync::atomic::Ordering::Relaxed);
+            wake.request_repaint();
+        });
     }
 
     fn open_github_file(&mut self, path: PathBuf, ctx: &egui::Context) {
@@ -1298,6 +1339,12 @@ impl App {
                 }
                 continue;
             }
+            // A file on a server comes down to a temporary copy first, then opens like any other.
+            let remote_file = crate::remote::is_remote(&target) && self.pane().entries.iter().any(|entry| entry.path == target && !entry.is_dir);
+            if remote_file {
+                self.open_remote_file(target, ctx);
+                continue;
+            }
             // A file on GitHub comes down first, then opens like any other.
             let github_file = github::is_github(&target) && self.pane().entries.iter().any(|entry| entry.path == target && !entry.is_dir);
             if github_file {
@@ -1348,6 +1395,23 @@ impl App {
     }
 
     fn new_item(&mut self, file: bool, ctx: &egui::Context) {
+        if crate::remote::is_remote(&self.pane().dir) {
+            if file {
+                self.sh.say("New files can't be made on a server. Make one here and copy it there.", false);
+                return;
+            }
+            let dir = self.pane().dir.clone();
+            self.remote_task(
+                move || {
+                    let (provider, _, server) = crate::remote::open(&dir)?;
+                    let taken: std::collections::HashSet<String> = provider.list(&server)?.into_iter().map(|item| item.name).collect();
+                    let name = std::iter::once("New folder".to_owned()).chain((2..1000).map(|n| format!("New folder ({n})"))).find(|name| !taken.contains(name)).ok_or("Too many new folders here.")?;
+                    crate::remote::make_folder(&dir, &name).map(|_| format!("Made \"{name}\". Press F2 to rename it."))
+                },
+                ctx,
+            );
+            return;
+        }
         if self.refuse_if_virtual("something new") {
             return;
         }
@@ -1367,7 +1431,7 @@ impl App {
 
     /// Several selected items open the rename-many window; one renames in place.
     fn start_rename(&mut self) {
-        if self.pane().is_virtual() {
+        if self.pane().is_virtual() && !crate::remote::is_remote(&self.pane().dir) {
             return;
         }
         if self.pane().selected_count > 1 {
@@ -1527,6 +1591,11 @@ impl App {
             return;
         }
         let advance = state.advance;
+        if crate::remote::is_remote(&state.path) {
+            let (path, name) = (state.path.clone(), state.text.trim().to_owned());
+            self.remote_task(move || crate::remote::rename(&path, &name).map(|_| format!("Renamed to \"{name}\"")), ctx);
+            return;
+        }
         match fsops::rename_safely(&state.path, state.text.trim()) {
             Ok(renamed) => {
                 let name = renamed.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1550,11 +1619,19 @@ impl App {
     }
 
     fn set_clip(&mut self, cut: bool) {
-        if self.pane().is_virtual() {
+        let on_server = crate::remote::is_remote(&self.pane().dir);
+        if self.pane().is_virtual() && !on_server {
             return;
         }
         let paths = self.pane().selected_paths();
         if paths.is_empty() {
+            return;
+        }
+        if on_server {
+            // Other programs can't use a server's places, so these stay inside Waypoint.
+            let count = paths.len();
+            self.sh.clip = Clip { paths: paths.into_iter().collect(), cut };
+            self.sh.say(format!("{} {count} — go to a folder or server and paste", if cut { "Cut" } else { "Copied" }), false);
             return;
         }
         // On the real system clipboard, so Explorer or Finder can paste them too.
@@ -1572,6 +1649,10 @@ impl App {
 
     /// What to paste: the system clipboard's files, marked as a move if we cut those same files.
     pub(crate) fn clipboard_files(&mut self) -> (Vec<PathBuf>, bool) {
+        // Places on servers are only ever on Waypoint's own clipboard.
+        if self.sh.clip.paths.iter().any(|path| crate::remote::is_remote(path)) {
+            return (self.sh.clip.paths.iter().cloned().collect(), self.sh.clip.cut);
+        }
         let from_system = self.sh.clipboard.as_mut().and_then(|c| c.get().file_list().ok()).unwrap_or_default();
         if from_system.is_empty() {
             return (self.sh.clip.paths.iter().cloned().collect(), self.sh.clip.cut);
@@ -1581,7 +1662,12 @@ impl App {
     }
 
     fn paste(&mut self, as_shortcut: bool) {
-        if self.refuse_if_virtual("a place to paste") {
+        let to_server = crate::remote::is_remote(&self.pane().dir);
+        if !to_server && self.refuse_if_virtual("a place to paste") {
+            return;
+        }
+        if to_server && as_shortcut {
+            self.sh.say("Shortcuts can't be made on a server", false);
             return;
         }
         let dest = self.pane().dir.clone();
@@ -1614,7 +1700,7 @@ impl App {
         let at = order.iter().position(|id| *id == self.sh.active_panel).unwrap_or(0) as isize;
         let target = order[(at + step).rem_euclid(order.len() as isize) as usize];
         let dest = self.panels[self.panel_index(target)].pane().dir.clone();
-        if fsextra::is_virtual(&dest) {
+        if fsextra::is_virtual(&dest) && !crate::remote::is_remote(&dest) {
             self.sh.say("The other panel isn't showing a real folder", false);
             return;
         }
@@ -1746,6 +1832,7 @@ impl App {
                         self.sh.bookmarks.push(path);
                     }
                 }
+                Request::OpenRemote(name) => crate::ui::remote::open_connection(self, &name, ctx),
                 Request::ConnectShare(address, user) => {
                     let mut state = ConnectState::new(address, user);
                     state.start(ctx);

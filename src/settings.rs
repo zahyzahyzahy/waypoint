@@ -154,6 +154,8 @@ pub struct Settings {
     pub startup: Startup,
     pub new_tab: NewTabPlace,
     pub index: IndexSettings,
+    /// Saved remote connections (SFTP, FTP, WebDAV, S3). Their passwords are never kept here.
+    pub remotes: Vec<crate::remote::Profile>,
     /// The rules for organizing files, in the order they're checked.
     pub organize_rules: Vec<crate::organize::Rule>,
     /// Switching away from a workspace, or closing, keeps how it was left.
@@ -305,6 +307,7 @@ impl Default for Settings {
             startup: Startup::LastSession,
             new_tab: NewTabPlace::Current,
             index: IndexSettings::default(),
+            remotes: Vec::new(),
             organize_rules: Vec::new(),
             keep_workspace_changes: true,
         }
