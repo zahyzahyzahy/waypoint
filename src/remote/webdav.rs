@@ -102,7 +102,11 @@ impl Provider for WebDav {
         let partial = super::join(dir, &format!(".{name}.waypoint-partial"));
         let size = std::fs::metadata(from).map_or(0, |meta| meta.len());
         let call = self.call(self.url(&partial, false)).arg("--fail").arg("--upload-file").arg(from.to_string_lossy().into_owned());
-        curl::transfer(&call, None, size, progress)?;
+        if let Err(error) = curl::transfer(&call, None, size, progress) {
+            // What arrived of a stopped or failed upload is taken away again.
+            let _ = self.request("DELETE", &partial, false, &[]);
+            return Err(error);
+        }
         let moved = self.rename(&partial, path);
         if moved.is_err() {
             let _ = self.request("DELETE", &partial, false, &[]);

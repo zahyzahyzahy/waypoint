@@ -51,7 +51,8 @@ impl Server {
     /// Sets up `command` (an `ssh` or `sftp`) to ask this server for the password.
     pub fn apply(&self, command: &mut Command) {
         // Waypoint itself; the self-checks name the built app, as they run from another program.
-        let me = std::env::var_os("WAYPOINT_ASKPASS_PROGRAM").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_default();
+        let named = if cfg!(test) { std::env::var_os("WAYPOINT_ASKPASS_PROGRAM").map(std::path::PathBuf::from) } else { None };
+        let me = named.or_else(|| std::env::current_exe().ok()).unwrap_or_default();
         command.env("SSH_ASKPASS", me).env("SSH_ASKPASS_REQUIRE", "force").env(VARIABLE, format!("{}:{}", self.port, self.code));
         // Older versions only use the helper when they think there's a display.
         if std::env::var_os("DISPLAY").is_none() {
@@ -67,7 +68,7 @@ impl Drop for Server {
 }
 
 fn serve(stream: TcpStream, wanted: &str, secret: &str) -> bool {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut reader = BufReader::new(&stream);
     let mut code = String::new();
     if reader.read_line(&mut code).is_err() || code.trim_end() != wanted {
@@ -83,6 +84,13 @@ fn one_time_code() -> String {
     let mut hasher = crate::hashing::Sha256::default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let place = Box::new(0u8);
+    // Seeded by the system's own random source: a fresh one each time, so the code can't be guessed.
+    for _ in 0..4 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut seeded = std::collections::hash_map::RandomState::new().build_hasher();
+        seeded.write_u64(0);
+        hasher.update(&seeded.finish().to_le_bytes());
+    }
     hasher.update(&now.as_nanos().to_le_bytes());
     hasher.update(&std::process::id().to_le_bytes());
     hasher.update(&(std::ptr::from_ref(&*place) as usize).to_le_bytes());

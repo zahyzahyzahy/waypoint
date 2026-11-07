@@ -47,7 +47,12 @@ pub fn ls_line(line: &str) -> Option<Item> {
         return None;
     }
     // Windows servers: "11-07-26  03:21PM       <DIR>          Projects".
-    if fields[0].len() >= 8 && fields[0].as_bytes()[2] == b'-' && fields.len() >= 4 {
+    // Only an exact date ("11-07-26" or "11-07-2026") counts: Unix lines start "-r--r--r--" too.
+    let dos_date = |text: &str| {
+        let parts: Vec<&str> = text.split('-').collect();
+        parts.len() == 3 && parts[0].len() == 2 && parts[1].len() == 2 && matches!(parts[2].len(), 2 | 4) && parts.iter().all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if dos_date(fields[0]) && fields.len() >= 4 {
         let mut parts = fields[0].split('-').filter_map(|part| part.parse::<i64>().ok());
         let (month, day, year) = (parts.next()?, parts.next()?, parts.next()?);
         let year = if year < 100 { if year < 70 { 2000 + year } else { 1900 + year } } else { year };
@@ -241,6 +246,10 @@ mod tests {
         let link = ls_line("lrwxrwxrwx 1 root root 7 Mar 1 2020 latest -> v2.0").unwrap();
         assert_eq!((link.name.as_str(), link.is_link), ("latest", true));
         assert!(ls_line("total 12").is_none());
+        // Read-only items are listed, not taken for a Windows server's lines.
+        let locked = ls_line("-r--r--r--    1 1000     1000          512 Mar 03  2025 locked.pdf").unwrap();
+        assert_eq!((locked.name.as_str(), locked.size), ("locked.pdf", 512));
+        assert!(ls_line("dr-xr-xr-x 2 0 0 4096 Jan 01  2024 system").unwrap().is_dir);
         assert!(ls_line("drwx------ 2 1001 users 4096 Nov  7 15:22 .").is_none());
         let dos = ls_line("11-07-26  03:21PM       <DIR>          Projects 2026").unwrap();
         assert_eq!((dos.name.as_str(), dos.is_dir), ("Projects 2026", true));

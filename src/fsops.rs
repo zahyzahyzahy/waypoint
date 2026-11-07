@@ -2155,12 +2155,39 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             // To, from or between servers: the same queue, progress, Stop and retry, through the
             // remote layer, which keeps the same promises (no replacing, nothing half-made left).
             (JobKind::Copy | JobKind::Move, Some(dest)) if crate::remote::is_remote(source) || crate::remote::is_remote(dest) => {
+                // Within one server: renamed there, not copied down and back.
+                if job.kind == JobKind::Move {
+                    if let Some(moved) = crate::remote::transfer::move_within(source, dest, wanted.get(source.as_path()).copied()) {
+                        run.advance(1, &label);
+                        match moved {
+                            Ok(_) => {
+                                finished += 1;
+                                continue;
+                            }
+                            Err(why) => {
+                                errors += 1;
+                                run.errors += 1;
+                                left.push(source.clone());
+                                tried.push(source.clone());
+                                let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
+                                if failures.len() < MOST_FAILURES {
+                                    failures.push(format!("{name}: {why}"));
+                                }
+                                first_error.get_or_insert(why);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let before = if crate::remote::is_remote(source) { None } else { snapshot(source) };
+                let size_before = crate::remote::is_remote(source).then(|| crate::remote::transfer::measure(source));
                 let copied = crate::remote::transfer::copy(source, dest, wanted.get(source.as_path()).copied(), run.durable, &mut |bytes, name| {
                     run.advance(bytes, OsStr::new(name));
                     !run.stopped()
                 });
                 match (job.kind, copied) {
+                    // A remote original changed while it was copied keeps both, as local ones do.
+                    (JobKind::Move, Ok(_)) if size_before.is_some_and(|size| crate::remote::transfer::measure(source) != size) => Err("It changed on the server while it was being copied, so both are kept.".to_owned()),
                     (JobKind::Move, Ok(target)) => crate::remote::transfer::remove_original(source, before.as_ref(), &target),
                     (_, copied) => copied.map(|_| ()),
                 }

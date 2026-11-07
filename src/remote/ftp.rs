@@ -74,7 +74,11 @@ impl Provider for Ftp {
         let partial = super::join(dir, &format!(".{name}.waypoint-partial"));
         let size = std::fs::metadata(from).map_or(0, |meta| meta.len());
         let call = self.call(self.url(&partial, false)).arg("--upload-file").arg(from.to_string_lossy().into_owned()).arg("--ftp-create-dirs");
-        curl::transfer(&call, None, size, progress)?;
+        if let Err(error) = curl::transfer(&call, None, size, progress) {
+            // What arrived of a stopped or failed upload is taken away again.
+            let _ = self.command(&[format!("DELE {}", plain(&partial)?)]);
+            return Err(error);
+        }
         if self.stat(path)?.is_some() {
             let _ = self.command(&[format!("DELE {}", plain(&partial)?)]);
             return Err("Something with that name appeared on the server meanwhile, so it was left as it was.".into());

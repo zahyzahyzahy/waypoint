@@ -143,3 +143,40 @@ fn a_wrong_password_is_said_plainly() {
         assert!(error.contains("refused the sign-in") || error.contains("secret key") || error.contains("access key"), "{}: {error}", profile.summary());
     }
 }
+
+/// Names and places that could reach somewhere other than what's shown are refused, and
+/// connection details that could be taken as something else are too.
+#[test]
+fn odd_names_hosts_and_places_are_refused() {
+    for bad in ["", ".", "..", "a/b", r"a\b", "x\0y", "line\nbreak"] {
+        assert!(!plain_name(bad), "{bad:?}");
+    }
+    assert!(plain_name("report (final).pdf"));
+    assert_eq!(split(Path::new("remote:Work/a/../b")), None);
+    assert_eq!(split(Path::new("remote:Work/a/./b")), Some(("Work".into(), "/a/b".into())));
+    let mut profile = Profile::new(Kind::Sftp);
+    profile.name = "Work".into();
+    for host in ["-oProxyCommand=calc", "evil.com/x", "a@b.com", "host name", "https://x"] {
+        profile.host = host.into();
+        assert!(profile.problem().is_some(), "{host}");
+    }
+    for host in ["files.example.com", "192.168.1.20", "[::1]", "nas_box"] {
+        profile.host = host.into();
+        assert!(profile.problem().is_none(), "{host}");
+    }
+    profile.user = "-x".into();
+    assert!(profile.problem().is_some());
+    assert_eq!(curl::quoted("a\nb\r\"c\\"), r#"a\nb\r\"c\\"#);
+}
+
+/// A folder can't be moved or copied into itself on a server.
+#[test]
+fn a_remote_folder_never_goes_inside_itself() {
+    let source = Path::new("remote:Work/photos");
+    let inside = Path::new("remote:Work/photos/2026");
+    let mut ticks = |_, _: &str| true;
+    assert!(transfer::copy(source, inside, None, false, &mut ticks).unwrap_err().contains("inside itself"));
+    assert!(transfer::move_within(source, inside, None).unwrap().unwrap_err().contains("inside itself"));
+    assert!(transfer::move_within(source, Path::new("remote:Other/x"), None).is_none(), "another connection is copied, not renamed");
+    assert!(transfer::delete(Path::new("remote:Work")).unwrap_err().contains("top of a connection"));
+}

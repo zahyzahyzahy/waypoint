@@ -45,7 +45,7 @@ impl S3 {
     }
 
     fn call(&self, url: String) -> Call {
-        Call::new(&url).sign_in(&self.key, &self.secret).config(format!("aws-sigv4 = \"aws:amz:{}:s3\"", self.region))
+        Call::new(&url).sign_in(&self.key, &self.secret).config(format!("aws-sigv4 = \"aws:amz:{}:s3\"", super::curl::quoted(&self.region)))
     }
 
     fn request(&self, method: &str, key: &str, headers: &[String]) -> Result<(u16, Vec<u8>), String> {
@@ -228,6 +228,10 @@ impl Provider for S3 {
                     return Err(problem(status, &body));
                 }
                 continue;
+            }
+            // Checked as well as asked of the server, for servers that ignore "only if nothing is there".
+            if (200..300).contains(&curl::http(&self.call(self.url_of_key(&target)).arg("--head"))?.0) {
+                return Err("Something with that name already exists.".into());
             }
             let source = format!("/{}/{}", self.bucket, key.split('/').map(crate::network::percent_encode).collect::<Vec<_>>().join("/"));
             let (status, body) = self.request("PUT", &target, &[format!("x-amz-copy-source: {source}"), "If-None-Match: *".into()])?;

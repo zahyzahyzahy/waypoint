@@ -11,7 +11,7 @@
 //! ones (see `transfer`).
 
 mod askpass;
-mod curl;
+pub(crate) mod curl;
 mod ftp;
 pub mod listing;
 mod s3;
@@ -109,8 +109,14 @@ impl Profile {
         if self.host.trim().is_empty() {
             return Some("Say which server it's on.");
         }
-        if self.host.contains(char::is_whitespace) || self.host.contains("://") {
-            return Some("Give the server's name or address only, without a scheme or spaces.");
+        // Only what a server name or address can hold: anything else could be taken by curl or
+        // ssh as something other than the server (an option, another address, a sign-in).
+        let host_ok = self.host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')) && !self.host.starts_with('-');
+        if !host_ok {
+            return Some("Give the server's name or address only, without a scheme, spaces, @ or slashes.");
+        }
+        if self.user.starts_with('-') || self.user.contains(['\r', '\n']) || self.region.contains(['"', '\\', '\r', '\n']) {
+            return Some("The user name or region holds something that can't be used.");
         }
         if self.kind == Kind::S3 && self.start.trim_matches('/').is_empty() {
             return Some("Say which bucket to open.");
@@ -283,6 +289,10 @@ pub fn split(path: &Path) -> Option<(String, String)> {
     let text = path.to_str()?.strip_prefix(ROOT)?.replace('\\', "/");
     let (name, rest) = text.split_once('/').unwrap_or((&text, ""));
     let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    // Never "..": it would point at a different place on the server than the one shown.
+    if parts.contains(&"..") {
+        return None;
+    }
     Some((name.to_owned(), format!("/{}", parts.join("/"))))
 }
 
@@ -326,6 +336,9 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
 pub fn open(path: &Path) -> Result<(Box<dyn Provider>, Profile, String), String> {
     let (name, rest) = split(path).ok_or("That isn't a remote place.")?;
     let profile = profile(&name).ok_or_else(|| format!("There's no saved connection called \"{name}\". Open Remote storage to add it."))?;
+    if let Some(problem) = profile.problem() {
+        return Err(format!("The connection \"{name}\" can't be used as it is: {problem} Change it in Remote storage."));
+    }
     let secret = secret(&name);
     if secret.is_none() && profile.kind != Kind::Sftp {
         return Err(format!("Not connected to \"{name}\". Connect from Remote storage first."));
@@ -349,7 +362,9 @@ pub fn list(dir: &Path, tx: &std::sync::mpsc::Sender<ListMsg>) {
     let outcome = open(dir).and_then(|(provider, _, server)| provider.list(&server));
     match outcome {
         Ok(items) => {
-            let entries: Vec<Entry> = items.into_iter().map(|item| entry_for(dir, item)).collect();
+            // A name a server gives that can't be one item here (".", "..", with a slash or a
+            // backslash) is left out: acting on it would reach somewhere else.
+            let entries: Vec<Entry> = items.into_iter().filter(|item| plain_name(&item.name)).map(|item| entry_for(dir, item)).collect();
             let _ = tx.send(ListMsg::Batch(entries));
             let _ = tx.send(ListMsg::Done(None));
         }
@@ -357,6 +372,11 @@ pub fn list(dir: &Path, tx: &std::sync::mpsc::Sender<ListMsg>) {
             let _ = tx.send(ListMsg::Done(Some(error)));
         }
     }
+}
+
+/// Whether a server's name for something is a single, ordinary name.
+pub fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0', '\r', '\n'])
 }
 
 fn entry_for(dir: &Path, item: Item) -> Entry {

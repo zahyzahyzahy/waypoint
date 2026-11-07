@@ -770,10 +770,8 @@ impl App {
         let tx = self.sh.notes.0.clone();
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let folder = std::env::temp_dir().join("Waypoint remote files").join(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
-            let opened = std::fs::create_dir_all(&folder)
-                .map_err(|e| fsops::describe_error(&e))
-                .and_then(|()| crate::remote::transfer::copy(&path, &folder, None, false, &mut |_, _| true))
+            let opened = crate::remote::transfer::private_folder("opened")
+                .and_then(|folder| crate::remote::transfer::copy(&path, &folder, None, false, &mut |_, _| true))
                 .and_then(|file| open::that_detached(&file).map_err(|error| error.to_string()));
             if let Err(message) = opened {
                 let _ = tx.send((message, true));

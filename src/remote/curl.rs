@@ -43,9 +43,10 @@ impl Call {
     }
 }
 
-/// Text inside a curl config line's quotes.
-fn quoted(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
+/// Text inside a curl config line's quotes. Line breaks would end the line and start another of
+/// curl's settings, so they're written as curl's escapes.
+pub fn quoted(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r")
 }
 
 fn program() -> &'static str {
@@ -59,7 +60,13 @@ fn program() -> &'static str {
 /// What every call gets: no progress chatter, errors told, and a call that stops getting anywhere
 /// is given up on rather than waited on for ever.
 fn base(call: &Call, command: &mut Command) {
+    // --path-as-is: a path is sent exactly as given, never tidied ("a/.." would otherwise become
+    // the folder above, a different place from the one meant).
     command.args(["--silent", "--show-error", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "90", "-K", "-"]);
+    // curl won't sign S3 requests with it; S3 names never hold ".." here anyway (`remote::split`).
+    if !call.config.iter().any(|line| line.starts_with("aws-sigv4")) {
+        command.arg("--path-as-is");
+    }
     if call.limit > 0 {
         command.arg("--limit-rate").arg(call.limit.to_string());
     }

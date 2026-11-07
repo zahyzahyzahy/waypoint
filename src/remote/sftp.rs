@@ -35,11 +35,13 @@ impl Sftp {
             command.args(["-o", "BatchMode=no"]);
         }
         command.args(["-b", "-", "-P", &self.port.to_string()]);
-        command.args(["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
+        // One password try per connection, so a wrong one can't lock an account by itself.
+        command.args(["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "NumberOfPasswordPrompts=1"]);
         if !self.key_file.trim().is_empty() {
             command.arg("-i").arg(self.key_file.trim());
         }
-        command.arg(&self.target).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // "--": the server is never taken for an option, whatever it's called.
+        command.arg("--").arg(&self.target).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(server) = password {
             server.apply(&mut command);
         }
@@ -112,7 +114,10 @@ fn quoted(path: &str) -> Result<String, String> {
 
 /// A local path for sftp: forward slashes, which it takes on every system.
 fn local(path: &Path) -> Result<String, String> {
-    quoted(&path.to_string_lossy().replace('\\', "/"))
+    // Windows paths with forward slashes, which sftp takes; on Mac and Linux a backslash is part
+    // of a name and stays.
+    let text = path.to_string_lossy();
+    quoted(&if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() })
 }
 
 /// What went wrong, from what ssh and sftp said.
@@ -175,10 +180,9 @@ impl Provider for Sftp {
         }
         // Sent under a temporary name, then renamed in the same connection once whole. A name
         // taken meanwhile is checked just before (some servers' rename replaces).
-        self.run(&[format!("put {} {}", local(from)?, quoted(&partial)?)], None)?;
-        if self.stat(path)?.is_some() {
+        if let Err(error) = self.run(&[format!("put {} {}", local(from)?, quoted(&partial)?)], None) {
             let _ = self.run(&[format!("rm {}", quoted(&partial)?)], None);
-            return Err("Something with that name appeared on the server meanwhile, so it was left as it was.".into());
+            return Err(error);
         }
         let renamed = self.rename(&partial, path);
         if renamed.is_err() {
@@ -193,6 +197,20 @@ impl Provider for Sftp {
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        // A file gets its new name as a second name ("hard link"), which the server refuses if the
+        // name is taken, and then loses the old one: never replacing anything, in one connection.
+        // sftp's own rename can replace on servers that offer it, so it's only used where that
+        // can't be done (folders, servers without links), after checking the name is free.
+        if self.run(&[format!("ln {} {}", quoted(from)?, quoted(to)?), format!("rm {}", quoted(from)?)], None).is_ok() {
+            return Ok(());
+        }
+        if self.stat(to)?.is_some() {
+            return Err("Something with that name already exists.".into());
+        }
+        if self.stat(from)?.is_none() {
+            // The link was made and the old name removed, but the answer was lost.
+            return Ok(());
+        }
         self.run(&[format!("rename {} {}", quoted(from)?, quoted(to)?)], None).map(|_| ())
     }
 

@@ -34,12 +34,50 @@ pub fn copy(source: &Path, dest: &Path, wanted: Option<&str>, durable: bool, tic
         Some(wanted) => fsops::checked_name(wanted)?.to_string_lossy().into_owned(),
         None => remote_or_local_name(source).ok_or("This can't be copied.")?,
     };
+    refuse_inside_itself(source, dest)?;
     match (is_remote(source), is_remote(dest)) {
         (false, true) => upload_into(source, dest, &name, tick),
         (true, false) => download_into(source, dest, &name, durable, tick),
         (true, true) => between(source, dest, &name, tick),
         (false, false) => Err("Neither side is remote.".into()),
     }
+}
+
+/// A folder can't go inside itself: copying it there would never end, and moving it would remove
+/// the copy along with the original.
+fn refuse_inside_itself(source: &Path, dest: &Path) -> Result<(), String> {
+    if let (Some((from_connection, from)), Some((to_connection, to))) = (super::split(source), super::split(dest)) {
+        if from_connection == to_connection && (to == from || to.starts_with(&format!("{}/", from.trim_end_matches('/')))) {
+            return Err("A folder can't be placed inside itself.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Moves within one connection: renamed on the server, which is quick and never half done. None
+/// when it's not on one connection, or the server can't (then it's copied and removed instead).
+pub fn move_within(source: &Path, dest: &Path, wanted: Option<&str>) -> Option<Result<PathBuf, String>> {
+    let (Some((from_connection, from)), Some((to_connection, to))) = (super::split(source), super::split(dest)) else { return None };
+    if from_connection != to_connection || from == "/" {
+        return None;
+    }
+    let attempt = (|| -> Result<PathBuf, String> {
+        refuse_inside_itself(source, dest)?;
+        let name = match wanted {
+            Some(wanted) => fsops::checked_name(wanted)?.to_string_lossy().into_owned(),
+            None => remote_or_local_name(source).ok_or("This can't be moved.")?,
+        };
+        if split_last(&from).0.trim_end_matches('/') == to.trim_end_matches('/') && split_last(&from).1 == name {
+            return Ok(source.to_path_buf()); // Already there.
+        }
+        let (provider, profile, from_server) = open(source)?;
+        let to_server = super::server_path(&profile, &to);
+        let item = provider.stat(&from_server)?.ok_or("That isn't on the server any more.")?;
+        let name = free_remote_name(provider.as_ref(), &to_server, &name, item.is_dir)?;
+        provider.rename(&from_server, &join(&to_server, &name))?;
+        Ok(child(dest, &name))
+    })();
+    Some(attempt)
 }
 
 fn remote_or_local_name(path: &Path) -> Option<String> {
@@ -129,6 +167,12 @@ fn download_tree(provider: &dyn Provider, path: &str, is_dir: bool, size: u64, t
         let mut first_error = None;
         for item in provider.list(path)? {
             if item.is_link {
+                // Not followed, and said: a move mustn't then remove what wasn't copied.
+                first_error.get_or_insert(format!("\"{}\" is a link, which isn't copied from servers.", item.name));
+                continue;
+            }
+            if !super::plain_name(&item.name) {
+                first_error.get_or_insert(format!("\"{}\" can't be a name here, so it was left on the server.", item.name));
                 continue;
             }
             let Ok(name) = fsops::checked_name(&item.name).map(|name| name.to_owned()) else {
@@ -164,12 +208,22 @@ fn download_tree(provider: &dyn Provider, path: &str, is_dir: bool, size: u64, t
     Ok(())
 }
 
+/// A new, empty folder of this person's own for passing files through: in their own cache folder (not the
+/// temporary folder others can write in), and made fresh, never one that was already there.
+pub fn private_folder(purpose: &str) -> Result<PathBuf, String> {
+    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("Waypoint").join(purpose);
+    fs::create_dir_all(&base).map_err(|e| fsops::describe_error(&e))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let folder = base.join(format!("{}-{stamp}", std::process::id()));
+    fs::create_dir(&folder).map_err(|e| fsops::describe_error(&e))?;
+    Ok(folder)
+}
+
 // --- Server to server ----------------------------------------------------------------------------
 
 /// From one server (or connection) to another, by way of a temporary local copy of each file.
 fn between(source: &Path, dest: &Path, name: &str, tick: Tick) -> Result<PathBuf, String> {
-    let staging = std::env::temp_dir().join(format!("waypoint-relay-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
-    fs::create_dir_all(&staging).map_err(|e| fsops::describe_error(&e))?;
+    let staging = private_folder("relay")?;
     let result = download_into(source, &staging, name, false, tick).and_then(|local| upload_into(&local, dest, name, tick));
     let _ = fs::remove_dir_all(&staging);
     result
@@ -188,10 +242,11 @@ fn remove_tree(provider: &dyn Provider, path: &str, is_dir: bool) -> Result<(), 
 
 /// Deletes something on a server, a folder with all that's in it. Servers have no trash.
 pub fn delete(path: &Path) -> Result<(), String> {
-    let (provider, _, server) = open(path)?;
-    if server == "/" {
+    // The connection's own top (its starting folder) is never deleted, whatever folder that is.
+    if super::split(path).is_none_or(|(_, rest)| rest == "/") {
         return Err("The top of a connection can't be deleted.".into());
     }
+    let (provider, _, server) = open(path)?;
     let item = provider.stat(&server)?.ok_or("That isn't on the server any more.")?;
     remove_tree(provider.as_ref(), &server, item.is_dir && !item.is_link)
 }
