@@ -236,6 +236,23 @@ fn results_are_capped_but_counted() {
     assert_eq!(index.name(found.ids[9]), "file 40.txt");
 }
 
+/// A folder chosen through a link (a Mac's /tmp or /var, say) gets its changes reported under
+/// its real path; they're still taken in.
+#[cfg(unix)]
+#[test]
+fn changes_reported_under_a_folders_real_path_are_taken_in() {
+    let sandbox = sample();
+    let link = sandbox.0.with_extension("link");
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&sandbox.0, &link).unwrap();
+    let mut indexer = build(config(std::slice::from_ref(&link)));
+    let made = sandbox.file("docs/brand new.txt", "new");
+    indexer.apply_changes([fs::canonicalize(&made).unwrap()]);
+    indexer.finish();
+    assert_eq!(find(&indexer, "brand"), ["brand new.txt"]);
+    let _ = fs::remove_file(&link);
+}
+
 #[test]
 fn changes_the_watcher_sees_are_taken_in() {
     let sandbox = sample();

@@ -442,6 +442,8 @@ pub struct Shared {
     pub title_for: Option<(PathBuf, Option<String>)>,
     pub watcher: Option<notify::RecommendedWatcher>,
     pub watched: Vec<PathBuf>,
+    /// Watched folders reached through a link, so what the watcher reports matches them.
+    pub watch_aliases: crate::fsguard::LinkAliases,
     pub changed: Arc<AtomicBool>,
     pub changed_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     pub reload_due: Option<Instant>,
@@ -681,6 +683,7 @@ impl App {
             title_for: None,
             watcher,
             watched: Vec::new(),
+            watch_aliases: Default::default(),
             changed,
             changed_paths,
             reload_due: None,
@@ -850,6 +853,7 @@ impl App {
                     let _ = watcher.watch(dir, notify::RecursiveMode::NonRecursive);
                 }
             }
+            self.sh.watch_aliases = crate::fsguard::LinkAliases::for_paths(&wanted);
             self.sh.watched = wanted;
         }
 
@@ -865,7 +869,7 @@ impl App {
         if self.sh.reload_due.is_some_and(|due| now >= due) {
             self.sh.reload_due = None;
             self.sh.last_auto_reload = now;
-            let changed = self.sh.changed_paths.lock().map(|mut paths| std::mem::take(&mut *paths)).unwrap_or_default();
+            let changed: std::collections::HashSet<PathBuf> = self.sh.changed_paths.lock().map(|mut paths| std::mem::take(&mut *paths)).unwrap_or_default().into_iter().map(|path| self.sh.watch_aliases.shown(path)).collect();
             for panel in &mut self.panels {
                 panel.pane_mut().folders_changed(&changed);
             }

@@ -15,7 +15,7 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the libraries the window needs (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -45,7 +45,7 @@ jobs:
             name: Waypoint-linux
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the libraries the window needs (Linux)
         if: runner.os == 'Linux'
         run: |

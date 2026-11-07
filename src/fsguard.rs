@@ -54,6 +54,43 @@ fn windows_identity(path: &Path, link_itself: bool) -> Option<(u64, u64)> {
     Some((u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 
+/// The real places of watched folders reached through a link, so what the folder watcher reports
+/// can be given back in the form the folder was asked for. A Mac reports changes in `/var/...` or
+/// `/tmp/...` (links to `/private/...`), and in any folder reached through a link of your own, under
+/// the real path, which matched nothing Waypoint knew. Windows reports in the form it was given,
+/// so there it's empty.
+#[derive(Default, Clone, Debug)]
+pub struct LinkAliases(Vec<(std::path::PathBuf, std::path::PathBuf)>);
+
+impl LinkAliases {
+    /// Looks up the real place of each folder. Done when the watched folders change, not per event.
+    pub fn for_paths(paths: &[std::path::PathBuf]) -> LinkAliases {
+        let mut aliases = Vec::new();
+        if cfg!(not(windows)) {
+            for path in paths {
+                if let Ok(real) = fs::canonicalize(path) {
+                    if real != *path {
+                        aliases.push((real, path.clone()));
+                    }
+                }
+            }
+            // The longest real path first, so a folder inside another is matched to itself.
+            aliases.sort_by_key(|(real, _)| std::cmp::Reverse(real.components().count()));
+        }
+        LinkAliases(aliases)
+    }
+
+    /// A reported path in the form the watched folder was asked for, or as it is.
+    pub fn shown(&self, path: std::path::PathBuf) -> std::path::PathBuf {
+        for (real, shown) in &self.0 {
+            if let Ok(rest) = path.strip_prefix(real) {
+                return if rest.as_os_str().is_empty() { shown.clone() } else { shown.join(rest) };
+            }
+        }
+        path
+    }
+}
+
 /// Whether a file may have other names. Only known for certain on Mac and Linux, where it's free
 /// to ask; on Windows it would cost opening every file, so it's assumed not.
 pub fn may_have_other_names(meta: &fs::Metadata) -> bool {
@@ -279,6 +316,24 @@ mod tests {
             let usage = crate::diskuse::measure(&dir, &AtomicBool::new(false), &crate::diskuse::Counter::default()).unwrap();
             assert_eq!(usage.total, 14, "the space is counted once");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the watcher reports under a folder's real place is given back under the link it was
+    /// opened through, as a Mac's /tmp and /var need; anything else is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn changes_under_a_folders_real_place_are_given_back_through_its_link() {
+        let dir = sandbox("aliases");
+        fs::create_dir_all(dir.join("real/inside")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let link = dir.join("link");
+        let aliases = LinkAliases::for_paths(std::slice::from_ref(&link));
+        let real = fs::canonicalize(dir.join("real")).unwrap();
+        assert_eq!(aliases.shown(real.join("inside/new.txt")), link.join("inside/new.txt"));
+        assert_eq!(aliases.shown(real.clone()), link);
+        let elsewhere = std::path::PathBuf::from("/somewhere/else.txt");
+        assert_eq!(aliases.shown(elsewhere.clone()), elsewhere);
         let _ = fs::remove_dir_all(&dir);
     }
 

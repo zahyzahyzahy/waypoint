@@ -222,6 +222,9 @@ pub struct Indexer {
     pub config: Config,
     queue: VecDeque<Work>,
     seen: Seen,
+    /// Chosen folders reached through a link, so changes the watcher reports under their real
+    /// path are found (a Mac's /tmp and /var, say).
+    aliases: crate::fsguard::LinkAliases,
     pub dirty: bool,
     pub changed_at: Option<(Instant, SystemTime)>,
     /// A look at everything is under way, until there's nothing left to do.
@@ -235,7 +238,7 @@ pub struct Indexer {
 
 impl Indexer {
     pub fn new(data: Arc<RwLock<Index>>, config: Config) -> Indexer {
-        Indexer { data, config, queue: VecDeque::new(), seen: Seen::default(), dirty: false, changed_at: None, full_check: false, check_again: false, thorough: false }
+        Indexer { data, config, queue: VecDeque::new(), seen: Seen::default(), aliases: Default::default(), dirty: false, changed_at: None, full_check: false, check_again: false, thorough: false }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Index> {
@@ -266,6 +269,7 @@ impl Indexer {
     pub fn sync_roots(&mut self) {
         self.queue.clear();
         self.seen = Seen::default();
+        self.aliases = crate::fsguard::LinkAliases::for_paths(&self.config.roots);
         let key = self.config.settings_key();
         // The drives are looked at before the index is locked: one that's stopped answering can
         // take a minute, and every search would wait for the lock. The chosen folder itself may be
@@ -347,6 +351,8 @@ impl Indexer {
                     let item = index.roots[at].item;
                     drop(index);
                     if now {
+                        // It may be back through a different link.
+                        self.aliases = crate::fsguard::LinkAliases::for_paths(&self.config.roots);
                         // Anything may have changed while it was away (or it may be another drive
                         // at the same place), so it's read through, not only looked at.
                         self.full_check = true;
@@ -569,7 +575,7 @@ impl Indexer {
     /// Takes in what the folder watcher saw: things made, renamed, changed and removed. Each path
     /// is looked at as it is now, so it doesn't matter which of those it was.
     pub fn apply_changes(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        let mut paths: Vec<PathBuf> = paths.into_iter().collect::<HashSet<_>>().into_iter().filter(|path| !self.config.skips_path(path)).collect();
+        let mut paths: Vec<PathBuf> = paths.into_iter().map(|path| self.aliases.shown(path)).collect::<HashSet<_>>().into_iter().filter(|path| !self.config.skips_path(path)).collect();
         if paths.is_empty() {
             return;
         }

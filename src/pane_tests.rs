@@ -370,11 +370,13 @@ fn the_watcher_names_the_listed_folder_when_something_is_added_inside_it() {
     })
     .unwrap();
     watcher.watch(&pane.dir, notify::RecursiveMode::NonRecursive).unwrap();
+    // As the app does: a Mac reports /var/... (the temporary folder) under /private/var/....
+    let aliases = crate::fsguard::LinkAliases::for_paths(std::slice::from_ref(&pane.dir));
     std::thread::sleep(Duration::from_millis(200));
     std::fs::write(child.join("new.txt"), "x").unwrap();
     let mut seen = HashSet::new();
     while let Ok(paths) = rx.recv_timeout(Duration::from_secs(2)) {
-        seen.extend(paths);
+        seen.extend(paths.into_iter().map(|path| aliases.shown(path)));
     }
     assert!(seen.contains(&child), "saw {seen:?}");
     cleanup(&pane);
