@@ -1872,13 +1872,13 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             (JobKind::Copy | JobKind::Move | JobKind::Link, None) => Err("It isn't known where this was going.".to_owned()),
             // Out of an archive: what's copied is extracted.
             (JobKind::Copy, Some(dest)) if crate::archive::inside(source) => match crate::archive::split(source) {
-                Some((archive, inner)) => crate::archive::extract(&archive, &inner, dest, run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target)),
+                Some((archive, inner)) => crate::archive::extract(&archive, &inner, dest, run.stop, &mut |bytes| { run.advance(bytes, &label); !run.stopped() }).map(|target| created.push(target)),
                 None => Ok(()),
             },
             _ if crate::archive::inside(source) => Err("Archives are read only here. Copy things out of them first.".to_owned()),
             (JobKind::Extract, _) => {
                 let dest = source.parent().unwrap_or(Path::new("."));
-                crate::archive::extract(source, "", dest, run.stop, &mut |bytes| run.advance(bytes, &label)).map(|target| created.push(target))
+                crate::archive::extract(source, "", dest, run.stop, &mut |bytes| { run.advance(bytes, &label); !run.stopped() }).map(|target| created.push(target))
             }
             (JobKind::Copy, Some(dest)) => copy_into(source, dest, wanted.get(source.as_path()).copied(), &mut run).map(|target| created.push(target)),
             (JobKind::Move, Some(dest)) => move_into(source, dest, wanted.get(source.as_path()).copied(), &mut run).map(|target| match (target, source.parent()) {

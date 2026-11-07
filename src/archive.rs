@@ -119,6 +119,12 @@ fn catalog(archive: &Path) -> Result<Arc<Catalog>, String> {
     Ok(catalog)
 }
 
+/// Whether a name inside an archive can be shown as one item. A badly made archive can hold names
+/// such as "C:" or "..", which joined to a path would point outside it, at the real disk.
+fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['\\', ':', '\0'])
+}
+
 /// The items directly inside `inner` ("" for the top), including folders only implied by names.
 pub fn list(archive: &Path, inner: &str) -> Result<Vec<Entry>, String> {
     let catalog = catalog(archive)?;
@@ -135,6 +141,9 @@ pub fn list(archive: &Path, inner: &str) -> Result<Vec<Entry>, String> {
             Some((first, _)) => (first, true),
             None => (rest, false),
         };
+        if !plain_name(name) {
+            continue;
+        }
         let is_dir = deeper || item.is_dir;
         if let Some(&at) = seen.get(name) {
             if !deeper && !item.is_dir {
@@ -366,6 +375,15 @@ fn octal(field: &[u8]) -> u64 {
     field.iter().filter(|byte| (b'0'..=b'7').contains(byte)).fold(0u64, |total, &byte| total * 8 + u64::from(byte - b'0'))
 }
 
+/// A TAR entry's modified time. Times before 1970 are written in binary as negative numbers by GNU
+/// tar; those, and any time too far off to hold, are simply left unknown.
+fn tar_time(field: &[u8]) -> Option<SystemTime> {
+    if field.first() == Some(&0xff) {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(octal(field)))
+}
+
 fn text(field: &[u8]) -> String {
     let end = field.iter().position(|&byte| byte == 0).unwrap_or(field.len());
     String::from_utf8_lossy(&field[..end]).into_owned()
@@ -405,7 +423,7 @@ fn walk_tar(reader: &mut dyn Read, stop: &AtomicBool, on_entry: &mut dyn FnMut(&
         if let Some(long) = long_name.take() {
             name = long;
         }
-        let header = TarHeader { name: name.replace('\\', "/"), kind, size, modified: Some(UNIX_EPOCH + Duration::from_secs(octal(&block[136..148]))) };
+        let header = TarHeader { name: name.replace('\\', "/"), kind, size, modified: tar_time(&block[136..148]) };
         let mut data = Read::take(&mut *reader, size);
         match kind {
             b'L' | b'x' => {
@@ -480,9 +498,10 @@ fn is_reserved_on_windows(part: &str) -> bool {
 }
 
 /// Writes one file under a temporary name and gives it its name only once it's whole.
-fn write_file(target: &Path, data: &mut dyn Read, modified: Option<SystemTime>, done: &mut dyn FnMut(u64)) -> Result<(), String> {
+/// `done` is told of each piece written, and says whether to go on (false when stopped).
+fn write_file(target: &Path, data: &mut dyn Read, modified: Option<SystemTime>, done: &mut dyn FnMut(u64) -> bool) -> io::Result<()> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| describe_error(&e))?;
+        fs::create_dir_all(parent)?;
     }
     let partial = fsops::partial_path(target);
     let _active = fsops::Active::new(&partial);
@@ -495,7 +514,9 @@ fn write_file(target: &Path, data: &mut dyn Read, modified: Option<SystemTime>, 
                 break;
             }
             out.write_all(&piece[..read])?;
-            done(read as u64);
+            if !done(read as u64) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, STOPPED));
+            }
         }
         if let Some(modified) = modified {
             let _ = out.set_modified(modified);
@@ -506,7 +527,7 @@ fn write_file(target: &Path, data: &mut dyn Read, modified: Option<SystemTime>, 
     if placed.is_err() {
         let _ = fs::remove_file(&partial);
     }
-    placed.map_err(|e| describe_error(&e))
+    placed
 }
 
 /// Checks a ZIP entry's bytes against its checksum while they pass through.
@@ -536,7 +557,7 @@ impl Read for Checked<'_> {
 
 /// Extracts what's at `inner` (a file, a folder, or "" for everything) into `dest`, under its own
 /// name made free if taken. Returns where it went. Partly extracted results are taken away again.
-pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> Result<PathBuf, String> {
+pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf, String> {
     let catalog = catalog(archive)?;
     let leaf = if inner.is_empty() {
         let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -562,9 +583,37 @@ pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done
     let unpacked: u64 = chosen.iter().map(|item| item.size).sum();
     let packed = fs::metadata(archive).map_or(1, |meta| meta.len());
     check_plan(chosen.len(), unpacked, packed, crate::fsextra::free_space(dest))?;
+    // Only what this extraction made is ever taken away again: never something that took the name
+    // meanwhile.
+    let made = std::cell::Cell::new(false);
+    // Inside its own new folder, a name the archive holds twice (as appended TARs do) is written
+    // again by the later entry, and one the disk can't keep apart from another ("Read.me" and
+    // "READ.ME" on Windows or a Mac) goes under a free name, rather than failing everything.
+    let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut put = |target: &Path, data: &mut dyn Read, modified: Option<SystemTime>, done: &mut dyn FnMut(u64) -> bool| -> Result<(), String> {
+        let stopped = |error: io::Error| if error.kind() == io::ErrorKind::Interrupted { STOPPED.to_owned() } else { describe_error(&error) };
+        if single.is_some() {
+            write_file(target, data, modified, done).map_err(stopped)?;
+            made.set(true);
+            return Ok(());
+        }
+        let mut target = target.to_path_buf();
+        if fs::symlink_metadata(&target).is_ok() {
+            if written.contains(&target) && fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+                fs::remove_file(&target).map_err(|e| describe_error(&e))?;
+            } else {
+                let parent = target.parent().unwrap_or(&top).to_path_buf();
+                target = fsops::copy_path(&parent, target.file_name().unwrap_or_default(), false);
+            }
+        }
+        write_file(&target, data, modified, done).map_err(stopped)?;
+        written.insert(target);
+        Ok(())
+    };
     let outcome = (|| -> Result<(), String> {
         if single.is_none() {
             fs::create_dir(&top).map_err(|e| describe_error(&e))?;
+            made.set(true);
         }
         let mut refused = Vec::new();
         if is_zip(archive) {
@@ -584,7 +633,7 @@ pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done
                 }
                 let crc = item.zip.map_or(0, |zip| zip.3);
                 let mut data = Checked { inner: zip_reader(&mut file, item)?, hasher: crc32fast::Hasher::new(), expected: crc, size: item.size, seen: 0 };
-                write_file(&target, &mut data, item.modified, done).map_err(|error| format!("{}: {error}", item.name))?;
+                put(&target, &mut data, item.modified, done).map_err(|error| if error == STOPPED { error } else { format!("{}: {error}", item.name) })?;
             }
         } else {
             let mut reader = open_tar(archive)?;
@@ -598,7 +647,7 @@ pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done
                 if header.kind == b'5' {
                     return fs::create_dir_all(&target).map_err(|e| describe_error(&e));
                 }
-                write_file(&target, data, header.modified, done).map_err(|error| format!("{name}: {error}"))
+                put(&target, data, header.modified, done).map_err(|error| if error == STOPPED { error } else { format!("{name}: {error}") })
             })?;
         }
         if !refused.is_empty() {
@@ -607,7 +656,9 @@ pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done
         Ok(())
     })();
     if let Err(error) = outcome {
-        fsops::remove_unfinished(&top);
+        if made.get() {
+            fsops::remove_unfinished(&top);
+        }
         return Err(error);
     }
     Ok(top)
@@ -630,7 +681,7 @@ pub fn local_copy(path: &Path) -> Result<PathBuf, String> {
         return Ok(target);
     }
     fs::create_dir_all(&folder).map_err(|e| describe_error(&e))?;
-    let made = extract(&archive, &inner, &folder, &AtomicBool::new(false), &mut |_| {})?;
+    let made = extract(&archive, &inner, &folder, &AtomicBool::new(false), &mut |_| true)?;
     if made.file_name().is_some_and(|name| name.to_string_lossy() == leaf) && made != target {
         let _ = fs::rename(&made, &target);
         return Ok(if target.exists() { target } else { made });
@@ -832,11 +883,11 @@ mod tests {
 
         let out = dir.join("out");
         fs::create_dir_all(&out).unwrap();
-        let folder = extract(&zip, "project", &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let folder = extract(&zip, "project", &out, &AtomicBool::new(false), &mut |_| true).unwrap();
         assert_eq!(fs::read_to_string(folder.join("readme.txt")).unwrap(), "hello zip");
         assert_eq!(fs::read(folder.join("src/data.bin")).unwrap(), big);
         assert!(folder.join("src/empty").is_dir());
-        let one = extract(&zip, "project/readme.txt", &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let one = extract(&zip, "project/readme.txt", &out, &AtomicBool::new(false), &mut |_| true).unwrap();
         assert_eq!(one, out.join("readme.txt"));
         let copy = local_copy(&zip.join("project").join("readme.txt")).unwrap();
         assert_eq!(fs::read_to_string(copy).unwrap(), "hello zip");
@@ -878,7 +929,7 @@ mod tests {
             assert_eq!(names(&list(&archive, "docs").unwrap()), [("a.txt".into(), false), ("deep".into(), true)]);
             let out = dir.join(format!("out-{}", archive.file_name().unwrap().to_string_lossy()));
             fs::create_dir_all(&out).unwrap();
-            let made = extract(&archive, "", &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            let made = extract(&archive, "", &out, &AtomicBool::new(false), &mut |_| true).unwrap();
             assert_eq!(fs::read_to_string(made.join("docs/deep/b.txt")).unwrap(), "beta");
         }
 
@@ -886,10 +937,54 @@ mod tests {
         fs::write(dir.join("evil.tar"), evil).unwrap();
         let out = dir.join("out-evil");
         fs::create_dir_all(&out).unwrap();
-        assert!(extract(&dir.join("evil.tar"), "", &out, &AtomicBool::new(false), &mut |_| {}).unwrap_err().contains("outside"));
+        assert!(extract(&dir.join("evil.tar"), "", &out, &AtomicBool::new(false), &mut |_| true).unwrap_err().contains("outside"));
         assert!(!dir.join("escaped.txt").exists() && !out.parent().unwrap().join("escaped.txt").exists());
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "nothing half extracted is left");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// GNU tar writes times before 1970 as negative binary numbers; they're left unknown rather
+    /// than stopping the listing. A name held twice (an appended TAR) is written by the later
+    /// entry, and a Stop inside a file is heard straight away.
+    #[test]
+    fn odd_tars_are_read_whole_and_stop_is_heard() {
+        let dir = sandbox("odd-tar");
+        let mut bytes = tar_with(&[("old.txt", b"from 1960"), ("same.txt", b"first"), ("same.txt", b"second")]);
+        // The first header's time, as GNU tar writes -315619200 (1960) in base-256.
+        bytes[136..148].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xed, 0x30, 0x2a, 0x80]);
+        let sum: u32 = bytes[..512].iter().enumerate().map(|(at, &byte)| if (148..156).contains(&at) { 32 } else { u32::from(byte) }).sum();
+        bytes[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let tar = dir.join("odd.tar");
+        fs::write(&tar, &bytes).unwrap();
+        let listed = list(&tar, "").unwrap();
+        assert_eq!(listed.iter().find(|entry| entry.name == "old.txt").unwrap().modified, None);
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let made = extract(&tar, "", &out, &AtomicBool::new(false), &mut |_| true).unwrap();
+        assert_eq!(fs::read_to_string(made.join("same.txt")).unwrap(), "second");
+        assert_eq!(fs::read_dir(&made).unwrap().count(), 2);
+
+        let big = tar_with(&[("big.bin", &vec![1u8; 3 << 20])]);
+        fs::write(dir.join("big.tar"), big).unwrap();
+        let mut pieces = 0;
+        let stopped = extract(&dir.join("big.tar"), "", &out, &AtomicBool::new(false), &mut |_| {
+            pieces += 1;
+            false
+        });
+        assert_eq!(stopped.unwrap_err(), STOPPED);
+        assert_eq!(pieces, 1, "stopped after the first piece");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1, "only the first extraction is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A badly made archive's "C:" or ".." names are never shown as items, since joined to a
+    /// path they'd point at the real disk.
+    #[test]
+    fn names_that_would_leave_the_archive_are_not_listed() {
+        for bad in ["C:", "..", ".", "a\\b", ""] {
+            assert!(!plain_name(bad), "{bad}");
+        }
+        assert!(plain_name("report (1).txt"));
     }
 
     #[test]
@@ -927,7 +1022,7 @@ mod tests {
         fs::write(&zip, &bytes).unwrap();
         let out = dir.join("out");
         fs::create_dir_all(&out).unwrap();
-        assert!(extract(&zip, "", &out, &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert!(extract(&zip, "", &out, &AtomicBool::new(false), &mut |_| true).is_err());
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "nothing half extracted is left");
         let _ = fs::remove_dir_all(&dir);
     }
