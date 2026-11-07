@@ -69,6 +69,8 @@ fn listing(dir: &Path) -> Result<BTreeMap<OsString, fs::Metadata>, String> {
         .collect())
 }
 
+const CASE_TWIN: &str = "The same name in different letters on each side (such as A and a); rename one to sync it";
+
 fn compare_dirs(left: &Path, right: &Path, relative: &Path, depth: usize, stop: &AtomicBool, counter: &Counter, found: &mut Vec<Item>) -> Result<(), String> {
     if stop.load(AtomicOrdering::Relaxed) {
         return Err(STOPPED.into());
@@ -80,6 +82,12 @@ fn compare_dirs(left: &Path, right: &Path, relative: &Path, depth: usize, stop: 
     }
     let (on_left, on_right) = (listing(left)?, listing(right)?);
     let names: BTreeSet<&OsString> = on_left.keys().chain(on_right.keys()).collect();
+    // "Report.txt" on one side and "report.txt" on the other are one file to a disk that ignores
+    // case (Windows, most Macs) and two to one that doesn't. Copying either way could replace the
+    // other, so such pairs are left for the person to sort out.
+    let folded = |side: &BTreeMap<OsString, fs::Metadata>| side.keys().map(|name| name.to_string_lossy().to_lowercase()).collect::<std::collections::HashSet<String>>();
+    let (left_folded, right_folded) = (folded(&on_left), folded(&on_right));
+    let case_twin = |name: &OsString, other: &std::collections::HashSet<String>| other.contains(&name.to_string_lossy().to_lowercase());
     for name in names {
         counter.items.fetch_add(1, AtomicOrdering::Relaxed);
         let path = relative.join(name);
@@ -92,6 +100,8 @@ fn compare_dirs(left: &Path, right: &Path, relative: &Path, depth: usize, stop: 
             right: crate::fsops::snapshot(&right.join(name)),
         };
         match (on_left.get(name), on_right.get(name)) {
+            (Some(a), None) if case_twin(name, &right_folded) => found.push(item(a.is_dir(), Difference::Conflict, CASE_TWIN)),
+            (None, Some(b)) if case_twin(name, &left_folded) => found.push(item(b.is_dir(), Difference::Conflict, CASE_TWIN)),
             (Some(a), None) => found.push(item(a.is_dir(), Difference::OnlyLeft, "Only on the left")),
             (None, Some(b)) => found.push(item(b.is_dir(), Difference::OnlyRight, "Only on the right")),
             (Some(a), Some(b)) if a.is_dir() && b.is_dir() => compare_dirs(&left.join(name), &right.join(name), &path, depth + 1, stop, counter, found)?,
@@ -305,6 +315,18 @@ mod tests {
 
     fn found(items: &[Item]) -> Vec<(String, Difference)> {
         items.iter().map(|item| (item.relative.to_string_lossy().replace('\\', "/"), item.difference)).collect()
+    }
+
+    /// "Report.txt" and "report.txt" are one file to Windows and most Macs, so neither is copied
+    /// over the other: both are shown as needing a decision.
+    #[test]
+    fn names_differing_only_in_case_are_conflicts() {
+        let sandbox = Sandbox::new("case");
+        sandbox.put("left/Report.txt", "left version");
+        sandbox.put("right/report.txt", "right version, newer");
+        let items = sandbox.compare();
+        assert!(!items.is_empty());
+        assert!(items.iter().all(|item| item.difference == Difference::Conflict), "{:?}", found(&items));
     }
 
     #[test]
