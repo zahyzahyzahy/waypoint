@@ -105,6 +105,14 @@ pub fn place_new(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
+        // Linux and Mac can refuse a taken name as part of the rename itself, which leaves no
+        // moment between looking and renaming. Disks that can't (some network ones) say so, and
+        // the careful way below is used instead.
+        match rename_no_replace(from, to) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(error)) if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) => return Err(error),
+            _ => {}
+        }
         if fs::symlink_metadata(to).is_ok() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
@@ -123,6 +131,26 @@ pub fn place_new(from: &Path, to: &Path) -> io::Result<()> {
         }
         fs::rename(from, to)
     }
+}
+
+/// A rename the system itself refuses if `to` is taken. None where there's no such call.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_no_replace(from: &Path, to: &Path) -> Option<io::Result<()>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(from), Ok(to)) = (CString::new(from.as_os_str().as_bytes()), CString::new(to.as_os_str().as_bytes())) else {
+        return Some(Err(io::Error::from(io::ErrorKind::InvalidInput)));
+    };
+    #[cfg(target_os = "linux")]
+    let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    Some(if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rename_no_replace(_from: &Path, _to: &Path) -> Option<io::Result<()>> {
+    None
 }
 
 /// Makes a link from `link` to the folder `target`, for tests of loops: a symbolic link where

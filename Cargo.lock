@@ -3777,6 +3777,7 @@ dependencies = [
  "flate2",
  "image",
  "keyring",
+ "libc",
  "muda",
  "notify",
  "objc2 0.6.5",

@@ -2564,6 +2564,9 @@ fn copy_inside(source: &Path, target: &Path, run: &mut Run, made: &mut bool) -> 
         if let Some(error) = first_error {
             return Err(error);
         }
+    } else if !meta.is_file() {
+        // A pipe, socket or device: reading one can wait for ever, and its contents aren't a file's.
+        return Err(format!("\"{}\" is a special system file (a pipe or device), which can't be copied.", label.to_string_lossy()));
     } else {
         copy_file(source, target, meta.len(), run)?;
         *made = true;
@@ -2839,6 +2842,20 @@ mod tests {
         assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
         assert_eq!(fs::read_to_string(sandbox.0.join("dest/source/their.txt")).unwrap(), "theirs");
         // (A folder the copy made itself is still taken away: see the stopped-copy test.)
+    }
+
+    /// A pipe inside a folder would make the copy wait for ever; it's refused instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_refused_rather_than_waited_on() {
+        use std::os::unix::ffi::OsStrExt;
+        let sandbox = Sandbox::new("pipe");
+        sandbox.file("folder/plain.txt", "x");
+        let pipe = std::ffi::CString::new(sandbox.0.join("folder/pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let why = with_run(|run| copy_tree(&sandbox.0.join("folder"), &sandbox.0.join("copy"), run)).unwrap_err();
+        assert!(why.contains("special system file"), "{why}");
+        assert!(!sandbox.0.join("copy").exists());
     }
 
     /// A read-only file can still be made sure of on the disk (as a move between drives does),

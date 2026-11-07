@@ -104,18 +104,25 @@ fn catalogs() -> &'static Catalogs {
     CATALOGS.get_or_init(Default::default)
 }
 
+const MOST_CATALOGS: usize = 8;
+
 /// The archive's table of contents, read once while the file is unchanged.
 fn catalog(archive: &Path) -> Result<Arc<Catalog>, String> {
     let meta = fs::metadata(archive).map_err(|e| describe_error(&e))?;
     let stamp = (meta.modified().unwrap_or(UNIX_EPOCH), meta.len());
-    if let Some((time, size, catalog)) = catalogs().lock().unwrap().get(archive) {
+    if let Some((time, size, catalog)) = catalogs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(archive) {
         if (*time, *size) == stamp {
             return Ok(catalog.clone());
         }
     }
     let items = if is_zip(archive) { read_zip(archive)? } else { read_tar(archive)? };
     let catalog = Arc::new(Catalog { items });
-    catalogs().lock().unwrap().insert(archive.to_path_buf(), (stamp.0, stamp.1, catalog.clone()));
+    let mut kept = catalogs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Only the last few archives looked at are kept: a big one's contents can take many megabytes.
+    if kept.len() >= MOST_CATALOGS {
+        kept.clear();
+    }
+    kept.insert(archive.to_path_buf(), (stamp.0, stamp.1, catalog.clone()));
     Ok(catalog)
 }
 

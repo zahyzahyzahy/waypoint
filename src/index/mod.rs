@@ -153,7 +153,14 @@ impl IndexService {
         let retired = Arc::new(AtomicBool::new(false));
         let thread_retired = retired.clone();
         let spawned = std::thread::Builder::new().name("waypoint-index".into()).spawn(move || {
-            run(thread_data, thread_status, inbox, config, file, paused, &thread_retired);
+            let status = thread_status.clone();
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(thread_data, thread_status, inbox, config, file, paused, &thread_retired)));
+            if ran.is_err() {
+                // Searches keep answering from what it had; it's said that it no longer follows changes.
+                let mut status = status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                status.watching = false;
+                status.note = Some("The index stopped after a problem and no longer follows changes. Searches still use what it has. Turn it off and on again to restart it.".into());
+            }
             let _ = done.send(());
         });
         if spawned.is_err() {
