@@ -751,33 +751,41 @@ fn comparable(path: &Path) -> PathBuf {
     }
 }
 
-/// Renames in two steps through temporary names, so that swapping `a` and `b` works.
-/// If a step fails, everything already renamed goes back.
+/// Renames in two steps through temporary names, so that swapping `a` and `b` works. Each step is
+/// a move that the disk itself refuses if the name is taken, so nothing is ever replaced, even on a
+/// disk that ignores case where the plan's own check couldn't tell (a USB stick on Linux, say).
+/// If a step fails, everything already renamed goes back. The temporary names keep the original
+/// name and are Waypoint's own leftover names, so a rename cut off by a crash can be found and put
+/// back with "Clean up unfinished copies".
 pub fn run_batch(plan: &[(PathBuf, String)]) -> Result<usize, String> {
+    use crate::fsguard::place_new;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64 % 1_000_000_000_000) ^ u64::from(std::process::id());
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.len());
-    let undo = |staged: &[(PathBuf, PathBuf)]| {
-        for (from, to) in staged {
-            let _ = fs::rename(to, from);
+    // Puts things back; says which couldn't be, so nothing is lost without a word.
+    let put_back = |moves: &[(PathBuf, PathBuf)], why: String| -> String {
+        let stuck: Vec<String> = moves.iter().rev().filter(|(back, now)| place_new(now, back).is_err()).map(|(_, now)| now.display().to_string()).collect();
+        if stuck.is_empty() {
+            why
+        } else {
+            format!("{why} Some couldn't be given their old names back and are still called: {}", stuck.join(", "))
         }
     };
     for (index, (from, _)) in plan.iter().enumerate() {
         let parent = from.parent().ok_or("This can't be renamed.")?;
-        let temporary = parent.join(format!(".waypoint-renaming-{}-{index}", std::process::id()));
-        if let Err(error) = fs::rename(from, &temporary) {
-            undo(&staged);
-            return Err(describe_error(&error));
+        let name = from.file_name().unwrap_or_default().to_string_lossy();
+        let temporary = parent.join(format!(".{name}.{}.waypoint-renaming", stamp.wrapping_add(index as u64)));
+        if let Err(error) = place_new(from, &temporary) {
+            return Err(put_back(&staged, describe_error(&error)));
         }
         staged.push((from.clone(), temporary));
     }
     let mut placed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.len());
     for ((from, name), (_, temporary)) in plan.iter().zip(&staged) {
         let target = from.parent().unwrap_or(Path::new("")).join(name);
-        if let Err(error) = fs::rename(temporary, &target) {
-            for (temp, final_path) in &placed {
-                let _ = fs::rename(final_path, temp);
-            }
-            undo(&staged);
-            return Err(describe_error(&error));
+        if let Err(error) = place_new(temporary, &target) {
+            let why = if error.kind() == std::io::ErrorKind::AlreadyExists { format!("\"{name}\" already exists.") } else { describe_error(&error) };
+            let why = put_back(&placed, why);
+            return Err(put_back(&staged, why));
         }
         placed.push((temporary.clone(), target));
     }
@@ -936,6 +944,34 @@ mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file that appears under one of the new names after the plan was checked is never
+    /// replaced: the batch stops and everything goes back.
+    #[test]
+    fn a_batch_never_replaces_what_appeared_meanwhile() {
+        let dir = sandbox("appeared");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        fs::write(dir.join("y.txt"), "someone else's").unwrap();
+        let plan = vec![(a.clone(), "x.txt".to_owned()), (b.clone(), "y.txt".to_owned())];
+        let why = run_batch(&plan).unwrap_err();
+        assert!(why.contains("y.txt"), "{why}");
+        assert_eq!(fs::read_to_string(dir.join("y.txt")).unwrap(), "someone else's");
+        assert_eq!((fs::read_to_string(&a).unwrap(), fs::read_to_string(&b).unwrap()), ("a".into(), "b".into()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "no temporary names are left");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The temporary names of a rename cut off by a crash are found by the leftover clean-up and
+    /// give back the original name.
+    #[test]
+    fn a_cut_off_rename_leaves_findable_names() {
+        let name = ".report.pdf.123456789.waypoint-renaming";
+        assert!(crate::fsops::is_leftover_name(name));
+        assert_eq!(crate::fsops::leftover_original_name(name), "report.pdf");
     }
 
     #[test]
