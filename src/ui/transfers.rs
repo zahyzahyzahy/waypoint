@@ -219,6 +219,84 @@ fn speed(ctx: &egui::Context, id: u64, done: u64, paused: bool) -> Option<f64> {
     (rate > 1.0).then_some(rate)
 }
 
+/// The running job's progress beyond its bytes, read from the worker.
+struct Live {
+    files_done: u64,
+    files_total: u64,
+    file_done: u64,
+    file_total: u64,
+    skipped: u64,
+    errors: u64,
+    doing: String,
+}
+
+/// Speeds over the last minute, one a second, for the graph.
+fn speed_history(ctx: &egui::Context, id: u64, rate: Option<f64>) -> Vec<f32> {
+    let key = gid(("transfer-speeds", id));
+    let now = ctx.input(|i| i.time);
+    let (mut at, mut samples) = ctx.data(|d| d.get_temp::<(f64, Vec<f32>)>(key)).unwrap_or((now - 1.0, Vec::new()));
+    if now - at >= 1.0 {
+        samples.push(rate.unwrap_or(0.0) as f32);
+        if samples.len() > 60 {
+            samples.remove(0);
+        }
+        at = now;
+        ctx.data_mut(|d| d.insert_temp(key, (at, samples.clone())));
+    }
+    samples
+}
+
+/// Where it's from and going, the file now, how many files, what was skipped or failed, the
+/// bytes and the speed over the last minute.
+#[allow(clippy::too_many_arguments)]
+fn details(ui: &mut Ui, row: &Row, live: &Live, label: &str, rate: Option<f64>, done: u64, total: u64, paused: bool, p: crate::theme::Palette) {
+    let small = |text: String| RichText::new(text).size(12.0).color(p.dim);
+    let from = match (row.sources.first(), row.source_count) {
+        (Some(first), 1) => shown(first),
+        (Some(first), count) => format!("{} and {} more", shown(first), count - 1),
+        (None, _) => String::new(),
+    };
+    if let Some(dest) = &row.dest {
+        ui.add(egui::Label::new(small(format!("From {from} to {}", dest.display()))).truncate());
+    }
+    // The file now, with its own bar when it's big enough to take a while.
+    let verb = if live.doing.is_empty() { "Copying" } else { live.doing.as_str() };
+    if live.file_total > 8 << 20 {
+        let fraction = (live.file_done as f32 / live.file_total as f32).clamp(0.0, 1.0);
+        ui.add(ProgressBar::new(fraction).text(format!("{verb} {label}: {} of {}", fsops::format_size(live.file_done.min(live.file_total)), fsops::format_size(live.file_total))).desired_height(12.0));
+    } else if !label.is_empty() {
+        ui.add(egui::Label::new(small(format!("{verb} {label}"))).truncate());
+    }
+    let mut parts = Vec::new();
+    if live.files_total > 0 {
+        parts.push(format!("{} of {} files", fsops::format_count(live.files_done), fsops::format_count(live.files_total)));
+    }
+    parts.push(format!("{} left", fsops::format_size(total.saturating_sub(done))));
+    if live.skipped > 0 {
+        parts.push(format!("{} skipped (name taken)", live.skipped));
+    }
+    if live.errors > 0 {
+        parts.push(format!("{} {}", live.errors, if live.errors == 1 { "problem so far" } else { "problems so far" }));
+    }
+    if paused {
+        parts.push("paused".to_owned());
+    }
+    ui.label(small(parts.join(" · ")));
+    // The last minute's speed, drawn small.
+    let samples = speed_history(ui.ctx(), row.id, rate);
+    if samples.len() >= 2 {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, p.border.gamma_multiply(0.25));
+        let most = samples.iter().copied().fold(1.0_f32, f32::max);
+        let step = rect.width() / 59.0;
+        let offset = (60 - samples.len()) as f32 * step;
+        let points: Vec<egui::Pos2> = samples.iter().enumerate().map(|(at, value)| egui::pos2(rect.left() + offset + at as f32 * step, rect.bottom() - 2.0 - (value / most) * (rect.height() - 6.0))).collect();
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, p.accent)));
+        painter.text(rect.right_top() + egui::vec2(-4.0, 2.0), egui::Align2::RIGHT_TOP, format!("top {}/s", fsops::format_size(most as u64)), egui::FontId::proportional(10.5), p.faint);
+    }
+}
+
 fn time_left(seconds: f64) -> String {
     match seconds {
         s if s < 60.0 => format!("about {} s left", s.ceil().max(1.0) as u64),
@@ -271,6 +349,8 @@ struct Asked {
     undo: Option<u64>,
     leftovers: Option<PathBuf>,
     clear: bool,
+    /// A waiting job to move: its id, earlier or not, to the front or not.
+    reorder: Option<(u64, bool, bool)>,
 }
 
 fn contents(app: &mut App, ui: &mut Ui) {
@@ -278,9 +358,10 @@ fn contents(app: &mut App, ui: &mut Ui) {
     let sh = &mut app.sh;
     let view = &mut sh.history_view;
     let worker = &sh.worker;
-    let (done, total, label) = {
+    let (done, total, label, live) = {
         let state = worker.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (state.done, state.total, state.label.clone())
+        let live = Live { files_done: state.files_done, files_total: state.files_total, file_done: state.file_done, file_total: state.file_total, skipped: state.skipped, errors: state.errors, doing: state.doing.clone() };
+        (state.done, state.total, state.label.clone(), live)
     };
     let paused = worker.is_paused();
     let running_id = worker.running_id.load(Ordering::Relaxed);
@@ -346,12 +427,18 @@ fn contents(app: &mut App, ui: &mut Ui) {
                     let fraction = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
                     let mut text = format!("{} of {}", amount(row.kind, done), amount(row.kind, total));
                     let moves_bytes = matches!(row.kind, JobKind::Copy | JobKind::Move | JobKind::Duplicate | JobKind::Sync);
-                    if let Some(rate) = speed(ui.ctx(), row.id, done, paused).filter(|_| moves_bytes) {
+                    let rate = speed(ui.ctx(), row.id, done, paused).filter(|_| moves_bytes);
+                    if let Some(rate) = rate {
                         text.push_str(&format!(", {}/s, {}", fsops::format_size(rate as u64), time_left(total.saturating_sub(done) as f64 / rate)));
                     }
                     ui.add(ProgressBar::new(fraction).text(text).desired_height(16.0));
+                    if moves_bytes {
+                        details(ui, row, &live, &label, rate, done, total, paused, p);
+                    }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&label).size(12.0).color(p.dim));
+                        if !moves_bytes {
+                            ui.label(RichText::new(&label).size(12.0).color(p.dim));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Stop").on_hover_text("Stops it. Nothing is left half-copied, and what's left can be retried").clicked() {
                                 asked.stop = Some(row.id);
@@ -369,6 +456,17 @@ fn contents(app: &mut App, ui: &mut Ui) {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Stop").clicked() {
                                 asked.stop = Some(row.id);
+                            }
+                            if row.state == TransferState::Queued {
+                                if ui.small_button("Run next").on_hover_text("Moves it to the front of the queue").clicked() {
+                                    asked.reorder = Some((row.id, true, true));
+                                }
+                                if ui.small_button("↓").on_hover_text("Later").clicked() {
+                                    asked.reorder = Some((row.id, false, false));
+                                }
+                                if ui.small_button("↑").on_hover_text("Earlier").clicked() {
+                                    asked.reorder = Some((row.id, true, false));
+                                }
                             }
                         });
                     });
@@ -394,7 +492,7 @@ fn contents(app: &mut App, ui: &mut Ui) {
             }
         } else {
             let tip = "Forgets finished jobs, after asking. Files aren't touched";
-            if ui.add_enabled(finished > 0, Button::new("Clear history…")).on_hover_text(tip).clicked() {
+            if ui.add_enabled(finished > 0, Button::new("Clear historyâ¦")).on_hover_text(tip).clicked() {
                 view.confirm_clear = true;
             }
             let kept = if worker.keeps_history() {
@@ -411,6 +509,9 @@ fn contents(app: &mut App, ui: &mut Ui) {
     }
     if let Some(on) = asked.pause {
         worker.set_paused(on);
+    }
+    if let Some((id, earlier, to_front)) = asked.reorder {
+        worker.move_waiting(id, earlier, to_front);
     }
     // A refused retry or undo keeps its reason on the row, so there's nothing more to say here.
     if let Some(id) = asked.retry {

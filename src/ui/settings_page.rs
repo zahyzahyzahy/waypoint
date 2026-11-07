@@ -21,6 +21,7 @@ pub enum Page {
     Sidebar,
     Files,
     Pictures,
+    Copying,
     Menu,
     Mouse,
     Panels,
@@ -37,6 +38,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Sidebar, "Sidebar"),
     (Page::Files, "Files and folders"),
     (Page::Pictures, "Resizing pictures"),
+    (Page::Copying, "Copying and moving"),
     (Page::Menu, "Right-click menu"),
     (Page::Mouse, "Mouse and keyboard"),
     (Page::Panels, "Panels and startup"),
@@ -339,6 +341,16 @@ fn pictures_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
             s.resize_presets = crate::resize::standard_presets();
         }
     });
+}
+
+fn copying_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
+    let s = &mut app.sh.settings;
+    heading(ui, "Copying and moving", cx.accent);
+    ui.label(RichText::new("Copies never replace anything unless you choose so below, and a file only takes its name once it's whole. Everything copied, moved or deleted is listed in Transfers.").size(11.5).color(cx.dim));
+    cx.choice(ui, "When the name is taken where it's going", "Replacing only ever replaces an older file, and the older one goes to the trash. Folders are never merged: they're kept both.", &mut s.on_conflict, &[(crate::fsops::Conflict::KeepBoth, crate::fsops::Conflict::KeepBoth.label()), (crate::fsops::Conflict::Skip, crate::fsops::Conflict::Skip.label()), (crate::fsops::Conflict::ReplaceOlder, crate::fsops::Conflict::ReplaceOlder.label())]);
+    cx.toggle(ui, "Check each copy against its original", "Reads every copied file back and compares it byte for byte before it counts as copied. Slower, but a copy that doesn't match is never kept.", &mut s.verify_copies);
+    row(ui, cx.query, "Speed limit", "Megabytes a second copies on this computer may use, so other work stays quick. 0 is as fast as possible.", cx.dim, |ui| ui.add(egui::DragValue::new(&mut s.copy_speed_limit).range(0.0..=10_000.0).speed(1.0).suffix(" MB/s")).changed());
+    cx.toggle(ui, "Show Transfers for long jobs", "Opens the Transfers window by itself when a job has been running a couple of seconds. Quick ones never show it.", &mut s.show_long_transfers);
 }
 
 /// One kind of menu: everything it's known to hold, each with a switch.
@@ -768,6 +780,7 @@ fn draw_page(page: Page, app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut Settin
         Page::Sidebar => sidebar_page(app, ui, cx),
         Page::Files => files_page(app, ui, cx, fx),
         Page::Pictures => pictures_page(app, ui, cx),
+        Page::Copying => copying_page(app, ui, cx),
         Page::Menu => menu_page(app, ui, cx),
         Page::Mouse => mouse_page(app, ui, cx),
         Page::Panels => panels_page(app, ui, cx),

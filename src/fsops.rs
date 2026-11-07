@@ -1279,12 +1279,57 @@ impl Job {
     }
 }
 
+/// What happens when a copy or move meets a name that's already taken where it's going.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Conflict {
+    /// Both are kept: the new one gets a copy name. Nothing is ever lost.
+    #[default]
+    KeepBoth,
+    /// The one there stays, and this one isn't copied.
+    Skip,
+    /// A file there that's older is replaced, and goes to the trash (never deleted); a newer or
+    /// equally old one stays. Folders are kept both, as merging them isn't done.
+    ReplaceOlder,
+}
+
+impl Conflict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Conflict::KeepBoth => "Keep both (the new one gets a copy name)",
+            Conflict::Skip => "Skip it (keep what's there)",
+            Conflict::ReplaceOlder => "Replace it if it's older (it goes to the trash)",
+        }
+    }
+}
+
+/// How copies are made, from the settings.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct TransferOptions {
+    /// Each copied file is read back and compared with its original before it takes its name.
+    pub verify: bool,
+    pub conflict: Conflict,
+    /// Bytes a second, 0 for as fast as possible.
+    pub limit: u64,
+}
+
 #[derive(Default)]
 pub struct Progress {
     pub label: String,
     pub done: u64,
     pub total: u64,
     pub running: bool,
+    /// Files finished, and how many there are in all (0 when not counted).
+    pub files_done: u64,
+    pub files_total: u64,
+    /// The file being copied now: its bytes so far and its size.
+    pub file_done: u64,
+    pub file_total: u64,
+    /// Items left as they were because their name was taken (see `Conflict::Skip`).
+    pub skipped: u64,
+    /// Problems so far in the running job.
+    pub errors: u64,
+    /// What's being done now, such as "Checking" while a copy is compared with its original.
+    pub doing: String,
     /// Every job that's ended since this was last looked at, oldest first.
     pub finished: Vec<JobResult>,
 }
@@ -1476,9 +1521,15 @@ fn keep(journal: &Journal, list: &[Transfer]) {
     }
 }
 
+/// Jobs waiting their turn, and a signal for when one is added.
+type Waiting = (Mutex<VecDeque<(u64, Job)>>, Condvar);
+
 /// Runs jobs one after another on its own thread, keeping a list of them for the transfer window.
 pub struct Worker {
-    tx: Sender<(u64, Job)>,
+    /// Jobs waiting their turn, in the order they'll run; the order can be changed while they wait.
+    waiting: Arc<Waiting>,
+    /// How copies are made: checked against their originals, what happens to a taken name, how fast.
+    pub options: Arc<Mutex<TransferOptions>>,
     pub progress: Arc<Mutex<Progress>>,
     /// Stops the job that's running.
     pub cancel: Arc<AtomicBool>,
@@ -1525,7 +1576,9 @@ impl Worker {
     }
 
     fn start(ctx: egui::Context, journal: Journal, list: Vec<Transfer>) -> Worker {
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, Job)>();
+        let waiting: Arc<Waiting> = Arc::default();
+        let options: Arc<Mutex<TransferOptions>> = Arc::default();
+        let (queue, chosen) = (waiting.clone(), options.clone());
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -1541,7 +1594,17 @@ impl Worker {
             }
         };
         std::thread::spawn(move || {
-            while let Ok((id, mut job)) = rx.recv() {
+            loop {
+                let (id, mut job) = {
+                    let (lock, ready) = &*queue;
+                    let mut waiting = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    loop {
+                        if let Some(next) = waiting.pop_front() {
+                            break next;
+                        }
+                        waiting = ready.wait(waiting).unwrap_or_else(PoisonError::into_inner);
+                    }
+                };
                 // A retry is checked here rather than when it's asked for, as looking at what it
                 // works on can take a long while on a drive or share that has gone.
                 let mut left_alone = Vec::new();
@@ -1628,7 +1691,8 @@ impl Worker {
                 // A job that fails on something it can't handle (a bug) is reported as failed, and the
                 // list goes on: later jobs never wait behind it for ever. It isn't offered again, since
                 // what it got to is unknown.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&job, &shared, &stop, &hold, &ctx)));
+                let options = *chosen.lock().unwrap_or_else(PoisonError::into_inner);
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&job, &shared, &stop, &hold, &ctx, options)));
                 let mut result = ran.unwrap_or_else(|_| JobResult {
                     id,
                     message: "Something went wrong part way through, so it was stopped. Check what it had got to before trying again.".into(),
@@ -1700,7 +1764,7 @@ impl Worker {
                 ctx.request_repaint();
             }
         });
-        Worker { tx, progress, cancel, paused, transfers, running_id, next_id: AtomicU64::new(next_id), journal, history_note: None }
+        Worker { waiting, options, progress, cancel, paused, transfers, running_id, next_id: AtomicU64::new(next_id), journal, history_note: None }
     }
 
     pub fn submit(&self, job: Job) {
@@ -1722,7 +1786,9 @@ impl Worker {
             keep(&self.journal, &list);
         }
         self.progress.lock().unwrap_or_else(PoisonError::into_inner).running = true;
-        let _ = self.tx.send((id, job));
+        let (lock, ready) = &*self.waiting;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).push_back((id, job));
+        ready.notify_one();
         id
     }
 
@@ -1767,6 +1833,39 @@ impl Worker {
         } else if let Some(transfer) = self.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter_mut().find(|transfer| transfer.id == id && transfer.state == TransferState::Queued) {
             transfer.stop_before_start = true;
         }
+    }
+
+    /// Moves a waiting job one place earlier or later in the queue (or to the front, with `to_front`).
+    /// The transfer list follows, so it shows the order they'll run in. Gives back whether it moved.
+    pub fn move_waiting(&self, id: u64, earlier: bool, to_front: bool) -> bool {
+        let (lock, _) = &*self.waiting;
+        let mut waiting = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = waiting.iter().position(|(waiting_id, _)| *waiting_id == id) else { return false };
+        let to = match (earlier, to_front) {
+            (_, true) => 0,
+            (true, false) if at > 0 => at - 1,
+            (false, false) if at + 1 < waiting.len() => at + 1,
+            _ => return false,
+        };
+        if to == at {
+            return false;
+        }
+        let job = waiting.remove(at).expect("found above");
+        waiting.insert(to, job);
+        let order: Vec<u64> = waiting.iter().map(|(id, _)| *id).collect();
+        drop(waiting);
+        // The list's waiting entries take the same order, in the places waiting entries had.
+        let mut list = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots: Vec<usize> = list.iter().enumerate().filter(|(_, transfer)| order.contains(&transfer.id)).map(|(at, _)| at).collect();
+        let mut queued: Vec<Transfer> = Vec::with_capacity(slots.len());
+        for &slot in slots.iter().rev() {
+            queued.push(list.remove(slot));
+        }
+        queued.sort_by_key(|transfer| order.iter().position(|id| *id == transfer.id).unwrap_or(usize::MAX));
+        for (slot, transfer) in slots.into_iter().zip(queued) {
+            list.insert(slot, transfer);
+        }
+        true
     }
 
     /// Runs again what a failed, stopped or interrupted job didn't finish, leaving out anything
@@ -1859,9 +1958,57 @@ struct Run<'a> {
     done: u64,
     /// Each copied file is flushed to the disk before it counts, as a move removes the original after.
     durable: bool,
+    options: TransferOptions,
+    files_done: u64,
+    file_done: u64,
+    file_total: u64,
+    skipped: u64,
+    errors: u64,
+    doing: &'static str,
+    /// Since when bytes have been counted against the speed limit, and how many.
+    limit_from: Instant,
+    limited: u64,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(shared: &'a Mutex<Progress>, stop: &'a AtomicBool, paused: &'a AtomicBool, ctx: &'a egui::Context, durable: bool, options: TransferOptions) -> Run<'a> {
+        Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable, options, files_done: 0, file_done: 0, file_total: 0, skipped: 0, errors: 0, doing: "", limit_from: Instant::now(), limited: 0 }
+    }
+
+    /// A file starts: its progress begins at nothing.
+    fn begin_file(&mut self, size: u64) {
+        self.file_done = 0;
+        self.file_total = size;
+    }
+
+    /// A file is finished.
+    fn end_file(&mut self) {
+        self.files_done += 1;
+        self.file_done = self.file_total;
+    }
+
+    /// Waits as long as the speed limit asks, in short steps so Stop is heard.
+    fn keep_to_limit(&mut self, amount: u64) {
+        let limit = self.options.limit;
+        if limit == 0 {
+            return;
+        }
+        self.limited += amount;
+        loop {
+            let due = Duration::from_secs_f64(self.limited as f64 / limit as f64);
+            let elapsed = self.limit_from.elapsed();
+            if elapsed >= due || self.stop.load(AtomicOrdering::Relaxed) {
+                break;
+            }
+            std::thread::sleep((due - elapsed).min(Duration::from_millis(100)));
+        }
+        // Counted afresh now and then, so a pause doesn't turn into a burst afterwards.
+        if self.limit_from.elapsed() > Duration::from_secs(10) {
+            self.limit_from = Instant::now();
+            self.limited = 0;
+        }
+    }
+
     /// Also where a paused job waits.
     fn stopped(&self) -> bool {
         while self.paused.load(AtomicOrdering::Relaxed) && !self.stop.load(AtomicOrdering::Relaxed) {
@@ -1872,10 +2019,18 @@ impl Run<'_> {
 
     fn advance(&mut self, amount: u64, label: &OsStr) {
         self.done += amount;
+        self.file_done += amount;
+        self.keep_to_limit(amount);
         if self.last_update.elapsed() >= Duration::from_millis(50) {
             let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.done = self.done;
             state.label = label.to_string_lossy().into_owned();
+            state.files_done = self.files_done;
+            state.file_done = self.file_done;
+            state.file_total = self.file_total;
+            state.skipped = self.skipped;
+            state.errors = self.errors;
+            state.doing = self.doing.to_owned();
             drop(state);
             self.ctx.request_repaint();
             self.last_update = Instant::now();
@@ -1883,13 +2038,12 @@ impl Run<'_> {
     }
 }
 
-fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &AtomicBool, ctx: &egui::Context) -> JobResult {
+fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &AtomicBool, ctx: &egui::Context, options: TransferOptions) -> JobResult {
     {
         let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
         state.running = true;
-        state.done = 0;
-        state.total = 0;
-        state.label = "Getting ready…".into();
+        let finished = std::mem::take(&mut state.finished);
+        *state = Progress { running: true, label: "Getting ready…".into(), finished, ..Progress::default() };
     }
     ctx.request_repaint();
     let total = match job.kind {
@@ -1908,8 +2062,13 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             })
             .sum(),
     };
-    shared.lock().unwrap_or_else(PoisonError::into_inner).total = total;
-    let mut run = Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable: matches!(job.kind, JobKind::Move | JobKind::Undo | JobKind::Sync) };
+    let files_total = if matches!(job.kind, JobKind::Copy | JobKind::Move | JobKind::Duplicate) { job.sources.iter().map(|source| count_files(source, stop)).sum() } else { 0 };
+    {
+        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        state.total = total;
+        state.files_total = files_total;
+    }
+    let mut run = Run::new(shared, stop, paused, ctx, matches!(job.kind, JobKind::Move | JobKind::Undo | JobKind::Sync), options);
     let mut left = Vec::new();
     let mut tried = Vec::new();
     let mut left_steps = Vec::new();
@@ -2027,7 +2186,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 let dest = source.parent().unwrap_or(Path::new("."));
                 crate::archive::extract(source, "", dest, run.stop, &mut |bytes| { run.advance(bytes, &label); !run.stopped() }).map(|target| created.push(target))
             }
-            (JobKind::Copy, Some(dest)) => copy_into(source, dest, wanted.get(source.as_path()).copied(), &mut run).map(|target| created.push(target)),
+            (JobKind::Copy, Some(dest)) => copy_into(source, dest, wanted.get(source.as_path()).copied(), &mut run).map(|target| created.extend(target)),
             (JobKind::Move, Some(dest)) => move_into(source, dest, wanted.get(source.as_path()).copied(), &mut run).map(|target| match (target, source.parent()) {
                 // Kept its name: it goes back into the folder it came from.
                 (Some(target), Some(parent)) if job.names.is_empty() && target.file_name() == source.file_name() => moved.push((target, parent.to_path_buf())),
@@ -2039,7 +2198,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             (JobKind::Trash, _) => trash_one(source, &mut run),
             (JobKind::Delete, _) => delete_one(source, &mut run),
             (JobKind::Duplicate, _) => match source.parent() {
-                Some(parent) => copy_into(source, parent, None, &mut run).map(|target| created.push(target)),
+                Some(parent) => copy_into(source, parent, None, &mut run).map(|target| created.extend(target)),
                 None => Err("This can't be duplicated.".to_owned()),
             },
             (JobKind::Link, Some(dest)) => {
@@ -2076,6 +2235,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             }
             Err(message) => {
                 errors += 1;
+                run.errors += 1;
                 left.push(source.clone());
                 tried.push(source.clone());
                 let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
@@ -2350,6 +2510,32 @@ fn plural(count: usize) -> &'static str {
     }
 }
 
+/// How many files (not folders) are below a path, for "3 of 120 files". Stops counting at a million.
+fn count_files(path: &Path, stop: &AtomicBool) -> u64 {
+    if crate::remote::is_remote(path) {
+        return 0;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return 1;
+    }
+    let mut count = 0;
+    let mut waiting = vec![path.to_path_buf()];
+    while let Some(dir) = waiting.pop() {
+        let Ok(read) = fs::read_dir(&dir) else { continue };
+        for item in read.flatten() {
+            if stop.load(AtomicOrdering::Relaxed) || count > 1_000_000 {
+                return count;
+            }
+            match item.file_type() {
+                Ok(kind) if kind.is_dir() => waiting.push(item.path()),
+                _ => count += 1,
+            }
+        }
+    }
+    count
+}
+
 /// Total bytes below a path, plus one per item so that empty files still move the progress bar.
 fn measure(path: &Path, stop: &AtomicBool) -> u64 {
     if crate::remote::is_remote(path) {
@@ -2393,16 +2579,95 @@ pub(crate) fn checked_name(wanted: &str) -> Result<&OsStr, String> {
     }
 }
 
-fn copy_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run) -> Result<PathBuf, String> {
+/// Where an item goes in `dest_dir` under `name`, by the conflict choice: its own name or a copy
+/// name, or nowhere (skipped), or over an older file of the same name.
+enum Landing {
+    At(PathBuf),
+    Skip,
+    ReplaceOlder(PathBuf),
+}
+
+fn landing(source: &Path, dest_dir: &Path, name: &OsStr, is_dir: bool, run: &Run) -> Landing {
+    let plain = dest_dir.join(name);
+    let Ok(there) = fs::symlink_metadata(&plain) else { return Landing::At(plain) };
+    match run.options.conflict {
+        Conflict::KeepBoth => Landing::At(copy_path(dest_dir, name, is_dir)),
+        Conflict::Skip => Landing::Skip,
+        // Only a file over an older file; folders aren't merged, so they're kept both.
+        Conflict::ReplaceOlder if !is_dir && there.is_file() => {
+            let newer = fs::metadata(source).and_then(|meta| meta.modified()).ok().zip(there.modified().ok()).is_some_and(|(mine, theirs)| mine > theirs);
+            if newer {
+                Landing::ReplaceOlder(plain)
+            } else {
+                Landing::Skip
+            }
+        }
+        Conflict::ReplaceOlder => Landing::At(copy_path(dest_dir, name, is_dir)),
+    }
+}
+
+/// Sends something to the trash. The self-checks use a folder of their own instead, so they never
+/// put anything in the real Recycle Bin.
+fn to_trash(path: &Path) -> Result<(), String> {
+    #[cfg(not(test))]
+    {
+        trash::delete(path).map_err(|e| e.to_string())
+    }
+    #[cfg(test)]
+    {
+        let bin = std::env::temp_dir().join(format!("waypoint-test-bin-{}", std::process::id()));
+        fs::create_dir_all(&bin).map_err(|e| describe_error(&e))?;
+        let name = path.file_name().unwrap_or_default();
+        crate::fsguard::place_new(path, &unique_path(&bin, name)).map_err(|e| describe_error(&e))
+    }
+}
+
+/// Puts `staged` (a finished copy) in the place of `older`, which goes to the trash first. Never
+/// deletes: where there's no trash, nothing is replaced and the copy is taken away again.
+fn replace_with(staged: &Path, older: &Path) -> Result<(), String> {
+    if !crate::fsextra::has_recycle_bin(older) {
+        remove_unfinished(staged);
+        return Err("There's no Recycle Bin on that drive, so the older one wasn't replaced (it would have been deleted for good).".into());
+    }
+    if let Err(error) = to_trash(older) {
+        remove_unfinished(staged);
+        return Err(format!("The older one couldn't be moved to the trash, so it was left as it was: {error}"));
+    }
+    crate::fsguard::place_new(staged, older).map_err(|e| format!("{} The new copy is kept as {}.", describe_error(&e), staged.display()))
+}
+
+fn skip(source: &Path, name: &OsStr, run: &mut Run) {
+    run.skipped += 1;
+    let size = measure(source, run.stop);
+    run.advance(size, name);
+}
+
+/// Copies an item into `dest_dir`. Gives back where it went, or nothing if it was skipped or
+/// replaced an older one (a replacement isn't undone by removing it: the old one is in the trash).
+fn copy_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run) -> Result<Option<PathBuf>, String> {
     check_not_inside_itself(source, dest_dir)?;
     let name = match wanted {
         Some(wanted) => checked_name(wanted)?,
         None => source.file_name().ok_or("This can't be copied.")?,
     };
     let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
-    let target = copy_path(dest_dir, name, is_dir);
-    copy_tree(source, &target, run)?;
-    Ok(target)
+    match landing(source, dest_dir, name, is_dir, run) {
+        Landing::At(target) => {
+            copy_tree(source, &target, run)?;
+            Ok(Some(target))
+        }
+        Landing::Skip => {
+            skip(source, name, run);
+            Ok(None)
+        }
+        Landing::ReplaceOlder(older) => {
+            let staged = unique_path(dest_dir, OsStr::new(&format!(".{}.waypoint-sync", name.to_string_lossy())));
+            let _active = Active::new(&staged);
+            copy_tree(source, &staged, run)?;
+            replace_with(&staged, &older)?;
+            Ok(None)
+        }
+    }
 }
 
 /// after a copy fails or is stopped, nothing half-copied is left behind. The original is untouched,
@@ -2524,6 +2789,7 @@ fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<()
     let partial = partial_path(target);
     let _active = Active::new(&partial);
     let label = source.file_name().unwrap_or_default();
+    run.begin_file(len);
     let piecewise = len >= PIECEWISE_COPY_BYTES;
     let written = if piecewise {
         copy_in_pieces(source, &partial, run, label)
@@ -2532,6 +2798,7 @@ fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<()
     };
     let outcome = written
         .and_then(|()| if run.durable { flush_to_disk(&partial) } else { Ok(()) })
+        .and_then(|()| if run.options.verify { verify_copy(source, &partial, run) } else { Ok(()) })
         .and_then(|()| if run.stopped() { Err(STOPPED.to_owned()) } else { Ok(()) })
         .and_then(|()| crate::fsguard::place_new(&partial, target).map_err(|e| describe_error(&e)));
     if outcome.is_err() {
@@ -2539,7 +2806,39 @@ fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<()
     }
     outcome?;
     run.advance(if piecewise { 1 } else { len + 1 }, label);
+    run.end_file();
     Ok(())
+}
+
+/// Reads the copy back and compares it with its original, byte for byte, before it takes its
+/// name. A difference means it's taken away and the file counts as failed.
+fn verify_copy(source: &Path, copy: &Path, run: &mut Run) -> Result<(), String> {
+    use std::io::Read;
+    run.doing = "Checking";
+    let result = (|| -> Result<bool, String> {
+        let open = |path: &Path| fs::File::open(path).map(io::BufReader::new).map_err(|e| describe_error(&e));
+        let (mut a, mut b) = (open(source)?, open(copy)?);
+        let (mut piece_a, mut piece_b) = (vec![0u8; COPY_PIECE], vec![0u8; COPY_PIECE]);
+        loop {
+            if run.stopped() {
+                return Err(STOPPED.to_owned());
+            }
+            let read = a.read(&mut piece_a).map_err(|e| describe_error(&e))?;
+            if read == 0 {
+                return Ok(b.read(&mut piece_b[..1]).map_err(|e| describe_error(&e))? == 0);
+            }
+            b.read_exact(&mut piece_b[..read]).map_err(|_| "The copy is shorter than the original.".to_owned())?;
+            if piece_a[..read] != piece_b[..read] {
+                return Ok(false);
+            }
+        }
+    })();
+    run.doing = "";
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("The copy didn't match the original when it was checked, so it was taken away. Try again; if it keeps happening, the disk may be failing.".into()),
+        Err(why) => Err(why),
+    }
 }
 
 fn copy_in_pieces(source: &Path, partial: &Path, run: &mut Run, label: &OsStr) -> Result<(), String> {
@@ -2692,7 +2991,31 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
         return Ok(None); // Already there.
     }
     let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
-    let target = copy_path(dest_dir, name, is_dir);
+    let target = match landing(source, dest_dir, name, is_dir, run) {
+        Landing::At(target) => target,
+        Landing::Skip => {
+            skip(source, name, run);
+            return Ok(None);
+        }
+        Landing::ReplaceOlder(older) => {
+            // Moved (or copied, across drives) beside it first, so the older one only goes once
+            // this one is whole.
+            let staged = unique_path(dest_dir, OsStr::new(&format!(".{}.waypoint-sync", name.to_string_lossy())));
+            let _active = Active::new(&staged);
+            let before = snapshot(source);
+            match crate::fsguard::place_new(source, &staged) {
+                Ok(()) => replace_with_or_put_back(&staged, &older, source)?,
+                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                    copy_tree(source, &staged, run)?;
+                    replace_with(&staged, &older)?;
+                    remove_if_unchanged(source, before.as_ref(), &older)?;
+                }
+                Err(error) => return Err(describe_error(&error)),
+            }
+            run.advance(measure(&older, run.stop), name);
+            return Ok(None);
+        }
+    };
     match crate::fsguard::place_new(source, &target) {
         Ok(()) => {
             run.advance(measure(&target, run.stop), name);
@@ -2709,6 +3032,17 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
         }
         Err(error) => Err(describe_error(&error)),
     }
+}
+
+/// As `replace_with`, for a move on one drive: if the older one can't go to the trash, the moved
+/// item goes back where it came from.
+fn replace_with_or_put_back(staged: &Path, older: &Path, original: &Path) -> Result<(), String> {
+    let trashed = if crate::fsextra::has_recycle_bin(older) { to_trash(older) } else { Err("there's no Recycle Bin on that drive".to_owned()) };
+    if let Err(why) = trashed {
+        let _ = crate::fsguard::place_new(staged, original);
+        return Err(format!("The older one couldn't be moved to the trash ({why}), so nothing was replaced."));
+    }
+    crate::fsguard::place_new(staged, older).map_err(|e| format!("{} It's kept as {}.", describe_error(&e), staged.display()))
 }
 
 fn trash_one(source: &Path, run: &mut Run) -> Result<(), String> {
@@ -2807,7 +3141,7 @@ mod tests {
     fn run_and_wait(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> JobResult {
         let shared = Mutex::new(Progress::default());
         let stop = AtomicBool::new(false);
-        run_job(&Job::new(kind, sources, dest), &shared, &stop, &AtomicBool::new(false), &egui::Context::default())
+        run_job(&Job::new(kind, sources, dest), &shared, &stop, &AtomicBool::new(false), &egui::Context::default(), TransferOptions::default())
     }
 
     fn wait_until(worker: &Worker, id: u64, wanted: &[TransferState]) -> TransferState {
@@ -2918,7 +3252,7 @@ mod tests {
 
     fn with_run<T>(work: impl FnOnce(&mut Run) -> T) -> T {
         let (shared, stop, paused, ctx) = (Mutex::new(Progress::default()), AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
-        let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
+        let mut run = Run::new(&shared, &stop, &paused, &ctx, false, TransferOptions::default());
         work(&mut run)
     }
 
@@ -2938,6 +3272,117 @@ mod tests {
         assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
         assert_eq!(fs::read_to_string(sandbox.0.join("dest/source/their.txt")).unwrap(), "theirs");
         // (A folder the copy made itself is still taken away: see the stopped-copy test.)
+    }
+
+    fn with_options<T>(options: TransferOptions, work: impl FnOnce(&mut Run) -> T) -> T {
+        let (shared, stop, paused, ctx) = (Mutex::new(Progress::default()), AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
+        let mut run = Run::new(&shared, &stop, &paused, &ctx, false, options);
+        work(&mut run)
+    }
+
+    fn age(path: &Path, seconds: u64) {
+        fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(seconds)).unwrap();
+    }
+
+    /// A taken name: kept both by default, left alone when skipping, and replaced only when the
+    /// one there is older, which then goes to the trash (never deleted).
+    #[test]
+    fn taken_names_follow_the_conflict_choice() {
+        let sandbox = Sandbox::new("conflict");
+        let source = sandbox.file("from/report.txt", "new version");
+        let dest = sandbox.0.join("to");
+        let there = sandbox.file("to/report.txt", "old version");
+
+        let kept = with_options(TransferOptions::default(), |run| copy_into(&source, &dest, None, run)).unwrap().unwrap();
+        assert_ne!(kept, there, "kept both");
+        fs::remove_file(&kept).unwrap();
+
+        let skipped = with_options(TransferOptions { conflict: Conflict::Skip, ..TransferOptions::default() }, |run| {
+            let landed = copy_into(&source, &dest, None, run).unwrap();
+            (landed, run.skipped)
+        });
+        assert_eq!(skipped, (None, 1));
+        assert_eq!(fs::read_to_string(&there).unwrap(), "old version");
+
+        // Not older than what's being copied: left alone.
+        age(&source, 7200);
+        let replace = TransferOptions { conflict: Conflict::ReplaceOlder, ..TransferOptions::default() };
+        with_options(replace, |run| copy_into(&source, &dest, None, run)).unwrap();
+        assert_eq!(fs::read_to_string(&there).unwrap(), "old version", "a newer one is never replaced");
+        // Older: replaced, and the old one is in the (test) trash, not gone.
+        age(&there, 86_400);
+        with_options(replace, |run| copy_into(&source, &dest, None, run)).unwrap();
+        assert_eq!(fs::read_to_string(&there).unwrap(), "new version");
+        let bin = std::env::temp_dir().join(format!("waypoint-test-bin-{}", std::process::id()));
+        assert!(fs::read_dir(&bin).unwrap().flatten().any(|item| fs::read_to_string(item.path()).is_ok_and(|text| text == "old version")));
+        let _ = fs::remove_dir_all(&bin);
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "nothing temporary left");
+
+        // A move that replaces leaves nothing where it came from.
+        let moving = sandbox.file("from/notes.txt", "moved in");
+        let older = sandbox.file("to/notes.txt", "older notes");
+        age(&older, 86_400);
+        with_options(replace, |run| move_into(&moving, &dest, None, run)).unwrap();
+        assert_eq!(fs::read_to_string(&older).unwrap(), "moved in");
+        assert!(!moving.exists());
+    }
+
+    /// Checking a copy against its original: a match passes, a difference is refused.
+    #[test]
+    fn copies_are_checked_against_their_originals_when_asked() {
+        let sandbox = Sandbox::new("verify");
+        let source = sandbox.file("a.bin", "the same bytes");
+        let good = sandbox.file("good.bin", "the same bytes");
+        let bad = sandbox.file("bad.bin", "the same bytez");
+        let short = sandbox.file("short.bin", "the same");
+        with_run(|run| {
+            assert!(verify_copy(&source, &good, run).is_ok());
+            assert!(verify_copy(&source, &bad, run).unwrap_err().contains("didn't match"));
+            assert!(verify_copy(&source, &short, run).is_err());
+        });
+        let dest = sandbox.0.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let copied = with_options(TransferOptions { verify: true, ..TransferOptions::default() }, |run| copy_into(&source, &dest, None, run)).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(copied).unwrap(), "the same bytes");
+    }
+
+    /// The speed limit holds copies back to about what's asked.
+    #[test]
+    fn the_speed_limit_holds_copies_back() {
+        let started = Instant::now();
+        with_options(TransferOptions { limit: 1 << 20, ..TransferOptions::default() }, |run| {
+            run.advance(300 << 10, OsStr::new("x"));
+        });
+        assert!(started.elapsed() >= Duration::from_millis(250), "{:?}", started.elapsed());
+    }
+
+    /// Waiting jobs can be put in another order, and the list follows.
+    #[test]
+    fn waiting_jobs_can_be_reordered() {
+        let sandbox = Sandbox::new("reorder");
+        let big = big_file(&sandbox, "big.bin", 8);
+        let dest = sandbox.0.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let worker = Worker::new(egui::Context::default());
+        // The first job crawls, so the others wait behind it.
+        *worker.options.lock().unwrap() = TransferOptions { limit: 64 << 10, ..TransferOptions::default() };
+        let first = worker.queue(Job::new(JobKind::Copy, vec![big.clone()], Some(dest.clone())));
+        let (a, b, c) = (sandbox.file("a.txt", "a"), sandbox.file("b.txt", "b"), sandbox.file("c.txt", "c"));
+        let ids: Vec<u64> = [a, b, c].into_iter().map(|path| worker.queue(Job::new(JobKind::Copy, vec![path], Some(dest.clone())))).collect();
+        let waiting = |worker: &Worker| -> Vec<u64> { worker.waiting.0.lock().unwrap().iter().map(|(id, _)| *id).collect() };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while waiting(&worker).len() > 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker.move_waiting(ids[2], true, true));
+        assert_eq!(waiting(&worker), [ids[2], ids[0], ids[1]]);
+        assert!(worker.move_waiting(ids[0], false, false));
+        assert_eq!(waiting(&worker), [ids[2], ids[1], ids[0]]);
+        let listed: Vec<u64> = worker.transfers.lock().unwrap().iter().filter(|transfer| transfer.state == TransferState::Queued).map(|transfer| transfer.id).collect();
+        assert_eq!(listed, [ids[2], ids[1], ids[0]], "the list shows the new order");
+        for id in ids.iter().chain([&first]) {
+            worker.stop(*id);
+        }
     }
 
     /// A delete queued behind a long job leaves alone anything changed or replaced after it was
@@ -3471,8 +3916,8 @@ mod tests {
         std::thread::spawn(move || {
             let shared = Mutex::new(Progress::default());
             let ctx = egui::Context::default();
-            let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
-            copy_into(&source, &dest, None, &mut run)
+            let mut run = Run::new(&shared, &stop, &paused, &ctx, false, TransferOptions::default());
+            copy_into(&source, &dest, None, &mut run).map(|target| target.unwrap_or_default())
         })
     }
 
@@ -3528,7 +3973,7 @@ mod tests {
         let to = sandbox.file("right/notes.txt", "old words");
         let shared = Mutex::new(Progress::default());
         let (stop, paused, ctx) = (AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
-        let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
+        let mut run = Run::new(&shared, &stop, &paused, &ctx, false, TransferOptions::default());
         let kept = Mutex::new(Vec::new());
         let discard = |path: &Path| {
             kept.lock().unwrap_or_else(PoisonError::into_inner).push(fs::read_to_string(path).unwrap());
@@ -3555,7 +4000,7 @@ mod tests {
         let to = sandbox.file("right/a.txt", "right version");
         let shared = Mutex::new(Progress::default());
         let (stop, paused, ctx) = (AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
-        let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
+        let mut run = Run::new(&shared, &stop, &paused, &ctx, false, TransferOptions::default());
         let discarded = Mutex::new(0);
         let discard = |path: &Path| {
             *discarded.lock().unwrap_or_else(PoisonError::into_inner) += 1;

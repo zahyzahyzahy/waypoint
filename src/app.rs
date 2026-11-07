@@ -448,6 +448,8 @@ pub struct Shared {
     pub watch_aliases: crate::fsguard::LinkAliases,
     /// The remote connections last handed to the remote layer.
     pub remotes_told: Vec<crate::remote::Profile>,
+    /// The job Transfers last opened by itself for, so closing it keeps it closed for that job.
+    pub transfers_shown_for: u64,
     /// Set by background work on a server; panels showing servers are listed again.
     pub remote_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The Remote storage window, while it's open.
@@ -693,6 +695,7 @@ impl App {
             watched: Vec::new(),
             watch_aliases: Default::default(),
             remotes_told: Vec::new(),
+            transfers_shown_for: 0,
             remote_changed: Default::default(),
             remote_manager: None,
             changed,
@@ -941,6 +944,7 @@ impl App {
         }
         self.resolve_views();
         self.sh.sync_index();
+        self.sh.follow_transfer_settings();
         if self.sh.remote_changed.swap(false, Ordering::Relaxed) {
             for panel in &mut self.panels {
                 if crate::remote::is_remote(&panel.pane().dir) {
@@ -1127,6 +1131,30 @@ fn default_quick_commands() -> Vec<String> {
 }
 
 impl Shared {
+    /// Hands the copy settings to the transfer worker, and opens Transfers once a job has been
+    /// running a couple of seconds (quick ones never show a window).
+    fn follow_transfer_settings(&mut self) {
+        let wanted = crate::fsops::TransferOptions {
+            verify: self.settings.verify_copies,
+            conflict: self.settings.on_conflict,
+            limit: (self.settings.copy_speed_limit.max(0.0) as f64 * 1024.0 * 1024.0) as u64,
+        };
+        {
+            let mut options = self.worker.options.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *options != wanted {
+                *options = wanted;
+            }
+        }
+        let running = self.worker.running_id.load(Ordering::Relaxed);
+        if running != 0 && running != self.transfers_shown_for && self.settings.show_long_transfers {
+            let long = self.worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|transfer| transfer.id == running).and_then(|transfer| transfer.started).is_some_and(|started| started.elapsed() > Duration::from_secs(2));
+            if long {
+                self.transfers_shown_for = running;
+                self.show_transfers = true;
+            }
+        }
+    }
+
     /// Starts, stops or updates the search index to match the settings.
     fn sync_index(&mut self) {
         let settings = &self.settings.index;

@@ -156,6 +156,14 @@ pub struct Settings {
     pub index: IndexSettings,
     /// Saved remote connections (SFTP, FTP, WebDAV, S3). Their passwords are never kept here.
     pub remotes: Vec<crate::remote::Profile>,
+    /// Each copied file is read back and compared with its original before it counts as copied.
+    pub verify_copies: bool,
+    /// What a copy or move does when the name is taken where it's going.
+    pub on_conflict: crate::fsops::Conflict,
+    /// Megabytes a second copies may use; 0 for as fast as possible.
+    pub copy_speed_limit: f32,
+    /// The Transfers window opens by itself when a job takes more than a couple of seconds.
+    pub show_long_transfers: bool,
     /// The rules for organizing files, in the order they're checked.
     pub organize_rules: Vec<crate::organize::Rule>,
     /// Switching away from a workspace, or closing, keeps how it was left.
@@ -308,6 +316,10 @@ impl Default for Settings {
             new_tab: NewTabPlace::Current,
             index: IndexSettings::default(),
             remotes: Vec::new(),
+            verify_copies: false,
+            on_conflict: crate::fsops::Conflict::KeepBoth,
+            copy_speed_limit: 0.0,
+            show_long_transfers: true,
             organize_rules: Vec::new(),
             keep_workspace_changes: true,
         }
