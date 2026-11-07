@@ -23,6 +23,35 @@ const MOST_FOLDER_CHILDREN: usize = 5000;
 const MAX_QUEUE: usize = 256;
 const MAX_TEXTURES: usize = 400;
 const MAX_PAGES: usize = 16;
+/// How much memory pictures and PDF pages may take, on top of the counts: a full-size preview takes
+/// as much as a hundred thumbnails, and a sharp PDF page as much again.
+const TEXTURE_BYTES: usize = 384 << 20;
+const PAGE_BYTES: usize = 192 << 20;
+
+fn texture_bytes(texture: &egui::TextureHandle) -> usize {
+    let [width, height] = texture.size();
+    width * height * 4
+}
+
+/// Drops the least recently shown until what's kept fits `budget`, but never one shown this frame.
+fn trim_to<K: Clone + Eq + std::hash::Hash>(cache: &mut HashMap<K, (usize, u64)>, budget: usize, frame: u64) -> Vec<K> {
+    let mut total: usize = cache.values().map(|(bytes, _)| bytes).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+    let mut by_age: Vec<(u64, usize, K)> = cache.iter().map(|(key, (bytes, used))| (*used, *bytes, key.clone())).collect();
+    by_age.sort_unstable_by_key(|(used, _, _)| *used);
+    let mut dropped = Vec::new();
+    for (used, bytes, key) in by_age {
+        if total <= budget * 3 / 4 || used >= frame {
+            break;
+        }
+        total -= bytes;
+        cache.remove(&key);
+        dropped.push(key);
+    }
+    dropped
+}
 
 pub const THUMBNAIL_SIZE: u32 = 192;
 pub const PREVIEW_SIZE: u32 = 1400;
@@ -112,7 +141,10 @@ impl Loader {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let wanted = Arc::new(Mutex::new(None));
         let (tx, results) = std::sync::mpsc::channel();
-        for _ in 0..2 {
+        // Decoding pictures is slow work that spreads well over the processor's cores; one is left
+        // for the window.
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(2, 6);
+        for _ in 0..workers {
             let queue = queue.clone();
             let tx = tx.clone();
             let ctx = ctx.clone();
@@ -196,6 +228,14 @@ impl Loader {
             ages.sort_unstable();
             let cutoff = ages[ages.len() - MAX_PAGES / 2];
             self.pages.retain(|_, (_, used)| *used >= cutoff);
+        }
+        let mut sizes: HashMap<ImageKey, (usize, u64)> = self.textures.iter().map(|(key, (texture, used, _))| (key.clone(), (texture.as_ref().map_or(0, texture_bytes), *used))).collect();
+        for key in trim_to(&mut sizes, TEXTURE_BYTES, self.frame) {
+            self.textures.remove(&key);
+        }
+        let mut sizes: HashMap<PageKey, (usize, u64)> = self.pages.iter().map(|(key, (page, used))| (key.clone(), (page.as_ref().and_then(|page| page.as_ref()).map_or(0, |(texture, _)| texture_bytes(texture)), *used))).collect();
+        for key in trim_to(&mut sizes, PAGE_BYTES, self.frame) {
+            self.pages.remove(&key);
         }
     }
 
@@ -596,6 +636,19 @@ fn text_from_bytes(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over budget, the least recently shown go first, down to three quarters, but never one shown
+    /// this frame.
+    #[test]
+    fn caches_keep_to_their_memory_budget() {
+        let mut cache: HashMap<u32, (usize, u64)> = (0..10).map(|n| (n, (100, u64::from(n)))).collect();
+        assert!(trim_to(&mut cache, 2000, 9).is_empty(), "within budget nothing goes");
+        let mut dropped = trim_to(&mut cache, 400, 9);
+        dropped.sort_unstable();
+        assert_eq!(dropped, [0, 1, 2, 3, 4, 5, 6]);
+        let mut busy: HashMap<u32, (usize, u64)> = (0..4).map(|n| (n, (100, 5))).collect();
+        assert!(trim_to(&mut busy, 100, 5).is_empty(), "what's on screen now stays");
+    }
 
     #[test]
     fn text_detection_rejects_binary_and_tolerates_a_cut_character() {

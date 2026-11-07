@@ -269,7 +269,20 @@ pub fn select_pattern(app: &mut App, ui: &mut Ui, mut text: String, mut add: boo
     let ctx = ui.ctx().clone();
     let p = app.sh.palette;
     let (mut apply, mut close) = (false, false);
-    let count = app.pane().view.iter().filter(|&&index| crate::organize::matches_any(&text, &app.pane().entries[index as usize].name)).count();
+    // Counted again only when the pattern or the list changes, not on every repaint (a big folder
+    // made each frame of this dialog take a noticeable moment).
+    let count_id = gid("select-pattern-count");
+    let stamp = (text.clone(), app.pane().view_generation, app.pane().view.len());
+    let count = match ctx.data(|d| d.get_temp::<((String, u64, usize), usize)>(count_id)) {
+        Some((at, count)) if at == stamp => count,
+        _ => {
+            let patterns = crate::organize::split_patterns(&text);
+            let pane = app.pane();
+            let count = pane.view.iter().filter(|&&index| patterns.iter().any(|pattern| crate::organize::wildcard_match(pattern, &pane.entries[index as usize].name))).count();
+            ctx.data_mut(|d| d.insert_temp(count_id, (stamp, count)));
+            count
+        }
+    };
     egui::Modal::new(gid("select-pattern")).frame(Frame::popup(&ctx.global_style()).fill(p.bar).inner_margin(Margin::same(16))).show(&ctx, |ui| {
         ui.set_width(360.0);
         ui.label(RichText::new("Select by pattern").size(16.0).strong());

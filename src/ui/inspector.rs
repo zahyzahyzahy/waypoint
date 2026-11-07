@@ -156,7 +156,7 @@ pub fn draw(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, area: Rect) {
     }
 
     if selected_count > 1 {
-        many_selected(&mut content, pane.selected_entries().collect(), &p);
+        many_selected(&mut content, pane, &p);
         return;
     }
     let Some(entry) = single else {
@@ -515,39 +515,69 @@ fn folder_summary(ui: &mut Ui, pane: &crate::pane::Pane, p: &Palette) {
     }
 }
 
-fn many_selected(ui: &mut Ui, entries: Vec<&Entry>, p: &Palette) {
-    let folders = entries.iter().filter(|e| e.is_dir).count();
-    let files = entries.len() - folders;
-    ui.add_space(8.0);
-    ui.label(RichText::new(format!("{} selected", entries.len())).size(14.5).strong());
-    ui.add_space(4.0);
-    info_row(ui, "Folders", &folders.to_string(), p);
-    info_row(ui, "Files", &files.to_string(), p);
+/// What's said about a selection of many items, worked out once per change of selection rather
+/// than on every repaint (a hundred thousand selected items made each frame slow).
+#[derive(Clone)]
+struct SelectionSummary {
+    count: usize,
+    folders: usize,
+    size: u64,
+    below: (u64, u64),
+    types: String,
+}
+
+fn summarise(pane: &crate::pane::Pane) -> SelectionSummary {
+    let (mut count, mut folders, mut size) = (0, 0, 0);
     let mut below = DirStats::default();
-    let mut size = 0;
-    for entry in &entries {
+    let mut types: Vec<&str> = Vec::new();
+    for entry in pane.selected_entries() {
+        count += 1;
         size += entry.effective_size();
+        if entry.is_dir {
+            folders += 1;
+        } else if !entry.extension().is_empty() {
+            types.push(entry.extension());
+        }
         if let Some(stats) = &entry.stats {
             below.add(stats);
         }
     }
-    info_row(ui, "Total size", &fsops::format_size(size), p);
-    if below.folders + below.files > 0 {
-        info_row(ui, "Subfolders", &below.folders.to_string(), p);
-        info_row(ui, "Files inside", &below.files.to_string(), p);
-    }
-    let mut types: Vec<&str> = entries.iter().filter(|e| !e.is_dir).map(|e| e.extension()).filter(|e| !e.is_empty()).collect();
     types.sort_unstable();
     types.dedup();
-    if !types.is_empty() {
-        info_row(ui, "Types", &types.join(", "), p);
+    SelectionSummary { count, folders, size, below: (below.folders, below.files), types: types.join(", ") }
+}
+
+fn many_selected(ui: &mut Ui, pane: &crate::pane::Pane, p: &Palette) {
+    let id = gid("selection-summary");
+    let stamp = (pane as *const crate::pane::Pane as usize, pane.view_generation, pane.selection_generation);
+    let summary = match ui.ctx().data(|d| d.get_temp::<((usize, u64, u64), SelectionSummary)>(id)) {
+        Some((at, summary)) if at == stamp => summary,
+        _ => {
+            let summary = summarise(pane);
+            ui.ctx().data_mut(|d| d.insert_temp(id, (stamp, summary.clone())));
+            summary
+        }
+    };
+    ui.add_space(8.0);
+    ui.label(RichText::new(format!("{} selected", summary.count)).size(14.5).strong());
+    ui.add_space(4.0);
+    info_row(ui, "Folders", &summary.folders.to_string(), p);
+    info_row(ui, "Files", &(summary.count - summary.folders).to_string(), p);
+    info_row(ui, "Total size", &fsops::format_size(summary.size), p);
+    if summary.below.0 + summary.below.1 > 0 {
+        info_row(ui, "Subfolders", &summary.below.0.to_string(), p);
+        info_row(ui, "Files inside", &summary.below.1.to_string(), p);
+    }
+    if !summary.types.is_empty() {
+        info_row(ui, "Types", &summary.types, p);
     }
     ui.add_space(6.0);
     let dim = p.dim;
-    let area = ScrollArea::vertical().id_salt("selected-list").auto_shrink(false);
-    area.show(ui, |ui| {
-        for entry in entries.iter().take(500) {
-            ui.add(egui::Label::new(RichText::new(&entry.name).size(12.0).color(dim)).truncate());
+    let names: Vec<&str> = pane.selected_entries().take(500).map(|entry| entry.name.as_str()).collect();
+    let row = ui.text_style_height(&egui::TextStyle::Body);
+    ScrollArea::vertical().id_salt("selected-list").auto_shrink(false).show_rows(ui, row, names.len(), |ui, rows| {
+        for name in &names[rows] {
+            ui.add(egui::Label::new(RichText::new(*name).size(12.0).color(dim)).truncate());
         }
     });
 }

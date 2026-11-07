@@ -147,6 +147,8 @@ pub struct Pane {
     pub cursor: Option<usize>,
     anchor: Option<usize>,
     pub selected_count: usize,
+    /// Goes up whenever what's selected is counted again, so summaries of it can be kept until then.
+    pub selection_generation: u64,
     pub selected_size: u64,
     pub hidden_count: usize,
     /// Everything in the folder added up, for the share-of-folder bars.
@@ -222,6 +224,7 @@ impl Pane {
             cursor: None,
             anchor: None,
             selected_count: 0,
+            selection_generation: 0,
             selected_size: 0,
             hidden_count: 0,
             total_size: 0,
@@ -1146,6 +1149,7 @@ impl Pane {
     }
 
     pub fn recount(&mut self) {
+        self.selection_generation += 1;
         let mut count = 0;
         let mut size = 0;
         for &index in &self.view {
