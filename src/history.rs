@@ -267,7 +267,19 @@ pub fn what_was_done(job: &Job) -> Option<(Vec<(PathBuf, bool)>, Job)> {
             let dest = job.dest.as_deref()?;
             for source in &job.sources {
                 let name = job.wanted_name(source).map(std::ffi::OsStr::new).or(source.file_name());
-                let there = name.is_some_and(|name| !gone(&dest.join(name)));
+                // Something under the name isn't enough: a folder is made before what's in it is
+                // copied, and the name may have been taken before the copy began (it then went to
+                // "name - Copy"). It counts as done only if it matches the original and nothing
+                // inside is still a half-written leftover.
+                let there = name.is_some_and(|name| {
+                    let copy = dest.join(name);
+                    match (fsops::snapshot_with(source, false), fsops::snapshot_with(&copy, false)) {
+                        (Some(original), Some(now)) => {
+                            now.is_dir == original.is_dir && now.size == original.size && now.items == original.items && (!now.is_dir || fsops::find_leftovers(&copy).is_empty())
+                        }
+                        _ => false,
+                    }
+                });
                 checked.push((source.clone(), there));
             }
         }
@@ -942,6 +954,27 @@ mod tests {
         assert!(left.exists(), "nothing is run again by itself, least of all a delete");
     }
 
+    /// A folder copy cut off part way has its folder already made; it isn't taken for done. Nor is
+    /// something else that had the name before the copy began.
+    #[test]
+    fn a_half_copied_folder_isnt_taken_for_done() {
+        let sandbox = Sandbox::new("crash-folder");
+        sandbox.file("src/album/one.jpg", "1111");
+        sandbox.file("src/album/two.jpg", "2222");
+        let other = sandbox.file("src/other.txt", "mine");
+        sandbox.file("dest/album/one.jpg", "1111");
+        sandbox.file("dest/album/.two.jpg.waypoint-partial", "22");
+        sandbox.file("dest/other.txt", "not the same file");
+        let job = Job::new(JobKind::Copy, vec![sandbox.0.join("src/album"), other.clone()], Some(sandbox.0.join("dest")));
+        let (checked, left) = what_was_done(&job).unwrap();
+        assert_eq!(checked.iter().filter(|(_, done)| *done).count(), 0, "{checked:?}");
+        assert_eq!(left.sources.len(), 2);
+        // Finished, it counts.
+        fs::remove_file(sandbox.0.join("dest/album/.two.jpg.waypoint-partial")).unwrap();
+        fs::write(sandbox.0.join("dest/album/two.jpg"), "2222").unwrap();
+        assert!(what_was_done(&job).unwrap().0[0].1);
+    }
+
     #[test]
     fn a_retry_needs_what_it_works_on_to_still_be_there() {
         let sandbox = Sandbox::new("retry");
@@ -1087,7 +1120,9 @@ mod tests {
         sandbox.file("trip.jpg", "something new");
         assert!(check_undo(&record).unwrap_err().contains("never replaced"));
 
-        // The names survive being saved, so an interrupted organize run checks the right files.
+        // The names survive being saved, so an interrupted organize run checks the right files
+        // (a copy counts as done only if it matches the original).
+        fs::write(&was, "x").unwrap();
         let dest = sandbox.0.join("Sorted");
         let mut running = Transfer::new(5, "Moving 1 item to Sorted".into(), JobKind::Copy);
         running.state = TransferState::Running;
