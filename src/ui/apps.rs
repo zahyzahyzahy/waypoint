@@ -25,6 +25,8 @@ pub struct AppsState {
     orphans: bool,
     confirm: bool,
     note: Option<(String, bool)>,
+    /// An uninstaller or Flatpak running in the background, to say how it went.
+    removing: Option<Receiver<Result<String, String>>>,
 }
 
 impl AppsState {
@@ -32,10 +34,10 @@ impl AppsState {
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(apps::installed());
+            let _ = tx.send(std::panic::catch_unwind(apps::installed).unwrap_or_default());
             wake.request_repaint();
         });
-        AppsState { apps: Vec::new(), loading: Some(rx), search: String::new(), chosen: None, found: Vec::new(), looking: None, orphans: false, confirm: false, note: None }
+        AppsState { apps: Vec::new(), loading: Some(rx), search: String::new(), chosen: None, found: Vec::new(), looking: None, orphans: false, confirm: false, note: None, removing: None }
     }
 
     fn look(&mut self, ctx: &Context) {
@@ -46,10 +48,13 @@ impl AppsState {
             Box::new(move || apps::orphans(&apps))
         } else {
             let Some(app) = self.chosen.and_then(|at| self.apps.get(at)).cloned() else { return };
-            Box::new(move || apps::leftovers(&app))
+            let others = self.apps.clone();
+            Box::new(move || apps::leftovers(&app, &others))
         };
         std::thread::spawn(move || {
-            let _ = tx.send(work());
+            // Something odd on the disk that a reader can't handle shows as nothing found, not a
+            // window waiting for ever.
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default());
             wake.request_repaint();
         });
         self.found.clear();
@@ -65,6 +70,15 @@ pub fn window(app: &mut App, ctx: &Context) {
         if let Ok(apps) = rx.try_recv() {
             state.apps = apps;
             state.loading = None;
+        }
+    }
+    if let Some(rx) = &state.removing {
+        if let Ok(outcome) = rx.try_recv() {
+            state.removing = None;
+            state.note = Some(match outcome {
+                Ok(said) => (said, false),
+                Err(why) => (why, true),
+            });
         }
     }
     if let Some(rx) = &state.looking {
@@ -182,11 +196,16 @@ fn details(ui: &mut Ui, state: &mut AppsState, p: &crate::theme::Palette, ctx: &
             Removal::Uninstaller { .. } | Removal::Flatpak { .. } => {
                 let word = if matches!(app.removal, Removal::Flatpak { .. }) { "Uninstall with Flatpak" } else { "Run its uninstaller" };
                 ui.horizontal(|ui| {
-                    if ui.button(word).on_hover_text("Removes the app the way the system expects. Then look for what it left.").clicked() {
-                        state.note = Some(match apps::run_removal(app) {
-                            Ok(said) => (said, false),
-                            Err(why) => (why, true),
+                    let busy = state.removing.is_some();
+                    if ui.add_enabled(!busy, Button::new(word)).on_hover_text("Removes the app the way the system expects. Then look for what it left.").clicked() {
+                        let (tx, rx) = mpsc::channel();
+                        let (app, wake) = (app.clone(), ctx.clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(apps::run_removal(&app));
+                            wake.request_repaint();
                         });
+                        state.removing = Some(rx);
+                        state.note = Some(("Removing…".into(), false));
                     }
                     if ui.button("Look again").on_hover_text("Looks for what it left, as after its uninstaller has run").clicked() {
                         state.look(ctx);

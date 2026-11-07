@@ -50,8 +50,10 @@ fn entries_in(dir: &Path, flatpak: Option<bool>, apps: &mut Vec<App>) {
             None if path.starts_with(dirs::home_dir().unwrap_or_default()) => Removal::Trash(path.clone()),
             None => Removal::PackageManager(format!("{name} came with your system's packages. Remove it with your software centre, or a command such as \"sudo apt remove\" or \"sudo dnf remove\" with its package name.")),
         };
-        let program = exec.split_whitespace().next().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_owned();
-        apps.push(App { name, version: String::new(), publisher: program, id, location: Some(path), size: None, removal });
+        // The program it runs isn't a fair name to look for: launchers such as flatpak, steam or
+        // env start many apps, and their folders hold all of them.
+        let _ = exec;
+        apps.push(App { name, version: String::new(), publisher: String::new(), id, location: Some(path), size: None, removal });
     }
 }
 
@@ -87,8 +89,8 @@ pub(super) fn leftovers(app: &App, home: &Path) -> Vec<Leftover> {
     if let Removal::Trash(entry) = &app.removal {
         propose(&mut found, entry.clone(), Certainty::Certain, "Its entry in your app menu", false);
     }
-    let mut names: Vec<String> = vec![app.id.clone(), app.publisher.clone(), app.name.clone(), app.name.to_lowercase()];
-    names.retain(|name| !name.is_empty() && !name.contains('/'));
+    let mut names: Vec<String> = vec![app.id.clone(), app.name.clone(), app.name.to_lowercase()];
+    names.retain(|name| !matches!(name.as_str(), "" | "." | "..") && !name.contains(['/', '\\']));
     names.dedup();
     let places: Vec<PathBuf> = [".config", ".cache", ".local/share", ".local/state"].iter().map(|place| home.join(place)).collect();
     for place in &places {
@@ -114,11 +116,11 @@ mod tests {
         std::fs::create_dir_all(home.join(".var/app/org.example.Viewer/config")).unwrap();
         std::fs::create_dir_all(home.join(".config/viewer")).unwrap();
         std::fs::create_dir_all(home.join(".config/unrelated")).unwrap();
-        let app = App { name: "Viewer".into(), version: String::new(), publisher: "viewer".into(), id: "org.example.Viewer".into(), location: None, size: None, removal: Removal::Flatpak { id: "org.example.Viewer".into(), user: true } };
+        let app = App { name: "Viewer".into(), version: String::new(), publisher: String::new(), id: "org.example.Viewer".into(), location: None, size: None, removal: Removal::Flatpak { id: "org.example.Viewer".into(), user: true } };
         let found = leftovers(&app, &home);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().any(|item| item.path.ends_with("org.example.Viewer") && item.ticked_at_first()));
-        assert!(found.iter().any(|item| item.path.ends_with("viewer") && !item.ticked_at_first()));
+        assert!(found.iter().any(|item| item.path.to_string_lossy().to_lowercase().ends_with("viewer") && !item.ticked_at_first()));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

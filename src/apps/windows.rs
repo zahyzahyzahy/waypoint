@@ -73,7 +73,8 @@ pub(super) fn split_command(text: &str) -> Option<(String, String)> {
         let end = rest.find('"')?;
         return Some((rest[..end].to_owned(), rest[end + 1..].trim().to_owned()));
     }
-    let lower = text.to_lowercase();
+    // ASCII only, which keeps every character's length, so the positions match the original.
+    let lower = text.to_ascii_lowercase();
     match lower.find(".exe") {
         Some(at) => Some((text[..at + 4].to_owned(), text[at + 4..].trim().to_owned())),
         None => text.split_once(' ').map(|(program, args)| (program.to_owned(), args.to_owned())).or_else(|| Some((text.to_owned(), String::new()))),
@@ -90,18 +91,47 @@ pub(super) fn run_uninstaller(program: &str, args: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     command.args(args.split_whitespace());
-    command.spawn().map(|_| ()).map_err(|error| format!("Its uninstaller couldn't be started: {error}"))
+    match command.spawn() {
+        Ok(_) => Ok(()),
+        // 740: it needs an administrator. Windows itself asks for that when it's started the way
+        // Explorer starts programs, with the usual prompt.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(740) => {
+            use windows::core::{HSTRING, PCWSTR};
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            let started = unsafe { ShellExecuteW(None, &HSTRING::from("runas"), &HSTRING::from(program), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL) };
+            // Above 32 means it started; at or below, it didn't (or the prompt was declined).
+            if started.0 as isize > 32 {
+                Ok(())
+            } else {
+                Err("Its uninstaller needs an administrator, and wasn't started (the prompt may have been declined).".into())
+            }
+        }
+        Err(error) => Err(format!("Its uninstaller couldn't be started: {error}")),
+    }
 }
 
 /// Folders a program keeps outside its install folder, by its name and its publisher's.
-pub(super) fn leftovers(app: &App) -> Vec<Leftover> {
+pub(super) fn leftovers(app: &App, others: &[App]) -> Vec<Leftover> {
     let mut found = Vec::new();
     if let Some(location) = &app.location {
-        // Its own install folder, if the uninstaller left it. Never a whole Program Files.
-        let deep_enough = location.components().count() >= 3;
-        if deep_enough {
-            propose(&mut found, location.clone(), Certainty::Certain, "Where it was installed", false);
-        }
+        // Its own install folder. Never a shared one (`is_off_limits` refuses Program Files, a
+        // drive, the Users folder and the like). Ticked only once its uninstaller has gone, as
+        // binning a program that's still installed would leave Windows with a broken entry; and
+        // never when another program says it's installed there too, or it's Microsoft's.
+        let still_installed = matches!(&app.removal, Removal::Uninstaller { program, .. } if std::path::Path::new(program).starts_with(location) && std::path::Path::new(program).exists());
+        let near = |a: &std::path::Path, b: &std::path::Path| crate::history::same_place(a, b) || a.starts_with(b) || b.starts_with(a);
+        let shared = others.iter().any(|other| other.id != app.id && other.location.as_deref().is_some_and(|theirs| near(theirs, location)));
+        let microsoft = app.publisher.to_lowercase().starts_with("microsoft");
+        let (certainty, why) = if still_installed {
+            (Certainty::Likely, "Where it's installed. Run its uninstaller first; tick this only if something is left after.")
+        } else if microsoft {
+            (Certainty::Likely, "Where it was installed (it's Microsoft's, which often share folders)")
+        } else {
+            (Certainty::Certain, "Where it was installed")
+        };
+        propose(&mut found, location.clone(), certainty, why, shared);
     }
     let roots: Vec<PathBuf> = [dirs::config_dir(), dirs::data_local_dir(), std::env::var_os("ProgramData").map(PathBuf::from)].into_iter().flatten().collect();
     leftovers_in(app, &roots, &mut found);
@@ -118,8 +148,10 @@ pub(super) fn leftovers_in(app: &App, roots: &[PathBuf], found: &mut Vec<Leftove
             if !publisher.is_empty() {
                 propose(found, root.join(&publisher).join(&name), Certainty::Likely, "Named like the program, in its publisher's folder", false);
                 // The publisher's folder may hold its other programs' things too.
+                // Only when the one thing in it is this program's own folder.
                 if let Ok(read) = std::fs::read_dir(root.join(&publisher)) {
-                    if read.count() <= 1 {
+                    let inside: Vec<String> = read.flatten().map(|item| item.file_name().to_string_lossy().to_lowercase()).collect();
+                    if inside.len() == 1 && inside[0] == name.to_lowercase() {
                         propose(found, root.join(&publisher), Certainty::Likely, "The publisher's folder, which holds nothing else", false);
                     }
                 }

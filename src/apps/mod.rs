@@ -80,26 +80,80 @@ impl Leftover {
     }
 }
 
-/// Where the person's own work lives, and system folders: never proposed for removal, nor
-/// anything inside them.
+/// A path as text for comparing: one kind of slash, no trailing one, and folded where the disk
+/// ignores case (Windows, most Macs).
+fn comparable(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text).trim_end_matches('/').to_owned();
+    if cfg!(any(windows, target_os = "macos")) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+/// Whether `inner` is `outer` or inside it, by `comparable` text.
+fn within(inner: &str, outer: &str) -> bool {
+    inner == outer || inner.starts_with(&format!("{outer}/"))
+}
+
+/// The folders apps keep their things in, and the person's own folders: each of these is never
+/// proposed itself, and nor is anything that holds one of them (a drive, the Users folder).
+fn shared_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = [dirs::home_dir(), dirs::config_dir(), dirs::data_dir(), dirs::data_local_dir(), dirs::cache_dir(), dirs::preference_dir(), dirs::executable_dir()].into_iter().flatten().collect();
+    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "APPDATA", "LOCALAPPDATA", "PUBLIC", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(variable) {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        roots.push(local.join("Programs"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        for inner in [".config", ".cache", ".local", ".local/share", ".local/state", ".var", ".var/app", "Applications", "Library"] {
+            roots.push(home.join(inner));
+        }
+        for folder in ["Application Support", "Caches", "Preferences", "Containers", "Group Containers", "Logs", "HTTPStorages", "WebKit", "Cookies", "Saved Application State", "LaunchAgents", "Application Scripts"] {
+            roots.push(home.join("Library").join(folder));
+        }
+    }
+    roots.extend(["/Applications", "/Library", "/opt", "/var", "/home", "/Users"].map(PathBuf::from));
+    roots
+}
+
+/// Where the person's own work lives, system folders, and the shared folders apps keep their
+/// things in: never proposed for removal. Nor is anything inside the person's own work or the
+/// system, nor anything that holds any of these.
 pub fn is_off_limits(path: &Path) -> bool {
-    let Some(home) = dirs::home_dir() else { return true };
-    if path == home || !path.is_absolute() || path.parent().is_none() {
+    if !path.is_absolute() || path.parent().is_none() {
         return true;
     }
-    let own_work = [dirs::document_dir(), dirs::desktop_dir(), dirs::download_dir(), dirs::picture_dir(), dirs::video_dir(), dirs::audio_dir(), Some(home.join("Library/Mobile Documents"))];
-    if own_work.iter().flatten().any(|place| path.starts_with(place)) {
+    // "..", "." and the like could make a path point somewhere other than it reads.
+    if path.components().any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir)) {
         return true;
+    }
+    let here = comparable(path);
+    let Some(home) = dirs::home_dir() else { return true };
+    let own_work = [dirs::document_dir(), dirs::desktop_dir(), dirs::download_dir(), dirs::picture_dir(), dirs::video_dir(), dirs::audio_dir(), dirs::public_dir(), Some(home.join("Library/Mobile Documents")), Some(home.join("OneDrive"))];
+    for place in own_work.iter().flatten().map(|place| comparable(place)) {
+        // Inside their own work, or holding it.
+        if within(&here, &place) || within(&place, &here) {
+            return true;
+        }
+    }
+    for root in shared_roots().iter().map(|root| comparable(root)) {
+        if within(&root, &here) {
+            return true;
+        }
     }
     let system: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows", r"C:\Program Files\Common Files", r"C:\Program Files (x86)\Common Files", r"C:\ProgramData\Microsoft"]
+        &["c:/windows", "c:/program files/common files", "c:/program files (x86)/common files", "c:/programdata/microsoft", "c:/program files/windowsapps"]
     } else if cfg!(target_os = "macos") {
-        &["/System", "/usr", "/bin", "/sbin", "/Library/Apple", "/private"]
+        &["/system", "/usr", "/bin", "/sbin", "/library/apple", "/private"]
     } else {
-        &["/usr", "/bin", "/sbin", "/etc", "/lib", "/boot", "/proc", "/sys"]
+        &["/usr", "/bin", "/sbin", "/etc", "/lib", "/boot", "/proc", "/sys", "/var/lib"]
     };
-    let text = path.to_string_lossy().to_lowercase();
-    system.iter().any(|place| text.starts_with(&place.to_lowercase()))
+    system.iter().any(|place| within(&here, place))
 }
 
 /// Proposes `path` if it's there and allowed, with its size.
@@ -135,11 +189,12 @@ pub fn installed() -> Vec<App> {
 }
 
 /// What an app keeps outside itself, most certain first. Slow: run in the background.
-pub fn leftovers(app: &App) -> Vec<Leftover> {
+/// `others` are the rest of the installed apps, so a folder they use too is marked shared.
+pub fn leftovers(app: &App, others: &[App]) -> Vec<Leftover> {
     let mut found = if cfg!(target_os = "macos") {
         mac::leftovers(app, &dirs::home_dir().unwrap_or_default())
     } else if cfg!(windows) {
-        windows::leftovers(app)
+        windows::leftovers(app, others)
     } else {
         linux::leftovers(app, &dirs::home_dir().unwrap_or_default())
     };
@@ -187,6 +242,45 @@ mod tests {
         }
         let cache = dirs::cache_dir().unwrap().join("SomeApp");
         assert!(!is_off_limits(&cache));
+        // The shared folders apps live in, and anything holding home, are never proposed; nor
+        // is a path with ".." in it, nor home spelt in other letters where case doesn't count.
+        assert!(is_off_limits(&dirs::cache_dir().unwrap()));
+        assert!(is_off_limits(&dirs::config_dir().unwrap()));
+        assert!(is_off_limits(home.parent().unwrap()));
+        assert!(is_off_limits(&cache.join("..").join("..")));
+        if cfg!(windows) {
+            let program_files = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
+            assert!(is_off_limits(&program_files));
+            assert!(!is_off_limits(&program_files.join("Some App")));
+            assert!(is_off_limits(Path::new(r"C:\")));
+            assert!(is_off_limits(Path::new(&home.to_string_lossy().to_uppercase())));
+            assert!(is_off_limits(Path::new(r"C:\Users")));
+        }
+    }
+
+    /// A Windows program's install folder is only ticked once its uninstaller is gone, and never
+    /// when another program uses it too or it's a shared folder.
+    #[test]
+    fn install_folders_are_ticked_only_when_safe() {
+        let root = std::env::temp_dir().join(format!("waypoint-apps-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("Some Program");
+        std::fs::create_dir_all(&folder).unwrap();
+        let uninstaller = folder.join("uninstall.exe");
+        std::fs::write(&uninstaller, "x").unwrap();
+        let app = App { name: "Some Program".into(), version: String::new(), publisher: "Someone".into(), id: "a".into(), location: Some(folder.clone()), size: None, removal: Removal::Uninstaller { program: uninstaller.to_string_lossy().into_owned(), args: String::new() } };
+        let first = windows::leftovers(&app, &[]);
+        let own = first.iter().find(|item| item.path == folder).unwrap();
+        assert!(!own.ticked_at_first(), "still installed: not ticked");
+        std::fs::remove_file(&uninstaller).unwrap();
+        assert!(windows::leftovers(&app, &[]).iter().find(|item| item.path == folder).unwrap().ticked_at_first(), "uninstalled: ticked");
+        let neighbour = App { id: "b".into(), location: Some(folder.join("plugin")), ..app.clone() };
+        assert!(!windows::leftovers(&app, &[neighbour]).iter().find(|item| item.path == folder).unwrap().ticked_at_first(), "shared with another program");
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let careless = App { location: Some(PathBuf::from(program_files)), ..app.clone() };
+            assert!(windows::leftovers(&careless, &[]).iter().all(|item| item.path != careless.location.clone().unwrap()), "a whole Program Files is never proposed");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

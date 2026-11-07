@@ -101,8 +101,10 @@ pub(super) fn leftovers(app: &App, home: &Path) -> Vec<Leftover> {
     if let Removal::Trash(bundle) = &app.removal {
         propose(&mut found, bundle.clone(), Certainty::Certain, "The app itself", false);
     }
+    // The identifier comes from the app itself, so only one shaped like an identifier is used to
+    // name places: "." or "../../Documents" would point at something else entirely.
     let id = app.id.trim();
-    if !id.is_empty() {
+    if id.contains('.') && !id.starts_with('.') && !id.contains(char::is_whitespace) && !id.contains(['/', '\\']) && !id.contains("..") {
         for (folder, ending) in BY_ID {
             propose(&mut found, library.join(folder).join(format!("{id}{ending}")), Certainty::Certain, &format!("Named by the app's identifier ({id}), in {folder}"), false);
         }
@@ -111,7 +113,13 @@ pub(super) fn leftovers(app: &App, home: &Path) -> Vec<Leftover> {
             if let Ok(read) = std::fs::read_dir(library.join(folder)) {
                 for item in read.flatten() {
                     let name = item.file_name().to_string_lossy().into_owned();
-                    let hit = if folder == "Group Containers" { name.ends_with(&matches) } else { name.starts_with(&matches) };
+                    // Per-computer preferences are "identifier.<computer id>.plist"; anything else after
+                    // the identifier may be another app's (a helper with a longer identifier).
+                    let hit = if folder == "Group Containers" {
+                        name.ends_with(&matches)
+                    } else {
+                        name.strip_prefix(&matches).and_then(|rest| rest.strip_suffix(".plist")).is_some_and(|host| !host.is_empty() && host.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+                    };
                     if hit {
                         let certainty = if folder == "Group Containers" { Certainty::Likely } else { Certainty::Certain };
                         propose(&mut found, item.path(), certainty, &format!("Named by the app's identifier, in {folder}"), folder == "Group Containers");
@@ -122,7 +130,7 @@ pub(super) fn leftovers(app: &App, home: &Path) -> Vec<Leftover> {
     }
     // Some apps name their folders after themselves rather than their identifier.
     let name = app.name.trim();
-    if !name.is_empty() && !name.contains(['/', '\0']) {
+    if !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0']) {
         for folder in ["Application Support", "Caches", "Logs"] {
             propose(&mut found, library.join(folder).join(name), Certainty::Likely, &format!("Named like the app, in {folder}"), false);
         }
@@ -222,5 +230,32 @@ mod tests {
         assert_eq!(orphans.len(), 1, "{orphans:?}");
         assert!(orphans[0].path.ends_with("com.gone.oldapp") && !orphans[0].ticked_at_first());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    /// An identifier that isn't shaped like one ("." or "../../Documents") never names a place,
+    /// and a helper's per-computer preferences aren't taken for its app's.
+    #[test]
+    fn odd_identifiers_name_nothing() {
+        let home = std::env::temp_dir().join(format!("waypoint-apps-mac-odd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Library/Application Support/inside")).unwrap();
+        std::fs::create_dir_all(home.join("Library/Preferences/ByHost")).unwrap();
+        std::fs::write(home.join("Library/Preferences/ByHost/com.foo.helper.plist"), "x").unwrap();
+        std::fs::write(home.join("Library/Preferences/ByHost/com.foo.0A1B-2C3D.plist"), "x").unwrap();
+        for id in [".", "..", "../../Documents", "com/../x"] {
+            let app = App { name: String::new(), version: String::new(), publisher: String::new(), id: id.into(), location: None, size: None, removal: Removal::Protected(String::new()) };
+            let app = App { removal: Removal::PackageManager(String::new()), ..app };
+            assert!(leftovers(&app, &home).is_empty(), "{id}");
+        }
+        let app = App { name: String::new(), version: String::new(), publisher: String::new(), id: "com.foo".into(), location: None, size: None, removal: Removal::PackageManager(String::new()) };
+        let found = leftovers(&app, &home);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path.ends_with("com.foo.0A1B-2C3D.plist"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
