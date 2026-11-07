@@ -416,6 +416,11 @@ impl LeftoverState {
     }
 }
 
+/// A whole file or folder left under a temporary name by a batch rename that was cut off.
+fn is_cut_off_rename(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".waypoint-renaming"))
+}
+
 pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
     let p = app.sh.palette;
     let Some(state) = app.sh.leftovers.as_mut() else { return };
@@ -424,7 +429,7 @@ pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
     let mut changed = false;
     tool_window("Unfinished copies", "leftovers-window", ctx).default_size([560.0, 320.0]).open(&mut open).show(ctx, |ui| {
         ui.label(format!("In {}", state.dir.display()));
-        ui.label(RichText::new("These were being copied when a copy was stopped or Waypoint closed. Each holds only part of a file. Copies still running are never listed.").size(12.0).color(p.dim));
+        ui.label(RichText::new("These were being copied when a copy was stopped or Waypoint closed. Each holds only part of a file, except any marked as from a rename that was cut off: those are whole, and get their old names back. Copies still running are never listed.").size(12.0).color(p.dim));
         ui.separator();
         if let Some(note) = &state.note {
             ui.label(RichText::new(note).color(p.dim));
@@ -438,6 +443,9 @@ pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     let original = fsops::leftover_original_name(&path.file_name().unwrap_or_default().to_string_lossy());
                     ui.label(RichText::new(original).strong());
+                    if is_cut_off_rename(path) {
+                        ui.label(RichText::new("whole, from a rename that was cut off").size(12.0).color(p.dim));
+                    }
                     // One found deeper down says which folder it's in.
                     if let Some(within) = path.parent().and_then(|parent| parent.strip_prefix(&state.dir).ok()).filter(|within| !within.as_os_str().is_empty()) {
                         ui.label(RichText::new(format!("in {}", within.display())).size(12.0).color(p.dim));
@@ -453,13 +461,15 @@ pub fn leftover_window(app: &mut App, ctx: &egui::Context) {
             if ui.button(format!("Move them to the {TRASH}")).on_hover_text("They can still be brought back from there").clicked() {
                 // Checked again now, in case a copy has started using one.
                 state.look();
-                trash = Some(state.found.iter().map(|(path, _, _)| path.clone()).collect::<Vec<_>>());
+                // Whole items from a cut-off rename are never binned as if they were scraps.
+                trash = Some(state.found.iter().map(|(path, _, _)| path.clone()).filter(|path| !is_cut_off_rename(path)).collect::<Vec<_>>());
             }
-            if ui.button("Keep them, renamed").on_hover_text("Gives each a plain name ending in (unfinished), so it's easy to see and open").clicked() {
+            if ui.button("Keep them, renamed").on_hover_text("Gives each a plain name ending in (unfinished), so it's easy to see and open. Items from a cut-off rename get their old names back.").clicked() {
                 state.look();
                 let mut kept = 0;
                 for (path, _, _) in &state.found {
-                    let name = format!("{} (unfinished)", fsops::leftover_original_name(&path.file_name().unwrap_or_default().to_string_lossy()));
+                    let original = fsops::leftover_original_name(&path.file_name().unwrap_or_default().to_string_lossy());
+                    let name = if is_cut_off_rename(path) { original } else { format!("{original} (unfinished)") };
                     let target = fsops::unique_path(path.parent().unwrap_or(&state.dir), std::ffi::OsStr::new(&name));
                     if crate::fsguard::place_new(path, &target).is_ok() {
                         kept += 1;

@@ -273,6 +273,11 @@ pub fn what_was_done(job: &Job) -> Option<(Vec<(PathBuf, bool)>, Job)> {
                 // inside is still a half-written leftover.
                 let there = name.is_some_and(|name| {
                     let copy = dest.join(name);
+                    // A copy into the original's own folder went under another name; the original
+                    // itself never counts as its copy.
+                    if same_place(&copy, source) {
+                        return false;
+                    }
                     match (fsops::snapshot_with(source, false), fsops::snapshot_with(&copy, false)) {
                         (Some(original), Some(now)) => {
                             now.is_dir == original.is_dir && now.size == original.size && now.items == original.items && (!now.is_dir || fsops::find_leftovers(&copy).is_empty())

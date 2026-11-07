@@ -302,17 +302,33 @@ struct Changes {
     everything: bool,
     /// The watcher reported a failure, so its watches are made again from scratch.
     lost: bool,
+    /// Some folders couldn't be watched (the system's limit, or no permission).
+    limited: bool,
 }
 
 fn make_watcher(seen: Arc<Mutex<Changes>>) -> Option<notify::RecommendedWatcher> {
     notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // The watcher itself failed (a share dropped, too many changes for its buffer): anything
-        // may have been missed, and the watches may be dead, so both are made again.
-        let Ok(event) = event else {
-            seen.everything = true;
-            seen.lost = true;
-            return;
+        let event = match event {
+            Ok(event) => event,
+            // Linux's limit on watched folders was reached, or a folder can't be watched (it can't
+            // be read, or it went): nothing was lost from the watches already made, and doing them
+            // all again would only hit the same wall, so those folders wait for the next start.
+            Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch | notify::ErrorKind::PathNotFound | notify::ErrorKind::WatchNotFound) => {
+                seen.limited = true;
+                return;
+            }
+            Err(error) if matches!(&error.kind, notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied) => {
+                seen.limited = true;
+                return;
+            }
+            // The watcher itself failed (a share dropped): anything may have been missed, and the
+            // watches may be dead, so both are made again.
+            Err(_) => {
+                seen.everything = true;
+                seen.lost = true;
+                return;
+            }
         };
         if event.need_rescan() {
             seen.everything = true;
@@ -374,6 +390,9 @@ fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Com
     let mut last_save = Instant::now();
     let mut saved_at = None;
     let mut rewatch = true;
+    // Folders that couldn't be watched are tried again, less and less often.
+    let mut rewatch_wait = ROOT_CHECK_EVERY;
+    let mut last_rewatch = Instant::now();
 
     loop {
         let wait = if indexer.busy() && !paused { Duration::ZERO } else { Duration::from_millis(400) };
@@ -421,13 +440,17 @@ fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Com
         }
         if rewatch {
             rewatch = false;
+            last_rewatch = Instant::now();
             watching = follow_roots(&mut watcher, &mut watched, &data);
         }
         if !paused {
-            let (paths, everything) = {
+            let (paths, everything, limited) = {
                 let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                (std::mem::take(&mut seen.paths), std::mem::take(&mut seen.everything))
+                (std::mem::take(&mut seen.paths), std::mem::take(&mut seen.everything), std::mem::take(&mut seen.limited))
             };
+            if limited && note.is_none() {
+                note = Some("Some folders can't be followed as they change (the system's limit on watched folders, or no permission to read them). Changes there are found at the next start.".to_owned());
+            }
             if everything {
                 indexer.check_everything();
             }
@@ -441,9 +464,13 @@ fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Com
             }
             if last_root_check.elapsed() >= ROOT_CHECK_EVERY {
                 last_root_check = Instant::now();
-                // A folder that couldn't be watched (a share not yet there) is tried again each time.
-                if !indexer.check_roots().is_empty() || !watching {
+                if !indexer.check_roots().is_empty() {
                     rewatch = true;
+                    rewatch_wait = ROOT_CHECK_EVERY;
+                } else if !watching && last_rewatch.elapsed() >= rewatch_wait {
+                    // A share not there yet, say: tried again, waiting twice as long each time, up to an hour.
+                    rewatch = true;
+                    rewatch_wait = (rewatch_wait * 2).min(Duration::from_secs(3600));
                 }
             }
         }

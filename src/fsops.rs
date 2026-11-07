@@ -2184,9 +2184,10 @@ pub type FileId = (u64, u64);
 
 /// What the disk calls a file or folder, not following a link, so two with the same size and
 /// time are still told apart. Linux hands a freed file number straight to the next new file, so
-/// there the number is mixed with the time the item's details last changed, which no program
-/// can set back: a file deleted and made again never matches. (Windows numbers carry their own
-/// reuse count.)
+/// there the number is mixed with when the item was made: a file deleted and made again never
+/// matches, while editing it, changing its permissions or tagging it doesn't change it. Where a disk
+/// doesn't keep that, the time its details last changed is used instead. (Windows numbers carry
+/// their own reuse count.)
 pub(crate) fn identity_of(path: &Path) -> Option<FileId> {
     #[cfg(unix)]
     {
@@ -2198,8 +2199,13 @@ pub(crate) fn identity_of(path: &Path) -> Option<FileId> {
             x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             x ^ (x >> 31)
         };
-        let changed = mix(meta.ctime() as u64 ^ mix(meta.ctime_nsec() as u64));
-        Some((meta.dev(), mix(meta.ino() ^ changed)))
+        let (secs, nanos) = meta
+            .created()
+            .ok()
+            .and_then(|born| born.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((meta.ctime() as u64, meta.ctime_nsec() as u64), |since| (since.as_secs(), u64::from(since.subsec_nanos())));
+        let made = mix(secs ^ mix(nanos));
+        Some((meta.dev(), mix(meta.ino() ^ made)))
     }
     #[cfg(not(unix))]
     {
@@ -2486,30 +2492,37 @@ fn copy_in_pieces(source: &Path, partial: &Path, run: &mut Run, label: &OsStr) -
 }
 
 /// Makes sure a finished copy is on the disk, not only in memory, before its original is removed.
-/// A copy of a read-only file is read-only too, so where flushing needs write access (Windows) it's
+/// Mac and Linux flush through a read-only handle, so permissions are never touched there. On
+/// Windows flushing needs write access, and a copy of a read-only file is read-only too, so that's
 /// lifted for a moment and put back.
 fn flush_to_disk(path: &Path) -> Result<(), String> {
-    let flush = || fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all());
-    let result = match flush() {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => match fs::metadata(path) {
-            Ok(meta) if meta.permissions().readonly() => {
-                let mut writable = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                writable.set_readonly(false);
-                fs::set_permissions(path, writable)
-                    .and_then(|()| flush())
-                    .and(fs::set_permissions(path, meta.permissions()))
-            }
-            _ => Err(error),
-        },
-        other => other,
+    #[cfg(not(windows))]
+    let result = fs::File::open(path).and_then(|file| file.sync_all());
+    #[cfg(windows)]
+    let result = {
+        let flush = || fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all());
+        match flush() {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => match fs::metadata(path) {
+                Ok(meta) if meta.permissions().readonly() => {
+                    let mut writable = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    writable.set_readonly(false);
+                    fs::set_permissions(path, writable).and_then(|()| flush()).and(fs::set_permissions(path, meta.permissions()))
+                }
+                _ => Err(error),
+            },
+            other => other,
+        }
     };
     result.map_err(|e| describe_error(&e))
 }
 
-/// Removes a file, even a read-only one (which Windows otherwise refuses to remove).
+/// Removes a file, even a read-only one, which Windows otherwise refuses to remove. (Mac and Linux
+/// remove read-only files as they are; a refusal there is about the folder, and changing the
+/// file's permissions would only leave it open to others.)
 fn remove_file_anyway(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
+        #[cfg(windows)]
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             let mut writable = fs::symlink_metadata(path)?.permissions();
             if !writable.readonly() {

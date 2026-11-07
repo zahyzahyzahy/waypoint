@@ -110,8 +110,7 @@ because it's signed for your own use rather than through an Apple developer acco
   menu, and clicking a column header sorts the results by that column instead. The words inside small text and code
   files, and inside Word, Excel, PowerPoint and OpenDocument files, can be indexed too, for `content:word` (only the
   text inside a document is unpacked, never its pictures or macros). Changes are followed as
-  they happen; at start, when a drive comes back, and whenever the watcher loses track, every folder is read through
-  in the background, so files edited while Waypoint wasn't watching are caught. A drive that isn't connected keeps its
+  they happen; at start and when a drive comes back, every folder is read through in the background, so files edited while Waypoint wasn't watching are caught. A drive that isn't connected keeps its
   items, marked as not connected; folders that can't be watched yet are tried again every few seconds. The index is saved, compressed, in Waypoint's own data folder,
   replaced whole each time; a damaged one is noticed and built again. Pause, resume and rebuild are on the same page.
 - **Right-click menu:** choose what it shows under Settings, Right-click menu, separately for files and for inside

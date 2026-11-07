@@ -73,7 +73,8 @@ background thread and only touches what's on screen. Roughly in the order they'd
   there's no redo; deleting for good and emptying the trash can't be undone, and restoring from the trash isn't kept
   for retrying after a restart; an interrupted duplicate, link, resize or extraction can't tell how far it got, so it's
   offered again whole; an interrupted copy counts an item as done only if what's in the destination matches it by size and item count,
-  so a copy that went to "name - Copy" because the name was taken is offered again; a permanent delete takes its
+  so a copy cut off on its way to "name - Copy" (because the name was taken) is offered again unless what already
+  had the name matches the original; a permanent delete takes its
   notes of how each item looked when it starts, not when it was asked for, so one queued behind a long job deletes
   what's there by then (retries are checked against the first notes);
   undo after a copy of more than 200 files checks the rest by size and time only, and jobs of more than 20,000 items
@@ -82,7 +83,8 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - **Search index, what's left:** words inside PDFs (plain text, code and office documents are read; a PDF's text
   needs its fonts' character maps to come out right, which is more than a small reader can promise);
   low priority on Mac and Linux (only Windows lowers the thread's priority, elsewhere it's paced with short rests);
-  every full check (at start, after the watcher lost track, when a drive comes back) reads every folder, which on a
+  a full check at start and when a drive comes back reads every folder (after the watcher loses track,
+  only folders whose date changed are read, as that can happen often), which on a
   big Mac or Linux tree costs one look per file in the background; a folder renamed or moved is read again rather than moved inside the index; when more than 20,000 match,
   a clicked column sorts the ones kept, which the index picks by the nearest order it has (name, newest or biggest;
   for smallest-first and other columns, the best matches are sorted); on Linux, very large trees can run out of the

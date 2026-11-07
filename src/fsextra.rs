@@ -782,7 +782,12 @@ pub fn run_batch(plan: &[(PathBuf, String)]) -> Result<usize, String> {
     for (index, (from, _)) in plan.iter().enumerate() {
         let parent = from.parent().ok_or("This can't be renamed.")?;
         let name = from.file_name().unwrap_or_default().to_string_lossy();
-        let temporary = parent.join(format!(".{name}.{}.waypoint-renaming", stamp.wrapping_add(index as u64)));
+        // A long name is shortened in the temporary one, which mustn't go past the disk's limit.
+        let mut cut = name.len().min(100);
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let temporary = parent.join(format!(".{}.{}.waypoint-renaming", &name[..cut], stamp.wrapping_add(index as u64)));
         if let Err(error) = place_new(from, &temporary) {
             return Err(put_back(&staged, describe_error(&error)));
         }
@@ -971,6 +976,18 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("y.txt")).unwrap(), "someone else's");
         assert_eq!((fs::read_to_string(&a).unwrap(), fs::read_to_string(&b).unwrap()), ("a".into(), "b".into()));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "no temporary names are left");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A name near the disk's length limit still renames: the temporary name doesn't grow past it.
+    #[test]
+    fn long_names_rename_too() {
+        let dir = sandbox("long");
+        let long = format!("{}.txt", "a".repeat(240));
+        fs::write(dir.join(&long), "x").unwrap();
+        let plan = vec![(dir.join(&long), format!("{}.txt", "b".repeat(240)))];
+        assert_eq!(run_batch(&plan).unwrap(), 1);
+        assert!(dir.join(&plan[0].1).exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

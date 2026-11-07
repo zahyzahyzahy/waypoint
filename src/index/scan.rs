@@ -228,11 +228,14 @@ pub struct Indexer {
     full_check: bool,
     /// Another was asked for meanwhile, so one more starts when this one's done.
     check_again: bool,
+    /// The look under way reads every folder, not only those whose time changed: at start and when
+    /// a drive comes back, when anything may have changed unseen.
+    thorough: bool,
 }
 
 impl Indexer {
     pub fn new(data: Arc<RwLock<Index>>, config: Config) -> Indexer {
-        Indexer { data, config, queue: VecDeque::new(), seen: Seen::default(), dirty: false, changed_at: None, full_check: false, check_again: false }
+        Indexer { data, config, queue: VecDeque::new(), seen: Seen::default(), dirty: false, changed_at: None, full_check: false, check_again: false, thorough: false }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Index> {
@@ -301,6 +304,7 @@ impl Indexer {
         self.queue.extend(work);
         // Everything is looked at, which is a full check.
         self.full_check = self.busy();
+        self.thorough = self.full_check;
         self.check_again = false;
         if changed {
             self.changed();
@@ -346,6 +350,7 @@ impl Indexer {
                         // Anything may have changed while it was away (or it may be another drive
                         // at the same place), so it's read through, not only looked at.
                         self.full_check = true;
+                        self.thorough = true;
                         self.queue.push_back(Work::Check(item, path.clone(), 0));
                     }
                     changes.push((path, now));
@@ -410,10 +415,11 @@ impl Indexer {
                         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() && !is_root => Outcome::Gone(id),
                         Ok(meta) => {
                             let now = stamp_of(meta.modified().ok());
-                            // A file edited in place doesn't change its folder's time, so a full
-                            // check (at start, after the watcher lost track, or when a drive comes
-                            // back) reads every folder; between those the watcher says what changed.
-                            if now == stored && !self.full_check {
+                            // A file edited in place doesn't change its folder's time, so a thorough
+                            // check (at start, or when a drive comes back) reads every folder; between
+                            // those the watcher says what changed. After the watcher lost track, only
+                            // folders whose time changed are read, as that can happen often.
+                            if now == stored && !self.thorough {
                                 Outcome::Same(id, path, depth)
                             } else {
                                 let found = self.read_folder(&path, depth);
@@ -450,6 +456,7 @@ impl Indexer {
         }
         if self.queue.is_empty() {
             self.full_check = false;
+            self.thorough = false;
             if std::mem::take(&mut self.check_again) {
                 self.check_everything();
             }

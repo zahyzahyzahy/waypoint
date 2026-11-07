@@ -516,13 +516,17 @@ fn write_file(target: &Path, data: &mut dyn Read, modified: Option<SystemTime>, 
         let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
         let mut piece = vec![0u8; 1 << 20];
         loop {
-            let read = data.read(&mut piece)?;
+            let read = match data.read(&mut piece) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if read == 0 {
                 break;
             }
             out.write_all(&piece[..read])?;
             if !done(read as u64) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, STOPPED));
+                return Err(io::Error::other(STOPPED));
             }
         }
         if let Some(modified) = modified {
@@ -598,7 +602,7 @@ pub fn extract(archive: &Path, inner: &str, dest: &Path, stop: &AtomicBool, done
     // "READ.ME" on Windows or a Mac) goes under a free name, rather than failing everything.
     let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut put = |target: &Path, data: &mut dyn Read, modified: Option<SystemTime>, done: &mut dyn FnMut(u64) -> bool| -> Result<(), String> {
-        let stopped = |error: io::Error| if error.kind() == io::ErrorKind::Interrupted { STOPPED.to_owned() } else { describe_error(&error) };
+        let stopped = |error: io::Error| if error.kind() == io::ErrorKind::Other && error.to_string() == STOPPED { STOPPED.to_owned() } else { describe_error(&error) };
         if single.is_some() {
             write_file(target, data, modified, done).map_err(stopped)?;
             made.set(true);
