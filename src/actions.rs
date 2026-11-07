@@ -843,7 +843,7 @@ impl App {
     /// deleted stays with the trash.
     fn undo_last(&mut self, _ctx: &egui::Context) {
         let undoable = {
-            let list = self.sh.worker.transfers.lock().unwrap();
+            let list = self.sh.worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let can = |id: &u64| list.iter().any(|transfer| transfer.id == *id && transfer.can_undo());
             self.sh.undo.retain(|id| can(id));
             self.sh.undo.pop()

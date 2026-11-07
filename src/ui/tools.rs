@@ -258,7 +258,7 @@ pub fn duplicate_window(app: &mut App, ctx: &egui::Context) {
         }
     }
     if let Some((id, paths)) = state.pending.clone() {
-        let ended = sh.worker.transfers.lock().unwrap().iter().find(|t| t.id == id).and_then(|t| (!matches!(t.state, fsops::TransferState::Queued | fsops::TransferState::Running)).then(|| t.message.clone()));
+        let ended = sh.worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|t| t.id == id).and_then(|t| (!matches!(t.state, fsops::TransferState::Queued | fsops::TransferState::Running)).then(|| t.message.clone()));
         if let Some(message) = ended {
             state.pending = None;
             state.settle(&paths, &message);

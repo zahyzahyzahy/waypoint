@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
@@ -248,6 +248,17 @@ pub enum ListMsg {
     Done(Option<String>),
 }
 
+/// The next message from a listing, if one is waiting. A reader that went away without saying
+/// it was done (it failed on something it couldn't handle) is reported as done with a problem,
+/// so the folder never shows "loading" for ever.
+pub fn next_message(rx: &Receiver<ListMsg>) -> Option<ListMsg> {
+    match rx.try_recv() {
+        Ok(message) => Some(message),
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(ListMsg::Done(Some("Reading this stopped unexpectedly. Try opening it again.".into()))),
+    }
+}
+
 /// Reads a folder on its own thread, sending results in small batches so the first
 /// rows appear immediately. The thread stops once the receiver is dropped.
 pub fn spawn_list(dir: PathBuf, ctx: egui::Context) -> Receiver<ListMsg> {
@@ -363,7 +374,7 @@ impl Walk {
 
     /// The next folder to read, or None once nothing's left and no other thread can add more.
     fn next(&self) -> Option<(PathBuf, usize)> {
-        let mut state = self.queue.lock().unwrap();
+        let mut state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if self.halted() {
                 return None;
@@ -381,7 +392,7 @@ impl Walk {
     }
 
     fn finished(&self, folders: Vec<(PathBuf, usize)>) {
-        let mut state = self.queue.lock().unwrap();
+        let mut state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         state.0.extend(folders);
         state.1 -= 1;
         self.more.notify_all();
@@ -400,7 +411,7 @@ impl Walk {
                     let Ok(meta) = item.metadata() else { continue };
                     let path = item.path();
                     let walk_into = meta.is_dir() && depth < crate::fsguard::MOST_DEPTH && !left_out_of_search(&path) && self.home.as_deref() != Some(path.as_path());
-                    if walk_into && self.seen.lock().unwrap().first_folder(&path, &meta) {
+                    if walk_into && self.seen.lock().unwrap_or_else(PoisonError::into_inner).first_folder(&path, &meta) {
                         folders.push((path.clone(), depth + 1));
                     }
                     let name = item.file_name().to_string_lossy().into_owned();
@@ -1428,9 +1439,9 @@ impl Worker {
         let (shared, stop, hold, list, running, saved) = (progress.clone(), cancel.clone(), paused.clone(), transfers.clone(), running_id.clone(), journal.clone());
         // Once nothing is waiting or running, the progress bar goes.
         let settle = |shared: &Mutex<Progress>, list: &Mutex<Vec<Transfer>>| {
-            let idle = !list.lock().unwrap().iter().any(|transfer| transfer.state.is_active());
+            let idle = !list.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|transfer| transfer.state.is_active());
             if idle {
-                shared.lock().unwrap().running = false;
+                shared.lock().unwrap_or_else(PoisonError::into_inner).running = false;
             }
         };
         std::thread::spawn(move || {
@@ -1449,7 +1460,7 @@ impl Worker {
                             // that entry has been cleared from the history meanwhile, this one
                             // stays instead, as a failure, so what's left isn't lost unseen.
                             {
-                                let mut list = list.lock().unwrap();
+                                let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
                                 let original = list.iter().any(|transfer| transfer.id == of);
                                 if original {
                                     list.retain(|transfer| transfer.id != id);
@@ -1478,7 +1489,7 @@ impl Worker {
                     job.note_how_they_look();
                 }
                 let skip = {
-                    let mut list = list.lock().unwrap();
+                    let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
                     let skip = match list.iter_mut().find(|transfer| transfer.id == id) {
                         Some(transfer) if transfer.stop_before_start => {
                             transfer.state = TransferState::Stopped;
@@ -1517,7 +1528,21 @@ impl Worker {
                 hold.store(false, AtomicOrdering::Relaxed);
                 running.store(id, AtomicOrdering::Relaxed);
                 let started = Instant::now();
-                let mut result = run_job(&job, &shared, &stop, &hold, &ctx);
+                // A job that fails on something it can't handle (a bug) is reported as failed, and the
+                // list goes on: later jobs never wait behind it for ever. It isn't offered again, since
+                // what it got to is unknown.
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&job, &shared, &stop, &hold, &ctx)));
+                let mut result = ran.unwrap_or_else(|_| JobResult {
+                    id,
+                    message: "Something went wrong part way through, so it was stopped. Check what it had got to before trying again.".into(),
+                    errors: 1,
+                    undo: None,
+                    stopped: false,
+                    left: Vec::new(),
+                    tried: Vec::new(),
+                    left_steps: Vec::new(),
+                    failures: Vec::new(),
+                });
                 result.id = id;
                 running.store(0, AtomicOrdering::Relaxed);
                 if !left_alone.is_empty() {
@@ -1543,8 +1568,8 @@ impl Worker {
                     left
                 });
                 {
-                    let bytes = shared.lock().unwrap().total;
-                    let mut list = list.lock().unwrap();
+                    let bytes = shared.lock().unwrap_or_else(PoisonError::into_inner).total;
+                    let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(transfer) = list.iter_mut().find(|transfer| transfer.id == id) {
                         transfer.state = if result.stopped {
                             TransferState::Stopped
@@ -1571,7 +1596,7 @@ impl Worker {
                     crate::history::prune(&mut list, crate::history::now_ms());
                     keep(&saved, &list);
                 }
-                let mut state = shared.lock().unwrap();
+                let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 state.running = false;
                 state.finished.push(result);
                 drop(state);
@@ -1594,11 +1619,11 @@ impl Worker {
         transfer.dest = job.dest.clone();
         transfer.job = Some(job.clone());
         {
-            let mut list = self.transfers.lock().unwrap();
+            let mut list = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
             list.push(transfer);
             keep(&self.journal, &list);
         }
-        self.progress.lock().unwrap().running = true;
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner).running = true;
         let _ = self.tx.send((id, job));
         id
     }
@@ -1630,7 +1655,7 @@ impl Worker {
             }
         }
         let undoable = transfer.undo.is_some();
-        let mut list = self.transfers.lock().unwrap();
+        let mut list = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
         list.push(transfer);
         crate::history::prune(&mut list, crate::history::now_ms());
         keep(&self.journal, &list);
@@ -1641,7 +1666,7 @@ impl Worker {
     pub fn stop(&self, id: u64) {
         if self.running_id.load(AtomicOrdering::Relaxed) == id {
             self.cancel.store(true, AtomicOrdering::Relaxed);
-        } else if let Some(transfer) = self.transfers.lock().unwrap().iter_mut().find(|transfer| transfer.id == id && transfer.state == TransferState::Queued) {
+        } else if let Some(transfer) = self.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter_mut().find(|transfer| transfer.id == id && transfer.state == TransferState::Queued) {
             transfer.stop_before_start = true;
         }
     }
@@ -1653,7 +1678,7 @@ impl Worker {
     /// came from keeps what's left, with the reason.
     pub fn retry(&self, id: u64) -> Result<u64, String> {
         let job = {
-            let mut list = self.transfers.lock().unwrap();
+            let mut list = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
             let transfer = list.iter_mut().find(|transfer| transfer.id == id).ok_or("That's no longer in the history.")?;
             let mut job = transfer.retry.take().ok_or("Nothing is left to try again.")?;
             transfer.note = None;
@@ -1667,7 +1692,7 @@ impl Worker {
     /// runs, and if any fail nothing at all is undone.
     pub fn undo(&self, id: u64) -> Result<u64, String> {
         let job = {
-            let mut list = self.transfers.lock().unwrap();
+            let mut list = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
             let underway = list.iter().any(|other| other.state.is_active() && other.job.as_ref().and_then(|job| job.undo.as_ref()).is_some_and(|undo| undo.of == id));
             let transfer = list.iter_mut().find(|transfer| transfer.id == id).ok_or("That's no longer in the history.")?;
             let problem = if transfer.undone {
@@ -1694,7 +1719,7 @@ impl Worker {
 
     /// Forgets every finished job. Nothing on the disk is touched.
     pub fn clear_finished(&self) {
-        let mut list = self.transfers.lock().unwrap();
+        let mut list = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
         list.retain(|transfer| transfer.state.is_active());
         keep(&self.journal, &list);
     }
@@ -1750,7 +1775,7 @@ impl Run<'_> {
     fn advance(&mut self, amount: u64, label: &OsStr) {
         self.done += amount;
         if self.last_update.elapsed() >= Duration::from_millis(50) {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.done = self.done;
             state.label = label.to_string_lossy().into_owned();
             drop(state);
@@ -1762,7 +1787,7 @@ impl Run<'_> {
 
 fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &AtomicBool, ctx: &egui::Context) -> JobResult {
     {
-        let mut state = shared.lock().unwrap();
+        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
         state.running = true;
         state.done = 0;
         state.total = 0;
@@ -1785,7 +1810,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             })
             .sum(),
     };
-    shared.lock().unwrap().total = total;
+    shared.lock().unwrap_or_else(PoisonError::into_inner).total = total;
     let mut run = Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable: matches!(job.kind, JobKind::Move | JobKind::Undo | JobKind::Sync) };
     let mut left = Vec::new();
     let mut tried = Vec::new();
@@ -2270,14 +2295,14 @@ pub struct Active(PathBuf);
 
 impl Active {
     pub fn new(path: &Path) -> Active {
-        ACTIVE.lock().unwrap().push(path.to_path_buf());
+        ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_path_buf());
         Active(path.to_path_buf())
     }
 }
 
 impl Drop for Active {
     fn drop(&mut self) {
-        let mut active = ACTIVE.lock().unwrap();
+        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = active.iter().position(|path| *path == self.0) {
             active.swap_remove(at);
         }
@@ -2286,7 +2311,7 @@ impl Drop for Active {
 
 /// Work in progress left behind by a copy that was cut off, as opposed to one still running.
 pub fn is_abandoned(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| is_leftover_name(&name.to_string_lossy())) && !ACTIVE.lock().unwrap().iter().any(|active| active == path)
+    path.file_name().is_some_and(|name| is_leftover_name(&name.to_string_lossy())) && !ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|active| active == path)
 }
 
 /// The name a leftover was going to have: ".report.pdf.waypoint-partial" was "report.pdf".
@@ -2632,7 +2657,7 @@ mod tests {
     fn wait_until(worker: &Worker, id: u64, wanted: &[TransferState]) -> TransferState {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let state = worker.transfers.lock().unwrap().iter().find(|t| t.id == id).map(|t| t.state).unwrap();
+            let state = worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|t| t.id == id).map(|t| t.state).unwrap();
             if wanted.contains(&state) || Instant::now() > deadline {
                 return state;
             }
@@ -2664,7 +2689,7 @@ mod tests {
         assert_eq!(fs::read(dest.join("big.bin")).unwrap().len(), fs::read(&big).unwrap().len());
         assert_eq!(wait_until(&worker, second, &[TransferState::Stopped]), TransferState::Stopped);
         assert!(!dest.join("small.txt").exists(), "a job stopped while waiting never runs");
-        assert!(worker.transfers.lock().unwrap().iter().any(|t| t.id == second && t.retry.is_some()), "and can still be run later");
+        assert!(worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.id == second && t.retry.is_some()), "and can still be run later");
     }
 
     #[test]
@@ -2848,9 +2873,9 @@ mod tests {
         let undo = worker.undo(id).unwrap();
         assert_eq!(wait_until(&worker, undo, &[TransferState::Done, TransferState::Failed]), TransferState::Done);
         assert!(old.exists() && !sandbox.0.join("final.txt").exists());
-        assert!(worker.transfers.lock().unwrap().iter().any(|t| t.id == id && t.undone));
+        assert!(worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.id == id && t.undone));
         assert!(worker.undo(id).is_err(), "it can't be undone twice");
-        assert_eq!(worker.transfers.lock().unwrap().iter().find(|t| t.id == undo).unwrap().kind, JobKind::Undo);
+        assert_eq!(worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|t| t.id == undo).unwrap().kind, JobKind::Undo);
     }
 
     #[test]
@@ -2868,7 +2893,7 @@ mod tests {
 
         let worker = Worker::with_history(egui::Context::default(), Some(file.clone()));
         assert!(worker.keeps_history() && worker.history_note.is_none());
-        let state = worker.transfers.lock().unwrap().iter().find(|t| t.id == 41).map(|t| t.state);
+        let state = worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|t| t.id == 41).map(|t| t.state);
         assert_eq!(state, Some(TransferState::Interrupted));
         assert!(!dest.join("a.txt").exists(), "an interrupted job isn't run again by itself");
         let retried = worker.retry(41).unwrap();
@@ -2900,10 +2925,10 @@ mod tests {
         fs::remove_file(&source).unwrap();
         let retried = worker.retry(41).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        while worker.transfers.lock().unwrap().iter().any(|t| t.id == retried) && Instant::now() < deadline {
+        while worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.id == retried) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let list = worker.transfers.lock().unwrap();
+        let list = worker.transfers.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(!list.iter().any(|t| t.id == retried), "the refused retry leaves the list");
         let original = list.iter().find(|t| t.id == 41).unwrap();
         assert!(original.retry.is_some(), "what's left is kept to try again later");
@@ -3300,13 +3325,13 @@ mod tests {
         let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
         let kept = Mutex::new(Vec::new());
         let discard = |path: &Path| {
-            kept.lock().unwrap().push(fs::read_to_string(path).unwrap());
+            kept.lock().unwrap_or_else(PoisonError::into_inner).push(fs::read_to_string(path).unwrap());
             fs::remove_file(path).map_err(|e| e.to_string())
         };
         let copy = |from: &Path, to: &Path| SyncStep::Copy { from: from.to_path_buf(), to: to.to_path_buf(), from_was: snapshot(from).unwrap(), to_was: snapshot(to) };
         apply_step(&copy(&from, &to), &mut run, &discard).unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "new words");
-        assert_eq!(*kept.lock().unwrap(), ["old words"], "the old version was handed over to be kept");
+        assert_eq!(*kept.lock().unwrap_or_else(PoisonError::into_inner), ["old words"], "the old version was handed over to be kept");
         assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 1, "nothing staged is left");
 
         // A new item never lands on something that appeared since the comparison.
@@ -3327,7 +3352,7 @@ mod tests {
         let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
         let discarded = Mutex::new(0);
         let discard = |path: &Path| {
-            *discarded.lock().unwrap() += 1;
+            *discarded.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             fs::remove_file(path).map_err(|e| e.to_string())
         };
         let step = SyncStep::Copy { from: from.clone(), to: to.clone(), from_was: snapshot(&from).unwrap(), to_was: snapshot(&to) };
@@ -3349,7 +3374,7 @@ mod tests {
         assert!(apply_step(&trash, &mut run, &discard).is_err());
         let gone = SyncStep::Trash { path: sandbox.0.join("right/missing.txt"), was: snapshot(&to).unwrap() };
         assert!(apply_step(&gone, &mut run, &discard).unwrap_err().contains("gone"));
-        assert_eq!(*discarded.lock().unwrap(), 0, "nothing was discarded");
+        assert_eq!(*discarded.lock().unwrap_or_else(PoisonError::into_inner), 0, "nothing was discarded");
         assert_eq!(fs::read_dir(sandbox.0.join("right")).unwrap().count(), 1, "nothing staged is left");
     }
 
@@ -3468,7 +3493,7 @@ mod tests {
         let id = worker.queue(Job::new(JobKind::Copy, vec![good, missing.clone()], Some(dest.clone())));
         let deadline = Instant::now() + Duration::from_secs(10);
         let state = loop {
-            let state = worker.transfers.lock().unwrap().iter().find(|t| t.id == id).map(|t| t.state);
+            let state = worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|t| t.id == id).map(|t| t.state);
             if !matches!(state, Some(TransferState::Queued | TransferState::Running)) || Instant::now() > deadline {
                 break state;
             }
@@ -3476,7 +3501,7 @@ mod tests {
         };
         assert_eq!(state, Some(TransferState::Failed));
         assert!(dest.join("good.txt").exists());
-        let list = worker.transfers.lock().unwrap();
+        let list = worker.transfers.lock().unwrap_or_else(PoisonError::into_inner);
         let retry = list.iter().find(|t| t.id == id).unwrap().retry.as_ref().unwrap();
         assert_eq!(retry.sources, [missing]);
         assert_eq!(retry.dest.as_deref(), Some(dest.as_path()));

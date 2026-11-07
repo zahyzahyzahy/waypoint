@@ -723,11 +723,14 @@ impl Pane {
         let mut finished = Vec::new();
         self.tree_rx.retain_mut(|(path, depth, rx, buffer)| {
             let mut done = false;
-            while let Ok(message) = rx.try_recv() {
+            while let Some(message) = fsops::next_message(rx) {
                 match message {
                     ListMsg::Batch(batch) => buffer.extend(batch),
                     ListMsg::Note(_) => {}
-                    ListMsg::Done(_) => done = true,
+                    ListMsg::Done(_) => {
+                        done = true;
+                        break;
+                    }
                 }
             }
             if done {
@@ -793,7 +796,7 @@ impl Pane {
 
         let mut done = false;
         if let Some(rx) = &self.list_rx {
-            while let Ok(message) = rx.try_recv() {
+            while let Some(message) = fsops::next_message(rx) {
                 match message {
                     ListMsg::Batch(batch) => {
                         needs_fonts |= check_fonts && batch.iter().any(|e| theme::needs_extra_fonts(&e.name));
@@ -808,6 +811,7 @@ impl Pane {
                     ListMsg::Done(error) => {
                         self.error = error;
                         done = true;
+                        break;
                     }
                 }
             }

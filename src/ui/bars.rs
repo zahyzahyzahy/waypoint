@@ -1027,14 +1027,14 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
         }
 
         let (running, done, total, label) = {
-            let state = app.sh.worker.progress.lock().unwrap();
+            let state = app.sh.worker.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (state.running, state.done, state.total, state.label.clone())
         };
         if running {
             let fraction = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
             let bar = ui.add(egui::ProgressBar::new(fraction).desired_width(140.0).desired_height(6.0)).interact(Sense::click());
             let paused = app.sh.worker.is_paused();
-            let waiting = app.sh.worker.transfers.lock().unwrap().iter().filter(|t| t.state == fsops::TransferState::Queued).count();
+            let waiting = app.sh.worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|t| t.state == fsops::TransferState::Queued).count();
             let mut text = if paused { format!("Paused · {label}") } else { label };
             if waiting > 0 {
                 text.push_str(&format!("   ·   {waiting} waiting"));

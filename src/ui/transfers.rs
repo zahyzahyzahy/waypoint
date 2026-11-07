@@ -279,7 +279,7 @@ fn contents(app: &mut App, ui: &mut Ui) {
     let view = &mut sh.history_view;
     let worker = &sh.worker;
     let (done, total, label) = {
-        let state = worker.progress.lock().unwrap();
+        let state = worker.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.done, state.total, state.label.clone())
     };
     let paused = worker.is_paused();
@@ -306,7 +306,7 @@ fn contents(app: &mut App, ui: &mut Ui) {
 
     let words: Vec<String> = view.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
     let (rows, matching, everything, finished) = {
-        let list = worker.transfers.lock().unwrap();
+        let list = worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let wanted = |transfer: &&Transfer| view.state.admits(transfer) && view.kind.admits(transfer.kind) && matches_search(transfer, &words);
         let matching = list.iter().filter(wanted).count();
         let rows: Vec<Row> = list.iter().rev().filter(wanted).take(MOST_ROWS).map(Row::of).collect();

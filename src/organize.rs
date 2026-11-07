@@ -1167,7 +1167,7 @@ mod tests {
         let ids: Vec<u64> = jobs.into_iter().map(|job| worker.queue(job)).collect();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
-            let list = worker.transfers.lock().unwrap();
+            let list = worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if ids.iter().all(|id| list.iter().any(|t| t.id == *id && !t.state.is_active())) {
                 break;
             }
@@ -1205,7 +1205,7 @@ mod tests {
         assert!(!note.exists());
         assert_eq!(fs::read_to_string(sandbox.0.join("Backup/song.mp3")).unwrap(), "music");
         assert!(song.exists(), "a copy leaves the original");
-        let list = worker.transfers.lock().unwrap();
+        let list = worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(list.iter().any(|t| t.title.starts_with("Renaming")), "a rename in place says so");
         assert_eq!(list.iter().filter(|t| t.can_undo()).count(), 3, "every job can be undone");
         // Undoing the copy would send its copy to the real trash, so only the moves are undone here.
@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(ids.len(), 2);
         let undo_ids: Vec<u64> = ids.iter().map(|id| worker.undo(*id).unwrap()).collect();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while std::time::Instant::now() < deadline && !worker.transfers.lock().unwrap().iter().filter(|t| undo_ids.contains(&t.id)).all(|t| !t.state.is_active()) {
+        while std::time::Instant::now() < deadline && !worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|t| undo_ids.contains(&t.id)).all(|t| !t.state.is_active()) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(fs::read_to_string(&photo).unwrap(), "photo", "moved back under its old name");
@@ -1233,7 +1233,7 @@ mod tests {
             fs::create_dir_all(folder).unwrap();
         }
         let worker = run_jobs(jobs(&plan));
-        let list = worker.transfers.lock().unwrap();
+        let list = worker.transfers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let transfer = &list[0];
         assert_eq!(transfer.state, fsops::TransferState::Failed, "{}", transfer.message);
         assert_eq!(transfer.errors, 1);

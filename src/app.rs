@@ -946,7 +946,7 @@ impl App {
             theme::load_extra_fonts(ctx.clone());
         }
 
-        let finished = std::mem::take(&mut self.sh.worker.progress.lock().unwrap().finished);
+        let finished = std::mem::take(&mut self.sh.worker.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finished);
         for result in finished {
             if result.undo.is_some() {
                 self.sh.undo.push(result.id);
