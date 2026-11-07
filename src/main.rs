@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod apps;
 mod archive;
 mod commands;
 mod diskuse;

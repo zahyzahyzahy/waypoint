@@ -454,6 +454,8 @@ pub struct Shared {
     pub remote_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The Remote storage window, while it's open.
     pub remote_manager: Option<crate::ui::remote::ManagerState>,
+    /// The Remove apps window, while it's open.
+    pub apps: Option<crate::ui::apps::AppsState>,
     pub changed: Arc<AtomicBool>,
     pub changed_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     pub reload_due: Option<Instant>,
@@ -698,6 +700,7 @@ impl App {
             transfers_shown_for: 0,
             remote_changed: Default::default(),
             remote_manager: None,
+            apps: None,
             changed,
             changed_paths,
             reload_due: None,

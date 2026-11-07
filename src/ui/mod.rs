@@ -15,6 +15,7 @@ pub mod tools;
 pub mod organize;
 pub mod space;
 pub mod remote;
+pub mod apps;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,6 +106,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     space::window(app, &ui.ctx().clone());
     tools::leftover_window(app, &ui.ctx().clone());
     remote::window(app, &ui.ctx().clone());
+    apps::window(app, &ui.ctx().clone());
     overlays::modal(app, ui);
 }
 

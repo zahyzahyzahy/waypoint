@@ -615,6 +615,11 @@ impl App {
                 }
                 self.sh.space = Some(crate::ui::space::SpaceState::new(dir, self.sh.active_panel, ctx));
             }
+            A::RemoveApps => {
+                if self.sh.apps.is_none() {
+                    self.sh.apps = Some(crate::ui::apps::AppsState::new(ctx));
+                }
+            }
             A::FindDuplicates => {
                 let chosen: Vec<PathBuf> = self.pane().selected_entries().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
                 let root = match &chosen[..] {
