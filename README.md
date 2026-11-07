@@ -142,7 +142,8 @@ because it's signed for your own use rather than through an Apple developer acco
   running one, stop waiting ones, and retry what failed or wasn't reached. The list is kept between runs (the last 500
   jobs, for 90 days) and can be searched by name or folder and filtered by result and kind. Each entry can be retried,
   leaving out anything that's no longer there (deleting or binning again asks first; a retried delete also leaves
-  alone anything that has changed since, or been replaced by another file, and says so), or undone. An undo first checks
+  alone anything that has changed since, or been replaced by another file, and says so; a delete waiting its turn
+  leaves alone anything changed after you asked), or undone. An undo first checks
   that everything the job made or moved is still there and unchanged, down to a fingerprint of the bytes, and that
   nothing new is where an item would go back to; if anything has changed it refuses and says what, and nothing is
   ever replaced. If Waypoint closes while a job is running, the next start shows it as interrupted, with which items
@@ -150,6 +151,35 @@ because it's signed for your own use rather than through an Apple developer acco
   by itself. The history is saved as compressed JSON in Waypoint's data folder (names, places, times and messages,
   never file contents); a file that can't be read is put aside and a new one started. Clear history forgets it all,
   after asking, without touching any files.
+- **Transfer details and control:** while a job runs, Transfers shows where it's from and going, the file now (with its
+  own bar for big files), how many files are done of how many, what's left, anything skipped and problems so far, the
+  speed, the time left and a graph of the last minute's speed. Waiting jobs can be moved earlier or later, or run next.
+  Transfers opens by itself only for jobs that take more than a couple of seconds. Under Settings, Copying and moving:
+  what to do when a name is taken (keep both, which is the default; skip; or replace only an older file, which goes to
+  the trash, never deleted; folders are never merged), checking each copy against its original byte for byte before it
+  takes its name, and a speed limit.
+- **Remote storage:** SFTP, FTP and FTPS, WebDAV (Nextcloud, ownCloud, many NAS boxes) and S3-compatible storage
+  (Amazon S3, Backblaze B2, Wasabi, Cloudflare R2, MinIO and others) open like folders, in tabs, with their own path bar,
+  Up, Back and bookmarks. Add connections under Remote in the sidebar or Remote storage in the Go menu; Test checks one
+  before saving it. Copy, cut and paste, send to the other panel, duplicate, rename, new folder and delete work on them,
+  and copies to, from and between servers go through Transfers with progress, Stop and retry. An upload goes under a
+  temporary name and is only renamed once whole, and never replaces anything; a download only takes its name once whole.
+  Opening a file on a server fetches a temporary copy. Secure connections are the default; plain FTP and plain HTTP
+  are warned against. Waypoint uses the system's own `curl` (FTP, WebDAV, S3) and OpenSSH `sftp` (with your keys, agent
+  and known servers), so it adds no network library. A server is trusted the first time it's met, and one whose
+  identity has changed is refused. Passwords are kept in Windows Credential Manager or the Mac's Keychain if you ask,
+  and otherwise only until Waypoint closes (always so on Linux); they reach `curl` and `ssh` through a pipe or a
+  one-time local hand-over, never on a command line. Servers have no trash: deleting there asks first.
+- **Remove apps:** in the command list. Pick an installed app (Mac bundles, Windows programs, Linux apps and Flatpaks)
+  to see everything it keeps on this computer, each with why it's thought to belong to it and its size. What's named by
+  the app's own identifier or inside its install folder is ticked; anything matched by name alone is marked "probably"
+  and never ticked by itself, and a folder shared with other apps is marked shared. Documents, Desktop, Downloads, your
+  home folder and system folders are never proposed, and system apps can't be removed. Windows programs are removed by
+  their own uninstaller, Flatpaks by Flatpak, and apps from Linux packages by your package manager (Waypoint says how);
+  then what's chosen goes to the trash through Transfers, after a confirmation that says how many are only thought to
+  belong. On a Mac it also lists what apps removed earlier left in the Library.
+- **Several Waypoints at once:** each tells the others which folders it's copying into, so one never lists another's
+  copy in progress as unfinished.
 - **Compare and sync:** "Select what differs from the next panel" compares the contents of files, not just names and
   sizes. Compare and sync (Cmd/Ctrl+Shift+Y) lists every difference between two panels' folders and what it will do:
   left to right, right to left or both ways, optionally moving what's only on the other side to the trash. Nothing

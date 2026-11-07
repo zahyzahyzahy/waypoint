@@ -56,6 +56,11 @@ background thread and only touches what's on screen. Roughly in the order they'd
   - Sync treats names differing only in case as conflicts.
   - Speed: big folders sort, filter and group faster, with no per-frame work for big selections or the pattern
     dialog. Picture memory is budgeted, and pictures decode on more threads.
+- Remote storage (SFTP, FTP/FTPS, WebDAV, S3) browsed like folders and copied through Transfers, a richer Transfers
+  window with checked copies, taken-name choices, a speed limit and queue order, and Remove apps. Also: binning on a
+  drive without a Recycle Bin is asked as a permanent delete; several Waypoints don't take each other's copies in
+  progress for leftovers; a queued delete leaves alone what changed after it was asked; Windows paths longer than 260
+  characters copy and move; folders reached through a link (a Mac's /tmp and /var) follow changes.
 
 ## Worth some thought
 
@@ -92,6 +97,23 @@ background thread and only touches what's on screen. Roughly in the order they'd
 
 - **7z archives:** need a 7z library, which would add weight, so they're left out for now.
 - **Making TAR archives:** only ZIPs are made at the moment.
+- **Remote storage, what's left:** an internal place inside Waypoint rather than a system mount (drives in Finder or
+  Explorer would need FUSE, macFUSE or WinFsp, large platform-specific additions); no previews, thumbnails, folder
+  sizes or search index on servers, and opening a file fetches a copy that isn't sent back by itself; SFTP opens a
+  connection per step, so folders of many small files go slowly, and its uploads show progress only when each file is
+  done; copies between two servers go through a temporary local copy; S3 uploads are limited to 5 GB (multipart isn't
+  done) and S3 "renames" are copies then deletes; an FTP or SFTP rename can't be made atomic against a name taken at
+  that moment on every server, so the name is checked just before; the speed limit doesn't apply to servers; FTPS
+  hasn't been tried against a real FTPS server here (the test server has no TLS); passwords are kept only until
+  Waypoint closes on Linux; there's no browsing of the network for servers, and no OAuth providers (Google Drive,
+  Dropbox, OneDrive).
+- **Transfers, still to do:** one job runs at a time (running several at once on one disk is usually slower, and
+  keeps the order easy to follow); folders are never merged when a name is taken (they're kept both); the
+  taken-name choice is a setting rather than asked per item; a job's checked-copies and speed choices come from the
+  settings when it runs, so a retry uses today's.
+- **Remove apps, what's left:** Windows names with letters outside the system's code page may show garbled, as they
+  come through `reg`; apps installed by Linux packages are only pointed to the package manager; what removed apps
+  left behind is only looked for on a Mac; nothing looks inside the registry or in Windows' Start menu for leftovers.
 - **Transfers, what's left:** a move to another drive flushes each file to the disk before its original goes,
   which makes moving thousands of small files about three times slower than a plain copy; batching the flushes would
   need the copy to give each file its final name before it's known to be on the disk, so safety was kept. Trash on a
@@ -118,9 +140,6 @@ background thread and only touches what's on screen. Roughly in the order they'd
 
 ## Bigger
 
-- **Remote storage:** SFTP, WebDAV and S3-compatible storage behind one interface, so they browse like folders and
-  copy through the transfer list. Each needs a library or a careful protocol implementation, and passwords kept in
-  the system's password store.
 - **Sending between Waypoints:** secure transfers between two copies of Waypoint on the local network, paired with a
   code shown on both screens.
 - **Browse the network:** list computers on the network, not only shares you type in.
