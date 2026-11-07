@@ -952,7 +952,9 @@ impl Pane {
         }
         let settings = self.view_settings.clone();
         let tree_mode = settings.mode == ViewMode::Tree && needle.is_empty() && !self.deep;
-        let compare = |a: &Entry, b: &Entry| -> std::cmp::Ordering {
+        // Filled in below for what's shown; empty for the rest, which are never compared.
+        let mut name_keys: Vec<Vec<u8>> = Vec::new();
+        let compare_entries = |a: &Entry, b: &Entry, names: &dyn Fn() -> std::cmp::Ordering| -> std::cmp::Ordering {
             let recent = if !opts.sort_recents {
                 std::cmp::Ordering::Equal
             } else if a.recent && b.recent {
@@ -961,12 +963,13 @@ impl Pane {
             } else {
                 b.recent.cmp(&a.recent)
             };
-            recent.then_with(|| fsops::compare(a, b, settings.sort, settings.ascending, settings.folder_order))
+            recent.then_with(|| fsops::compare_with_names(a, b, settings.sort, settings.ascending, settings.folder_order, names))
         };
 
         let mut hidden = 0;
         let mut shown: Vec<u32> = Vec::with_capacity(self.entries.len());
         let mut scores: Vec<i32> = Vec::new();
+        let fuzzy = fsops::FuzzyNeedle::new(&needle);
         for (index, entry) in self.entries.iter().enumerate() {
             if tree_mode && entry.depth > 0 {
                 continue;
@@ -977,7 +980,7 @@ impl Pane {
             }
             if needle.is_empty() {
                 shown.push(index as u32);
-            } else if let Some(score) = fsops::fuzzy_score(&needle, &entry.name) {
+            } else if let Some(score) = fuzzy.score(&entry.name) {
                 shown.push(index as u32);
                 scores.push(score);
             }
@@ -988,20 +991,39 @@ impl Pane {
         self.total_size = self.entries.iter().filter(|e| e.depth == 0).map(Entry::effective_size).sum();
         self.groups.clear();
 
+        if !index_order {
+            name_keys.resize(self.entries.len(), Vec::new());
+            for &index in &shown {
+                name_keys[index as usize] = fsops::natural_key(&self.entries[index as usize].name);
+            }
+            if tree_mode {
+                for (index, entry) in self.entries.iter().enumerate() {
+                    if entry.depth > 0 {
+                        name_keys[index] = fsops::natural_key(&entry.name);
+                    }
+                }
+            }
+        }
         let entries = &self.entries;
+        let compare = |a: u32, b: u32| -> std::cmp::Ordering {
+            let (a, b) = (a as usize, b as usize);
+            compare_entries(&entries[a], &entries[b], &|| name_keys[a].cmp(&name_keys[b]))
+        };
         if !needle.is_empty() {
             // Best match first; ties fall back to the normal order.
             let mut scored: Vec<(i32, u32)> = scores.into_iter().zip(shown.iter().copied()).collect();
-            scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| compare(&entries[a.1 as usize], &entries[b.1 as usize])));
+            scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| compare(a.1, b.1)));
             self.view = scored.into_iter().map(|(_, index)| index).collect();
         } else if index_order {
             self.view = shown;
         } else if tree_mode {
             self.view = self.tree_order(shown, opts, &compare);
         } else if settings.group != GroupKey::None {
-            self.view = self.grouped_order(shown, &compare);
+            let (view, groups) = self.grouped_order(shown, &compare);
+            self.view = view;
+            self.groups = groups;
         } else {
-            shown.sort_unstable_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize]));
+            shown.sort_unstable_by(|&a, &b| compare(a, b));
             self.view = shown;
         }
 
@@ -1015,7 +1037,7 @@ impl Pane {
         self.recount();
     }
 
-    fn tree_order(&self, mut roots: Vec<u32>, opts: &ListOptions, compare: &impl Fn(&Entry, &Entry) -> std::cmp::Ordering) -> Vec<u32> {
+    fn tree_order(&self, mut roots: Vec<u32>, opts: &ListOptions, compare: &impl Fn(u32, u32) -> std::cmp::Ordering) -> Vec<u32> {
         let entries = &self.entries;
         let mut children: HashMap<&Path, Vec<u32>> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
@@ -1026,9 +1048,9 @@ impl Pane {
             }
         }
         for list in children.values_mut() {
-            list.sort_unstable_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize]));
+            list.sort_unstable_by(|&a, &b| compare(a, b));
         }
-        roots.sort_unstable_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize]));
+        roots.sort_unstable_by(|&a, &b| compare(a, b));
         let mut out = Vec::with_capacity(roots.len());
         let mut stack: Vec<u32> = roots.into_iter().rev().collect();
         while let Some(index) = stack.pop() {
@@ -1043,31 +1065,34 @@ impl Pane {
         out
     }
 
-    fn grouped_order(&mut self, shown: Vec<u32>, compare: &impl Fn(&Entry, &Entry) -> std::cmp::Ordering) -> Vec<u32> {
-        let today = chrono::Local::now().date_naive();
+    fn grouped_order(&self, shown: Vec<u32>, compare: &impl Fn(u32, u32) -> std::cmp::Ordering) -> (Vec<u32>, Vec<Group>) {
+        let now = chrono::Local::now();
+        let (today, offset) = (now.date_naive(), *now.offset());
         let key = self.view_settings.group;
         let entries = &self.entries;
-        let mut keyed: Vec<((i64, String), u32)> = shown
+        let mut keyed: Vec<((i64, std::borrow::Cow<'static, str>), u32)> = shown
             .into_iter()
-            .map(|index| (crate::view::group_of(&entries[index as usize], key, today), index))
+            .map(|index| (crate::view::group_of_at(&entries[index as usize], key, today, offset), index))
             .collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(&entries[a.1 as usize], &entries[b.1 as usize])));
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(a.1, b.1)));
 
         let mut out = Vec::with_capacity(keyed.len());
         let mut groups: Vec<Group> = Vec::new();
+        // Whether the current group is closed, looked up once per group rather than per item.
+        let mut closed = false;
         for ((_, label), index) in keyed {
-            if groups.last().is_none_or(|group| group.label != label) {
-                groups.push(Group { label, start: out.len(), len: 0, total: 0 });
+            if groups.last().is_none_or(|group| group.label != *label) {
+                closed = self.collapsed.contains(label.as_ref());
+                groups.push(Group { label: label.into_owned(), start: out.len(), len: 0, total: 0 });
             }
             let group = groups.last_mut().expect("just added");
             group.total += 1;
-            if !self.collapsed.contains(&group.label) {
+            if !closed {
                 group.len += 1;
                 out.push(index);
             }
         }
-        self.groups = groups;
-        out
+        (out, groups)
     }
 
     pub fn toggle_group(&mut self, label: &str) {

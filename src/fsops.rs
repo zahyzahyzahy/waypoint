@@ -611,6 +611,40 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     (bytes_a.len() - i).cmp(&(bytes_b.len() - j))
 }
 
+/// A key whose plain byte order is `natural_cmp`'s order, made once per name so that sorting many
+/// compares bytes rather than working through both names each time (about five times quicker).
+/// Letters are folded and written as UTF-8, which keeps their order. A run of digits is written
+/// as '0' (every digit sorts the same against anything else), then the length of the number
+/// without its leading zeros, then those digits, so longer numbers come after shorter ones.
+pub fn natural_key(name: &str) -> Vec<u8> {
+    let bytes = name.as_bytes();
+    let mut key = Vec::with_capacity(bytes.len() + 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = trim_zeros(&bytes[start..i]);
+            let len = digits.len().min(u16::MAX as usize);
+            key.push(b'0');
+            key.extend_from_slice(&(len as u16).to_be_bytes());
+            key.extend_from_slice(&digits[..len]);
+        } else if byte.is_ascii() {
+            key.push(byte.to_ascii_lowercase());
+            i += 1;
+        } else {
+            let Some(c) = name[i..].chars().next() else { break };
+            let mut buffer = [0u8; 4];
+            key.extend_from_slice(fold_char(c).encode_utf8(&mut buffer).as_bytes());
+            i += c.len_utf8();
+        }
+    }
+    key
+}
+
 /// Compares text with its case folded and numbers left as plain characters.
 fn folded_cmp(a: &str, b: &str) -> Ordering {
     a.chars().map(fold_char).cmp(b.chars().map(fold_char))
@@ -621,7 +655,14 @@ fn trim_zeros(digits: &[u8]) -> &[u8] {
     &digits[zeros..]
 }
 
+#[cfg(test)]
 pub fn compare(a: &Entry, b: &Entry, key: SortKey, ascending: bool, order: FolderOrder) -> Ordering {
+    compare_with_names(a, b, key, ascending, order, || natural_cmp(&a.name, &b.name))
+}
+
+/// The same, with the names' order worked out by the caller (from `natural_key`s, say, which is
+/// much quicker when many are sorted).
+pub fn compare_with_names(a: &Entry, b: &Entry, key: SortKey, ascending: bool, order: FolderOrder, names: impl FnOnce() -> Ordering) -> Ordering {
     // A size or count that isn't known yet sorts below every known one.
     let size = |e: &Entry| (!(e.is_dir && e.stats.is_none() && e.drive.is_none())).then(|| e.effective_size());
     let items = |e: &Entry| e.stats.as_ref().map(|s| s.files + s.folders);
@@ -646,7 +687,7 @@ pub fn compare(a: &Entry, b: &Entry, key: SortKey, ascending: bool, order: Folde
         SortKey::PercentFull => full(a).cmp(&full(b)),
         SortKey::Extension => a.extension().cmp(b.extension()),
     };
-    let by_key = by_key.then_with(|| natural_cmp(&a.name, &b.name));
+    let by_key = by_key.then_with(names);
     let by_key = if ascending { by_key } else { by_key.reverse() };
     match order {
         FolderOrder::First => b.is_dir.cmp(&a.is_dir).then(by_key),
@@ -779,12 +820,28 @@ fn fuzzy_word(word: &[char], hay: &str, places: Option<&mut Vec<usize>>) -> Opti
 /// Scores a name against the search text. A name matches if any word in the search matches, and the
 /// words' scores add up. An empty search matches everything.
 pub fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
-    let words = fuzzy_words(needle);
+    FuzzyNeedle::new(needle).score(hay)
+}
+
+/// A filter's words, taken apart once for scoring many names.
+pub struct FuzzyNeedle(Vec<Vec<char>>);
+
+impl FuzzyNeedle {
+    pub fn new(needle: &str) -> FuzzyNeedle {
+        FuzzyNeedle(fuzzy_words(needle))
+    }
+
+    pub fn score(&self, hay: &str) -> Option<i32> {
+        score_words(&self.0, hay)
+    }
+}
+
+fn score_words(words: &[Vec<char>], hay: &str) -> Option<i32> {
     if words.is_empty() {
         return Some(0);
     }
     let mut total = None;
-    for word in &words {
+    for word in words {
         if let Some(score) = fuzzy_word(word, hay, None) {
             total = Some(total.unwrap_or(0) + score);
         }
@@ -2971,6 +3028,22 @@ mod tests {
         assert_eq!(natural_cmp("\u{c4}", "\u{e4}"), Ordering::Equal);
         assert_eq!(natural_cmp("\u{e4}", "z"), Ordering::Greater);
         assert_eq!(natural_cmp("\u{416}a", "\u{436}b"), Ordering::Less);
+    }
+
+    /// The quick sort keys give exactly the order of comparing names, for every pair of a varied
+    /// set: digits, zeros, case, punctuation, accents, other scripts, emoji.
+    #[test]
+    fn natural_keys_sort_exactly_like_comparing_names() {
+        let names = [
+            "", "a", "A", "a b", "a-b", "a.b", "a_b", "a0", "a00", "a01", "a1", "a1b", "a10", "a2", "a 2", "file2.txt", "file10.txt", "File02.txt", "0", "00", "007",
+            "9", "10", "99", "100", "\u{c4}", "\u{e4}", "z", "Z", "\u{416}a", "\u{436}b", "\u{1F600}", "x\u{1F600}1", "x1\u{1F600}", "report (1)", "report (12)", "report(2)",
+            "~tmp", "[a]", "a:b", "\u{ff}", "\u{100}", "\u{101}", "12345678901234567890", "12345678901234567891", "123456789012345678901",
+        ];
+        for a in names {
+            for b in names {
+                assert_eq!(natural_key(a).cmp(&natural_key(b)), natural_cmp(a, b), "{a:?} against {b:?}");
+            }
+        }
     }
 
     #[test]

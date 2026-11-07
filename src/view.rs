@@ -1,5 +1,6 @@
 //! How a folder is shown: its view mode, columns, sorting and groups.
 
+use std::borrow::Cow;
 use chrono::{Datelike, Duration, Months, NaiveDate};
 
 use crate::fsops::{self, Entry, FolderOrder, SortKey};
@@ -278,16 +279,32 @@ fn date_bucket(day: NaiveDate, today: NaiveDate) -> (i64, &'static str) {
     }
 }
 
-fn date_group(time: Option<std::time::SystemTime>, today: NaiveDate) -> (i64, String) {
-    let Some(time) = time else { return (9, "No date".to_owned()) };
-    let date: chrono::DateTime<chrono::Local> = time.into();
-    let (rank, label) = date_bucket(date.date_naive(), today);
-    (rank, label.to_owned())
+#[cfg(test)]
+fn date_group(time: Option<std::time::SystemTime>, today: NaiveDate) -> (i64, Cow<'static, str>) {
+    date_group_at(time, today, *chrono::Local::now().offset())
 }
 
-/// Which group an item belongs to, and where that group sits among the others.
-pub fn group_of(entry: &Entry, key: GroupKey, today: NaiveDate) -> (i64, String) {
-    let bucket = |rank: i64, label: &str| (rank, label.to_owned());
+/// The same, with the time zone's offset worked out once for many items: asking the system for
+/// each one's local time is what made grouping by date slow. (Across a change to or from summer time an
+/// item from the other season may land an hour off, which only matters right at midnight.)
+fn date_group_at(time: Option<std::time::SystemTime>, today: NaiveDate, offset: chrono::FixedOffset) -> (i64, Cow<'static, str>) {
+    let Some(time) = time else { return (9, Cow::Borrowed("No date")) };
+    let date = chrono::DateTime::<chrono::Utc>::from(time).with_timezone(&offset);
+    let (rank, label) = date_bucket(date.date_naive(), today);
+    (rank, Cow::Borrowed(label))
+}
+
+/// Which group an item belongs to, and where that group sits among the others. Most labels are
+/// fixed text, which costs nothing per item.
+#[cfg(test)]
+pub fn group_of(entry: &Entry, key: GroupKey, today: NaiveDate) -> (i64, Cow<'static, str>) {
+    group_of_at(entry, key, today, *chrono::Local::now().offset())
+}
+
+/// The same, with the local time zone's offset given (it's the same for every item in a list).
+pub fn group_of_at(entry: &Entry, key: GroupKey, today: NaiveDate, offset: chrono::FixedOffset) -> (i64, Cow<'static, str>) {
+    let date_group = |time, today| date_group_at(time, today, offset);
+    let bucket = |rank: i64, label: &'static str| (rank, Cow::Borrowed(label));
     match key {
         GroupKey::None => bucket(0, ""),
         GroupKey::Name => match entry.name.bytes().next().map(|b| b.to_ascii_uppercase()) {
@@ -321,7 +338,7 @@ pub fn group_of(entry: &Entry, key: GroupKey, today: NaiveDate) -> (i64, String)
             } else if entry.extension().is_empty() {
                 bucket(2, "No extension")
             } else {
-                (1, format!("{} files", entry.extension().to_uppercase()))
+                (1, Cow::Owned(format!("{} files", entry.extension().to_uppercase())))
             }
         }
         GroupKey::Items => {
@@ -339,19 +356,19 @@ pub fn group_of(entry: &Entry, key: GroupKey, today: NaiveDate) -> (i64, String)
                 _ => bucket(7, "Millions"),
             }
         }
-        GroupKey::Original => (0, entry.original.clone().unwrap_or_else(|| "Unknown".to_owned())),
+        GroupKey::Original => (0, entry.original.clone().map_or(Cow::Borrowed("Unknown"), Cow::Owned)),
         GroupKey::FreeSpace => match &entry.drive {
             Some(drive) => {
                 let tens = 100u64.saturating_sub(drive.percent_full()) / 10 * 10;
-                (tens as i64, format!("{tens}% or more free"))
+                (tens as i64, Cow::Owned(format!("{tens}% or more free")))
             }
             None => bucket(999, "Unknown"),
         },
-        GroupKey::FileSystem => (0, entry.drive.as_ref().map_or_else(|| "Unknown".to_owned(), |d| d.file_system.clone())),
+        GroupKey::FileSystem => (0, entry.drive.as_ref().map_or(Cow::Borrowed("Unknown"), |d| Cow::Owned(d.file_system.clone()))),
         GroupKey::PercentFull => match &entry.drive {
             Some(drive) => {
                 let tens = drive.percent_full() / 10 * 10;
-                (tens as i64, format!("{tens}% or more full"))
+                (tens as i64, Cow::Owned(format!("{tens}% or more full")))
             }
             None => bucket(999, "Unknown"),
         },
