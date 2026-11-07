@@ -34,16 +34,10 @@ pub fn identity(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
 
 /// The identity of the item at `path` itself: for a link or junction, the link's own, never what
 /// it leads to, so nothing is opened through it (a link to a share that's gone can't hold this up).
+/// (Mac and Linux read the same from `symlink_metadata`; see `fsops::identity_of`.)
+#[cfg(windows)]
 pub fn own_identity(path: &Path) -> Option<(u64, u64)> {
-    #[cfg(windows)]
-    {
-        windows_identity(path, true)
-    }
-    #[cfg(not(windows))]
-    {
-        // `symlink_metadata` already describes a link itself.
-        identity(path, &fs::symlink_metadata(path).ok()?)
-    }
+    windows_identity(path, true)
 }
 
 #[cfg(windows)]

@@ -1001,6 +1001,9 @@ mod tests {
         let mut job = Job::new(JobKind::Delete, vec![path.clone()], None);
         job.note_how_they_look();
         let when = fs::metadata(&path).unwrap().modified().unwrap();
+        // Linux stamps times from a clock that moves every few milliseconds; a real replacement
+        // comes long after the note, and so does this one.
+        std::thread::sleep(std::time::Duration::from_millis(30));
         fs::remove_file(&path).unwrap();
         fs::write(&path, "xyz").unwrap();
         fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();

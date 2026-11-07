@@ -2100,13 +2100,32 @@ pub(crate) fn place_or_recase(from: &Path, to: &Path) -> io::Result<()> {
     crate::fsguard::place_new(from, to)
 }
 
-/// What the disk calls a file or folder, not following a link, where it says: two with the
-/// same size and time are still told apart.
-/// What the disk calls a file: its drive and its number there.
+/// What the disk calls a file: its drive and its number there. Only ever compared for sameness.
 pub type FileId = (u64, u64);
 
+/// What the disk calls a file or folder, not following a link, so two with the same size and
+/// time are still told apart. Linux hands a freed file number straight to the next new file, so
+/// there the number is mixed with the time the item's details last changed, which no program
+/// can set back: a file deleted and made again never matches. (Windows numbers carry their own
+/// reuse count.)
 pub(crate) fn identity_of(path: &Path) -> Option<FileId> {
-    crate::fsguard::own_identity(path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        // A fixed mix (not std's hasher, which may change), since notes are saved between runs.
+        let mix = |mut x: u64| {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        let changed = mix(meta.ctime() as u64 ^ mix(meta.ctime_nsec() as u64));
+        Some((meta.dev(), mix(meta.ino() ^ changed)))
+    }
+    #[cfg(not(unix))]
+    {
+        crate::fsguard::own_identity(path)
+    }
 }
 
 /// Removes what has just been copied elsewhere, but only if it still looks as it did before the
