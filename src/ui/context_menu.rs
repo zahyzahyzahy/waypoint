@@ -509,6 +509,33 @@ fn system_items(state: &MenuState, keymap: &Keymap, for_items: bool, disable_app
     Vec::new()
 }
 
+/// An app's icon for "Open with". The same few apps come up on every right-click, so each icon is
+/// made once and kept (a few kilobytes each), rather than asked of the system every time.
+#[cfg(target_os = "macos")]
+fn app_icon(ctx: &egui::Context, app: &std::path::Path) -> Option<egui::TextureHandle> {
+    use std::collections::HashMap;
+    thread_local! {
+        static ICONS: std::cell::RefCell<HashMap<std::path::PathBuf, Option<egui::TextureHandle>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    /// Plenty for everything installed; past it the icons are simply made again.
+    const MOST_KEPT: usize = 512;
+    if let Some(kept) = ICONS.with_borrow(|icons| icons.get(app).cloned()) {
+        return kept;
+    }
+    let texture = crate::macfinder::icon_for_path(app, 32).map(|picture| {
+        let rgba = picture.to_rgba8();
+        let image = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+        ctx.load_texture(format!("app-{}", app.display()), image, egui::TextureOptions::LINEAR)
+    });
+    ICONS.with_borrow_mut(|icons| {
+        if icons.len() >= MOST_KEPT {
+            icons.clear();
+        }
+        icons.insert(app.to_path_buf(), texture.clone());
+    });
+    texture
+}
+
 /// Reads the contents of a system submenu the first time it's needed.
 #[allow(unused_variables)]
 fn read_children(state: &mut MenuState, path: &[usize], keymap: &Keymap) {
@@ -521,11 +548,7 @@ fn read_children(state: &mut MenuState, path: &[usize], keymap: &Keymap) {
         let mut children: Vec<MenuItem> = state.paths.first().map_or_else(Vec::new, |first| macfinder::apps_for(first)).into_iter().map(|app| {
             let label = if app.is_default { format!("{} (default)", app.name) } else { app.name.clone() };
             let mut item = MenuItem::request(&label, Request::OpenWithApp(app.path.clone()));
-            if let Some(picture) = macfinder::icon_for_path(&app.path, 32) {
-                let rgba = picture.to_rgba8();
-                let image = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-                item.picture = Some(state.ctx.load_texture(format!("app-{}", app.name), image, egui::TextureOptions::LINEAR));
-            }
+            item.picture = app_icon(&state.ctx, &app.path);
             item
         }).collect();
         children.push(MenuItem::action(keymap, "Other…", Action::OpenWith).starting_group());

@@ -8,8 +8,8 @@ use std::process::Command;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker};
-use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSColorSpace, NSImage, NSPasteboard, NSPasteboardWriting, NSPerformService, NSSharingServicePicker, NSWorkspace};
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURLBookmarkResolutionOptions, NSURLIsAliasFileKey, NSURLTagNamesKey, NSNumber, NSURL};
+use objc2_app_kit::{NSApplication, NSBitmapImageRep, NSColor, NSColorSpace, NSCompositingOperation, NSDeviceRGBColorSpace, NSGraphicsContext, NSImage, NSImageInterpolation, NSPasteboard, NSPasteboardWriting, NSPerformService, NSSharingServicePicker, NSWorkspace};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURLBookmarkResolutionOptions, NSURLIsAliasFileKey, NSURLTagNamesKey, NSNumber, NSURL};
 
 fn file_url(path: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
@@ -147,26 +147,59 @@ pub fn run_quick_action(name: &str, paths: &[PathBuf]) -> Result<(), String> {
 }
 
 /// The picture out of a system icon, at about this size. Safe off the main thread.
+///
+/// The icon is drawn straight into a bitmap of exactly that size. Asking for the icon's TIFF instead
+/// encodes every size it has, up to 1024 pixels, and then going through PNG costs as much again:
+/// 50 to 500 ms an app icon, which froze the right-click menu while it read "Open with".
 fn picture_of(image: &NSImage, size: u32) -> Option<image::DynamicImage> {
-    image.setSize(NSSize::new(f64::from(size), f64::from(size)));
-    let data = image.TIFFRepresentation()?;
-    let wanted = isize::try_from(size).ok()?;
-    let mut best: Option<Retained<NSBitmapImageRep>> = None;
-    for rep in NSBitmapImageRep::imageRepsWithData(&data).iter() {
-        let Ok(rep) = rep.downcast::<NSBitmapImageRep>() else { continue };
-        let width = rep.pixelsWide();
-        // The smallest that's big enough, or else the biggest there is.
-        let better = best.as_ref().is_none_or(|current| {
-            let now = current.pixelsWide();
-            (width >= wanted && (now < wanted || width < now)) || (now < wanted && width > now)
-        });
-        if better {
-            best = Some(rep);
+    let side = isize::try_from(size).ok().filter(|&side| side > 0)?;
+    let blank = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            side,
+            side,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    // Drawn in sRGB, as the pictures are shown.
+    let rep = blank.bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace()).unwrap_or(blank);
+    let points = NSSize::new(f64::from(size), f64::from(size));
+    // One point to a pixel, so the system picks the icon's version made for this many pixels.
+    rep.setSize(points);
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    context.setImageInterpolation(NSImageInterpolation::High);
+    let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    image.drawInRect_fromRect_operation_fraction(NSRect::new(NSPoint::new(0.0, 0.0), points), whole, NSCompositingOperation::Copy, 1.0);
+    context.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
+
+    let data = rep.bitmapData();
+    let stride = usize::try_from(rep.bytesPerRow()).ok()?;
+    let width = size as usize;
+    if data.is_null() || stride < width * 4 || rep.bitsPerPixel() != 32 {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(width * width * 4);
+    for row in 0..width {
+        // SAFETY: the bitmap is `side` rows of `stride` bytes, owned by `rep`, which outlives this.
+        let line = unsafe { std::slice::from_raw_parts(data.add(row * stride), width * 4) };
+        for pixel in line.as_chunks::<4>().0 {
+            // The bitmap holds colours multiplied by their alpha; pictures here are kept without.
+            let alpha = pixel[3];
+            let undo = |channel: u8| if alpha == 0 { 0 } else { ((u32::from(channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8 };
+            pixels.extend_from_slice(&[undo(pixel[0]), undo(pixel[1]), undo(pixel[2]), alpha]);
         }
     }
-    let properties = NSDictionary::new();
-    let png: Retained<NSData> = unsafe { best?.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) }?;
-    image::load_from_memory(&png.to_vec()).ok()
+    image::RgbaImage::from_raw(size, size, pixels).map(image::DynamicImage::ImageRgba8)
 }
 
 /// What the system shows for this particular item, such as an app's own icon.
@@ -204,4 +237,38 @@ pub fn resolve_alias(path: &Path) -> Option<PathBuf> {
 pub fn open_privacy_settings() -> Result<(), String> {
     let address = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
     Command::new("/usr/bin/open").arg(address).status().map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// App icons come out at the size asked for, with real colour in them and see-through corners,
+    /// and quickly: the right-click menu makes one for every app in "Open with".
+    #[test]
+    fn app_icons_are_drawn_at_the_size_asked_for_and_quickly() {
+        let finder = Path::new("/System/Library/CoreServices/Finder.app");
+        if !finder.exists() {
+            eprintln!("No Finder here, so icons weren't tested.");
+            return;
+        }
+        let started = std::time::Instant::now();
+        let picture = icon_for_path(finder, 32).expect("Finder has an icon").to_rgba8();
+        let took = started.elapsed();
+        assert_eq!(picture.dimensions(), (32, 32));
+        assert_eq!(picture.get_pixel(0, 0)[3], 0, "the corner is see-through");
+        let middle = picture.get_pixel(16, 16);
+        assert_eq!(middle[3], 255, "the middle is solid");
+        assert!(middle[0] != middle[2] || middle[1] != middle[2], "and has colour in it: {middle:?}");
+        let started = std::time::Instant::now();
+        let times = 20;
+        for _ in 0..times {
+            icon_for_path(finder, 32).unwrap();
+        }
+        let each = started.elapsed() / times;
+        eprintln!("first icon in {took:?}, then {each:?} each");
+        assert!(each < std::time::Duration::from_millis(40), "an icon took {each:?}");
+        let extension = icon_for_extension("txt", 64).expect("text files have an icon").to_rgba8();
+        assert_eq!(extension.dimensions(), (64, 64));
+    }
 }
