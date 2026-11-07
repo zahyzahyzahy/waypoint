@@ -102,15 +102,19 @@ background thread and only touches what's on screen. Roughly in the order they'd
   sizes or search index on servers, and opening a file fetches a copy that isn't sent back by itself; SFTP opens a
   connection per step, so folders of many small files go slowly, and its uploads show progress only when each file is
   done; copies between two servers go through a temporary local copy; S3 uploads are limited to 5 GB (multipart isn't
-  done) and S3 "renames" are copies then deletes; an FTP or SFTP rename can't be made atomic against a name taken at
-  that moment on every server, so the name is checked just before; the speed limit doesn't apply to servers; FTPS
+  done) and S3 "renames" are copies then deletes; SFTP renames by making a second name and removing the first, which
+  the server refuses if the name is taken, but FTP can only check just before renaming, so a name taken at that
+  moment could be replaced on some servers; a move within one server is a rename there, but between servers it's a
+  copy and then a delete; the speed limit doesn't apply to servers; FTPS
   hasn't been tried against a real FTPS server here (the test server has no TLS); passwords are kept only until
   Waypoint closes on Linux; there's no browsing of the network for servers, and no OAuth providers (Google Drive,
   Dropbox, OneDrive).
 - **Transfers, still to do:** one job runs at a time (running several at once on one disk is usually slower, and
   keeps the order easy to follow); folders are never merged when a name is taken (they're kept both); the
   taken-name choice is a setting rather than asked per item; a job's checked-copies and speed choices come from the
-  settings when it runs, so a retry uses today's.
+  settings when it runs, so a retry uses today's. Checking a copy reads it back through the system's cache, so it catches
+  a copy that went wrong but not a disk that fails later. A drive made with `subst` reports a Recycle Bin it may not
+  have.
 - **Remove apps, what's left:** Windows names with letters outside the system's code page may show garbled, as they
   come through `reg`; apps installed by Linux packages are only pointed to the package manager; what removed apps
   left behind is only looked for on a Mac; nothing looks inside the registry or in Windows' Start menu for leftovers.
