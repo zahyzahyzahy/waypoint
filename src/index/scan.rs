@@ -322,6 +322,8 @@ impl Indexer {
         }
         let roots: Vec<(u32, PathBuf)> = self.read().roots.iter().filter(|root| root.online).map(|root| (root.item, root.path.clone())).collect();
         self.full_check = !roots.is_empty();
+        // Folders moved since the last look are read again, not taken for ones already seen.
+        self.seen = Seen::default();
         for (item, path) in roots {
             self.queue.push_back(Work::Check(item, path, 0));
         }
@@ -341,6 +343,9 @@ impl Indexer {
                     let item = index.roots[at].item;
                     drop(index);
                     if now {
+                        // Anything may have changed while it was away (or it may be another drive
+                        // at the same place), so it's read through, not only looked at.
+                        self.full_check = true;
                         self.queue.push_back(Work::Check(item, path.clone(), 0));
                     }
                     changes.push((path, now));
@@ -405,7 +410,10 @@ impl Indexer {
                         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() && !is_root => Outcome::Gone(id),
                         Ok(meta) => {
                             let now = stamp_of(meta.modified().ok());
-                            if now == stored {
+                            // A file edited in place doesn't change its folder's time, so a full
+                            // check (at start, after the watcher lost track, or when a drive comes
+                            // back) reads every folder; between those the watcher says what changed.
+                            if now == stored && !self.full_check {
                                 Outcome::Same(id, path, depth)
                             } else {
                                 let found = self.read_folder(&path, depth);

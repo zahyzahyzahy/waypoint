@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -289,6 +290,25 @@ fn changes_made_while_away_are_found_by_checking_changed_folders() {
     assert_eq!(find(&indexer, "cake"), ["cake.jpg"]);
     assert_eq!(find(&indexer, "notes"), ["old notes backup.txt"]);
     assert_eq!(find(&indexer, "beach"), ["beach.jpg"], "what didn't change is still there");
+}
+
+/// Editing a file in place doesn't change its folder's time, so a check at start still reads
+/// every folder: the new size is known.
+#[test]
+fn files_edited_in_place_while_away_are_found() {
+    let sandbox = sample();
+    let first = build(config(std::slice::from_ref(&sandbox.0)));
+    let saved = first.data.read().unwrap().encode();
+    drop(first);
+    let notes = sandbox.0.join("docs/notes.txt");
+    let folder_time = fs::metadata(notes.parent().unwrap()).unwrap().modified().unwrap();
+    fs::OpenOptions::new().append(true).open(&notes).unwrap().write_all(&[b'x'; 20_000]).unwrap();
+    assert_eq!(fs::metadata(notes.parent().unwrap()).unwrap().modified().unwrap(), folder_time, "the folder's time stays");
+
+    let mut indexer = Indexer::new(Arc::new(RwLock::new(Index::decode(&saved).unwrap())), config(std::slice::from_ref(&sandbox.0)));
+    indexer.sync_roots();
+    indexer.finish();
+    assert_eq!(find(&indexer, "notes size:>16kb"), ["notes.txt"]);
 }
 
 #[test]

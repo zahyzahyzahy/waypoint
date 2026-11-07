@@ -293,12 +293,20 @@ struct Changes {
     paths: HashSet<PathBuf>,
     /// The watcher lost track, so everything needs checking.
     everything: bool,
+    /// The watcher reported a failure, so its watches are made again from scratch.
+    lost: bool,
 }
 
 fn make_watcher(seen: Arc<Mutex<Changes>>) -> Option<notify::RecommendedWatcher> {
     notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let Ok(event) = event else { return };
         let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The watcher itself failed (a share dropped, too many changes for its buffer): anything
+        // may have been missed, and the watches may be dead, so both are made again.
+        let Ok(event) = event else {
+            seen.everything = true;
+            seen.lost = true;
+            return;
+        };
         if event.need_rescan() {
             seen.everything = true;
         }
@@ -396,6 +404,14 @@ fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Com
             break;
         }
 
+        if std::mem::take(&mut seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).lost) {
+            if let Some(watcher) = watcher.as_mut() {
+                for path in watched.drain(..) {
+                    let _ = watcher.unwatch(&path);
+                }
+            }
+            rewatch = true;
+        }
         if rewatch {
             rewatch = false;
             watching = follow_roots(&mut watcher, &mut watched, &data);
@@ -418,7 +434,8 @@ fn run(data: Arc<RwLock<Index>>, status: Arc<Mutex<Status>>, inbox: Receiver<Com
             }
             if last_root_check.elapsed() >= ROOT_CHECK_EVERY {
                 last_root_check = Instant::now();
-                if !indexer.check_roots().is_empty() {
+                // A folder that couldn't be watched (a share not yet there) is tried again each time.
+                if !indexer.check_roots().is_empty() || !watching {
                     rewatch = true;
                 }
             }
