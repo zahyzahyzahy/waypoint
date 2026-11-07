@@ -22,6 +22,32 @@ pub fn is_virtual(path: &Path) -> bool {
     path == Path::new(COMPUTER) || path == Path::new(TRASH) || crate::github::is_github(path) || crate::archive::inside(path)
 }
 
+/// Whether something deleted here can go to the Recycle Bin. On Windows only fixed drives have
+/// one: a network share or a USB stick would have it deleted for good, without a word. Macs and
+/// Linux keep a trash on each drive (or say they can't), so they're taken at their word.
+pub fn has_recycle_bin(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\") && !text.starts_with(r"\\?\") {
+            return false; // A share named directly.
+        }
+        let mut root = [0u16; 512];
+        if unsafe { GetVolumePathNameW(&HSTRING::from(path.as_os_str()), &mut root) }.is_err() {
+            return false;
+        }
+        const DRIVE_FIXED: u32 = 3;
+        unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 pub fn is_trash(path: &Path) -> bool {
     path == Path::new(TRASH)
 }
@@ -809,6 +835,16 @@ pub fn run_batch(plan: &[(PathBuf, String)]) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The system drive has a Recycle Bin; a share named directly doesn't (Windows would delete
+    /// there for good).
+    #[test]
+    fn only_fixed_drives_have_a_recycle_bin() {
+        assert!(has_recycle_bin(&std::env::temp_dir()));
+        if cfg!(windows) {
+            assert!(!has_recycle_bin(Path::new(r"\\some-server\share\file.txt")));
+        }
+    }
 
     #[test]
     fn paths_copy_in_every_form() {

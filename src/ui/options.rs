@@ -438,6 +438,9 @@ app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option<Modal> {
         }
         let trash = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
         ui.label(if in_trash { "This can't be undone.".to_owned() } else { format!("This skips the {trash} and can't be undone.") });
+        if !in_trash && paths.iter().any(|path| !fsextra::has_recycle_bin(path)) {
+            ui.label(RichText::new(format!("It's on a network or removable drive, which has no {trash}, so it can only be deleted permanently.")).color(p.dim));
+        }
         ui.add_space(4.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let delete = Button::new(RichText::new("Delete permanently").color(Color32::WHITE)).fill(p.danger);

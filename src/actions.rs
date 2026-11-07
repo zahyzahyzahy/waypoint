@@ -415,7 +415,11 @@ impl App {
                     self.purge_or_confirm();
                 } else if !self.refuse_if_computer() {
                     let sources = self.pane().selected_paths();
-                    if !sources.is_empty() {
+                    if sources.iter().any(|source| !fsextra::has_recycle_bin(source)) {
+                        // A network or USB drive has no Recycle Bin: binning would delete for good, so
+                        // that's asked, as a permanent delete is.
+                        self.sh.modal = Some(Modal::ConfirmDelete(sources));
+                    } else if !sources.is_empty() {
                         self.sh.worker.submit(Job::new(JobKind::Trash, sources, None));
                     }
                 }

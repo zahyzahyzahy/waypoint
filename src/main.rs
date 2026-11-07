@@ -14,6 +14,7 @@ mod github;
 mod hashing;
 mod highlight;
 mod history;
+mod instances;
 mod index;
 mod jsontree;
 #[cfg(target_os = "macos")]
@@ -50,6 +51,8 @@ use std::time::Duration;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // Other running Waypoints learn this one is here, so they leave its work in progress alone.
+    instances::announce();
     let mut options = app::Options { screenshot: None, start_dir: None };
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {

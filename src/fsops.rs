@@ -1171,11 +1171,50 @@ pub struct Job {
     /// Set when this runs again what's left of another job, by that job's id. What it works on is
     /// checked again when it starts, on the worker's thread. Not saved.
     pub retry_of: Option<u64>,
+    /// For a delete: how each item looked when it was asked for (quickly: what the disk calls it, its
+    /// time and size), so one queued behind a long job never deletes something changed or put in its
+    /// place meanwhile. Not saved.
+    pub asked: Vec<(PathBuf, Option<FileId>, Option<SystemTime>, u64)>,
+}
+
+/// Beyond this many items, a delete isn't looked at item by item when it's asked for.
+const MOST_FIRST_LOOKS: usize = 5000;
+
+fn first_look(path: &Path) -> Option<(Option<FileId>, Option<SystemTime>, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some((identity_of(path), meta.modified().ok(), if meta.is_dir() { 0 } else { meta.len() }))
 }
 
 impl Job {
     pub fn new(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
-        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new(), undo: None, names: Vec::new(), before: Vec::new(), retry_of: None }
+        Job { kind, sources, dest, items: Vec::new(), resize: None, steps: Vec::new(), undo: None, names: Vec::new(), before: Vec::new(), retry_of: None, asked: Vec::new() }
+    }
+
+    /// For a delete, notes how each item looks as it's asked for; see `asked`.
+    pub fn note_first_look(&mut self) {
+        if self.kind != JobKind::Delete || self.sources.len() > MOST_FIRST_LOOKS {
+            return;
+        }
+        self.asked = self.sources.iter().filter_map(|path| first_look(path).map(|(id, time, size)| (path.clone(), id, time, size))).collect();
+    }
+
+    /// Takes out of a delete whatever no longer looks as it did when it was asked for, and says which.
+    pub fn leave_out_changed_since_asked(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        let asked: std::collections::HashMap<&PathBuf, (Option<FileId>, Option<SystemTime>, u64)> = self.asked.iter().map(|(path, id, time, size)| (path, (*id, *time, *size))).collect();
+        if asked.is_empty() {
+            return changed;
+        }
+        self.sources.retain(|path| {
+            let Some(then) = asked.get(path) else { return true };
+            if first_look(path).as_ref() == Some(then) {
+                return true;
+            }
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            changed.push(format!("\"{name}\" changed or was replaced after you asked to delete it, so it was left alone"));
+            false
+        });
+        changed
     }
 
     /// Kinds that put what they make in a destination folder, and can't run without one.
@@ -1543,6 +1582,7 @@ impl Worker {
                 // How each item of a delete looks before any is deleted, so if it's cut off, a
                 // retry later never deletes something new that has taken an item's place.
                 if job.kind == JobKind::Delete {
+                    left_alone.extend(job.leave_out_changed_since_asked());
                     job.note_how_they_look();
                 }
                 let skip = {
@@ -1668,7 +1708,8 @@ impl Worker {
     }
 
     /// Queues a job; returns its id in the transfer list.
-    pub fn queue(&self, job: Job) -> u64 {
+    pub fn queue(&self, mut job: Job) -> u64 {
+        job.note_first_look();
         let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
         let mut transfer = Transfer::new(id, job_title(&job), job.kind);
         transfer.sources = job.paths().take(crate::history::MOST_SHOWN_SOURCES).cloned().collect();
@@ -2359,6 +2400,10 @@ pub struct Active(PathBuf);
 impl Active {
     pub fn new(path: &Path) -> Active {
         ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_path_buf());
+        // Other running Waypoints learn which folder this is in, so they don't take it for a leftover.
+        if let Some(folder) = path.parent() {
+            crate::instances::writing_in(folder);
+        }
         Active(path.to_path_buf())
     }
 }
@@ -2369,12 +2414,19 @@ impl Drop for Active {
         if let Some(at) = active.iter().position(|path| *path == self.0) {
             active.swap_remove(at);
         }
+        drop(active);
+        if let Some(folder) = self.0.parent() {
+            crate::instances::done_in(folder);
+        }
     }
 }
 
-/// Work in progress left behind by a copy that was cut off, as opposed to one still running.
+/// Work in progress left behind by a copy that was cut off, as opposed to one still running, here
+/// or in another Waypoint that's writing in the same folder.
 pub fn is_abandoned(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| is_leftover_name(&name.to_string_lossy())) && !ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|active| active == path)
+    path.file_name().is_some_and(|name| is_leftover_name(&name.to_string_lossy()))
+        && !ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|active| active == path)
+        && !crate::instances::another_is_writing_beside(path)
 }
 
 /// The name a leftover was going to have: ".report.pdf.waypoint-partial" was "report.pdf".
@@ -2633,6 +2685,10 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
 }
 
 fn trash_one(source: &Path, run: &mut Run) -> Result<(), String> {
+    // Windows would delete it for good without a word; a permanent delete is asked for separately.
+    if !crate::fsextra::has_recycle_bin(source) {
+        return Err("This drive has no Recycle Bin, so nothing was deleted. Use Delete permanently if that's what you want.".into());
+    }
     trash::delete(source).map_err(|e| e.to_string())?;
     run.advance(1, source.file_name().unwrap_or_default());
     Ok(())
@@ -2855,6 +2911,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
         assert_eq!(fs::read_to_string(sandbox.0.join("dest/source/their.txt")).unwrap(), "theirs");
         // (A folder the copy made itself is still taken away: see the stopped-copy test.)
+    }
+
+    /// A delete queued behind a long job leaves alone anything changed or replaced after it was
+    /// asked for.
+    #[test]
+    fn a_queued_delete_leaves_alone_what_changed_after_it_was_asked() {
+        let sandbox = Sandbox::new("asked");
+        let same = sandbox.file("same.txt", "keep as is");
+        let edited = sandbox.file("edited.txt", "first");
+        let replaced = sandbox.file("replaced.txt", "first");
+        let mut job = Job::new(JobKind::Delete, vec![same.clone(), edited.clone(), replaced.clone()], None);
+        job.note_first_look();
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&edited, "edited, and longer").unwrap();
+        fs::remove_file(&replaced).unwrap();
+        fs::write(&replaced, "first").unwrap();
+        let left = job.leave_out_changed_since_asked();
+        assert_eq!(job.sources, [same]);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.iter().all(|why| why.contains("after you asked")));
     }
 
     /// A pipe inside a folder would make the copy wait for ever; it's refused instead.
