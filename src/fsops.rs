@@ -953,14 +953,14 @@ pub fn rename_safely(from: &Path, new_name: &str) -> Result<PathBuf, String> {
     if to == from {
         return Ok(to);
     }
-    let changes_only_case = from
-        .file_name()
-        .is_some_and(|old| old.to_string_lossy().to_lowercase() == new_name.to_lowercase());
-    if !changes_only_case && fs::symlink_metadata(&to).is_ok() {
-        return Err("Something with that name already exists.".into());
+    // Never over something else, checked by the disk itself as it renames. A change of letter case
+    // alone is allowed only where the disk says both names are this one item, so on a disk that
+    // tells case apart, "a.txt" to "A.txt" never replaces another "A.txt".
+    match place_or_recase(from, &to) {
+        Ok(()) => Ok(to),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err("Something with that name already exists.".into()),
+        Err(error) => Err(describe_error(&error)),
     }
-    fs::rename(from, &to).map_err(|e| describe_error(&e))?;
-    Ok(to)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1786,7 +1786,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             .sum(),
     };
     shared.lock().unwrap().total = total;
-    let mut run = Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable: job.kind == JobKind::Move };
+    let mut run = Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable: matches!(job.kind, JobKind::Move | JobKind::Undo | JobKind::Sync) };
     let mut left = Vec::new();
     let mut tried = Vec::new();
     let mut left_steps = Vec::new();
@@ -2066,10 +2066,7 @@ fn move_back(now: &Path, back: &Path, run: &mut Run) -> Result<(), String> {
             let before = snapshot(now);
             let staged = partial_path(back);
             let _active = Active::new(&staged);
-            if let Err(error) = copy_tree(now, &staged, run) {
-                remove_unfinished(&staged);
-                return Err(error);
-            }
+            copy_tree(now, &staged, run)?;
             if let Err(error) = crate::fsguard::place_new(&staged, back) {
                 remove_unfinished(&staged);
                 return Err(describe_error(&error));
@@ -2172,8 +2169,9 @@ fn apply_step(step: &SyncStep, run: &mut Run, discard: &dyn Fn(&Path) -> Result<
             fs::create_dir_all(parent).map_err(|e| describe_error(&e))?;
             if to_was.is_none() {
                 // Copying makes the folder or places the file only if nothing is there.
-                let copied = copy_tree(from, to, run).and_then(|()| unchanged(from, Some(from_was)));
-                if let Err(error) = copied {
+                copy_tree(from, to, run)?;
+                // Made here just now, so it's this copy's own to take away again.
+                if let Err(error) = unchanged(from, Some(from_was)) {
                     remove_unfinished(to);
                     return Err(error);
                 }
@@ -2247,15 +2245,13 @@ fn copy_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
     };
     let is_dir = fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
     let target = copy_path(dest_dir, name, is_dir);
-    if let Err(error) = copy_tree(source, &target, run) {
-        remove_unfinished(&target);
-        return Err(error);
-    }
+    copy_tree(source, &target, run)?;
     Ok(target)
 }
 
-/// After a copy fails or is stopped, nothing half-copied is left behind. The original is untouched,
-/// so the whole item can simply be tried again. Only ever called on a path the copy itself created.
+/// after a copy fails or is stopped, nothing half-copied is left behind. The original is untouched,
+/// so the whole item can simply be tried again. Only ever called on a path the copy itself created
+/// (see `copy_tree`), never on one it merely meant to use.
 pub(crate) fn remove_unfinished(target: &Path) {
     if fs::symlink_metadata(target).is_ok() {
         let _ = remove_path(target);
@@ -2295,7 +2291,7 @@ pub fn is_abandoned(path: &Path) -> bool {
 
 /// The name a leftover was going to have: ".report.pdf.waypoint-partial" was "report.pdf".
 pub fn leftover_original_name(name: &str) -> String {
-    let inner = name.strip_suffix(".waypoint-partial").or_else(|| name.strip_suffix(".waypoint-sync")).unwrap_or(name);
+    let inner = name.strip_suffix(".waypoint-partial").or_else(|| name.strip_suffix(".waypoint-sync")).or_else(|| name.strip_suffix(".waypoint-renaming")).unwrap_or(name);
     let inner = inner.strip_prefix('.').unwrap_or(inner);
     // A numbered one, made when an older leftover was in the way: ".report.pdf.2".
     match inner.rsplit_once('.') {
@@ -2307,7 +2303,7 @@ pub fn leftover_original_name(name: &str) -> String {
 /// Names Waypoint gives work in progress: a file being copied, or a sync's new copy waiting to
 /// replace the old one. Found later, they're left over from a copy that was cut off.
 pub fn is_leftover_name(name: &str) -> bool {
-    name.ends_with(".waypoint-partial") || name.ends_with(".waypoint-sync")
+    name.ends_with(".waypoint-partial") || name.ends_with(".waypoint-sync") || name.ends_with(".waypoint-renaming")
 }
 
 /// How deep, and through how many items, a look for leftovers goes below the folder it starts in.
@@ -2372,7 +2368,7 @@ fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<()
         .and_then(|()| if run.stopped() { Err(STOPPED.to_owned()) } else { Ok(()) })
         .and_then(|()| crate::fsguard::place_new(&partial, target).map_err(|e| describe_error(&e)));
     if outcome.is_err() {
-        let _ = fs::remove_file(&partial);
+        let _ = remove_file_anyway(&partial);
     }
     outcome?;
     run.advance(if piecewise { 1 } else { len + 1 }, label);
@@ -2407,11 +2403,59 @@ fn copy_in_pieces(source: &Path, partial: &Path, run: &mut Run, label: &OsStr) -
     Ok(())
 }
 
+/// Makes sure a finished copy is on the disk, not only in memory, before its original is removed.
+/// A copy of a read-only file is read-only too, so where flushing needs write access (Windows) it's
+/// lifted for a moment and put back.
 fn flush_to_disk(path: &Path) -> Result<(), String> {
-    fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()).map_err(|e| describe_error(&e))
+    let flush = || fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all());
+    let result = match flush() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => match fs::metadata(path) {
+            Ok(meta) if meta.permissions().readonly() => {
+                let mut writable = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                writable.set_readonly(false);
+                fs::set_permissions(path, writable)
+                    .and_then(|()| flush())
+                    .and(fs::set_permissions(path, meta.permissions()))
+            }
+            _ => Err(error),
+        },
+        other => other,
+    };
+    result.map_err(|e| describe_error(&e))
 }
 
+/// Removes a file, even a read-only one (which Windows otherwise refuses to remove).
+fn remove_file_anyway(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let mut writable = fs::symlink_metadata(path)?.permissions();
+            if !writable.readonly() {
+                return Err(error);
+            }
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            fs::set_permissions(path, writable)?;
+            fs::remove_file(path)
+        }
+        other => other,
+    }
+}
+
+/// Copies a file, link or whole folder to `target`, which must not exist yet: nothing is ever copied
+/// over something that's there. If it fails or is stopped, whatever it made itself is taken away
+/// again, and only that: something that took the name meanwhile (another program saving there, say)
+/// is never touched.
 fn copy_tree(source: &Path, target: &Path, run: &mut Run) -> Result<(), String> {
+    let mut made = false;
+    let result = copy_inside(source, target, run, &mut made);
+    if result.is_err() && made {
+        remove_unfinished(target);
+    }
+    result
+}
+
+fn copy_inside(source: &Path, target: &Path, run: &mut Run, made: &mut bool) -> Result<(), String> {
     if run.stopped() {
         return Err(STOPPED.into());
     }
@@ -2419,16 +2463,18 @@ fn copy_tree(source: &Path, target: &Path, run: &mut Run) -> Result<(), String> 
     let label = source.file_name().unwrap_or(source.as_os_str());
     if meta.file_type().is_symlink() {
         copy_link(source, target).map_err(|e| describe_error(&e))?;
+        *made = true;
         run.advance(meta.len() + 1, label);
     } else if meta.is_dir() {
         fs::create_dir(target).map_err(|e| describe_error(&e))?;
+        *made = true;
         run.advance(1, label);
         let read = fs::read_dir(source).map_err(|e| describe_error(&e))?;
         let mut first_error = None;
         for item in read {
             let result = item
                 .map_err(|e| describe_error(&e))
-                .and_then(|item| copy_tree(&item.path(), &target.join(item.file_name()), run));
+                .and_then(|item| copy_inside(&item.path(), &target.join(item.file_name()), run, &mut false));
             if let Err(error) = result {
                 first_error.get_or_insert(error);
             }
@@ -2438,6 +2484,7 @@ fn copy_tree(source: &Path, target: &Path, run: &mut Run) -> Result<(), String> 
         }
     } else {
         copy_file(source, target, meta.len(), run)?;
+        *made = true;
     }
     Ok(())
 }
@@ -2479,10 +2526,7 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
             // and on the disk. A copy that fails or is stopped is taken away again. An original
             // edited while it was being copied is kept as well as the copy.
             let before = snapshot(source);
-            if let Err(error) = copy_tree(source, &target, run) {
-                remove_unfinished(&target);
-                return Err(error);
-            }
+            copy_tree(source, &target, run)?;
             remove_if_unchanged(source, before.as_ref(), &target)?;
             Ok(Some(target))
         }
@@ -2515,7 +2559,7 @@ fn remove_path(path: &Path) -> io::Result<()> {
     if meta.is_dir() {
         fs::remove_dir_all(path)
     } else {
-        fs::remove_file(path)
+        remove_file_anyway(path)
     }
 }
 
@@ -2695,6 +2739,39 @@ mod tests {
         let (shared, stop, paused, ctx) = (Mutex::new(Progress::default()), AtomicBool::new(false), AtomicBool::new(false), egui::Context::default());
         let mut run = Run { shared: &shared, stop: &stop, paused: &paused, ctx: &ctx, last_update: Instant::now(), done: 0, durable: false };
         work(&mut run)
+    }
+
+    /// A name taken by someone else after the copy picked it (another program saving there) is
+    /// never removed when the copy then fails: only what the copy itself made is taken away.
+    #[test]
+    fn a_failed_copy_never_removes_what_took_its_name() {
+        let sandbox = Sandbox::new("name-taken");
+        let file = sandbox.file("report.txt", "mine");
+        sandbox.file("source/inside.txt", "mine");
+        let theirs = sandbox.file("dest/report.txt", "theirs");
+        sandbox.file("dest/source/their.txt", "theirs");
+        with_run(|run| {
+            assert!(copy_tree(&file, &theirs, run).is_err());
+            assert!(copy_tree(&sandbox.0.join("source"), &sandbox.0.join("dest/source"), run).is_err());
+        });
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(sandbox.0.join("dest/source/their.txt")).unwrap(), "theirs");
+        // (A folder the copy made itself is still taken away: see the stopped-copy test.)
+    }
+
+    /// A read-only file can still be made sure of on the disk (as a move between drives does),
+    /// stays read-only, and can be removed.
+    #[test]
+    fn read_only_files_can_be_flushed_and_removed() {
+        let sandbox = Sandbox::new("read-only");
+        let file = sandbox.file("locked.txt", "x");
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+        flush_to_disk(&file).unwrap();
+        assert!(fs::metadata(&file).unwrap().permissions().readonly());
+        remove_path(&file).unwrap();
+        assert!(!file.exists());
     }
 
     /// Stands in for the trash: what's discarded goes into the sandbox's own bin, and is listed.
