@@ -1865,6 +1865,8 @@ impl Worker {
         for (slot, transfer) in slots.into_iter().zip(queued) {
             list.insert(slot, transfer);
         }
+        // Saved, so the history shows the order they were left in.
+        keep(&self.journal, &list);
         true
     }
 
@@ -1964,6 +1966,8 @@ struct Run<'a> {
     file_total: u64,
     skipped: u64,
     errors: u64,
+    /// Older files replaced (now in the trash), which keeps the job from being undone.
+    replaced: u64,
     doing: &'static str,
     /// Since when bytes have been counted against the speed limit, and how many.
     limit_from: Instant,
@@ -1972,7 +1976,7 @@ struct Run<'a> {
 
 impl<'a> Run<'a> {
     fn new(shared: &'a Mutex<Progress>, stop: &'a AtomicBool, paused: &'a AtomicBool, ctx: &'a egui::Context, durable: bool, options: TransferOptions) -> Run<'a> {
-        Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable, options, files_done: 0, file_done: 0, file_total: 0, skipped: 0, errors: 0, doing: "", limit_from: Instant::now(), limited: 0 }
+        Run { shared, stop, paused, ctx, last_update: Instant::now(), done: 0, durable, options, files_done: 0, file_done: 0, file_total: 0, skipped: 0, errors: 0, replaced: 0, doing: "", limit_from: Instant::now(), limited: 0 }
     }
 
     /// A file starts: its progress begins at nothing.
@@ -1997,7 +2001,7 @@ impl<'a> Run<'a> {
         loop {
             let due = Duration::from_secs_f64(self.limited as f64 / limit as f64);
             let elapsed = self.limit_from.elapsed();
-            if elapsed >= due || self.stop.load(AtomicOrdering::Relaxed) {
+            if elapsed >= due || self.stopped() {
                 break;
             }
             std::thread::sleep((due - elapsed).min(Duration::from_millis(100)));
@@ -2017,10 +2021,16 @@ impl<'a> Run<'a> {
         self.stop.load(AtomicOrdering::Relaxed)
     }
 
+    /// Bytes really copied: counted, and held to the speed limit. (Renames, skips and the like
+    /// only `advance`, as they move nothing.)
+    fn copied(&mut self, amount: u64, label: &OsStr) {
+        self.keep_to_limit(amount);
+        self.advance(amount, label);
+    }
+
     fn advance(&mut self, amount: u64, label: &OsStr) {
         self.done += amount;
         self.file_done += amount;
-        self.keep_to_limit(amount);
         if self.last_update.elapsed() >= Duration::from_millis(50) {
             let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.done = self.done;
@@ -2068,6 +2078,9 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         state.total = total;
         state.files_total = files_total;
     }
+    // The taken-name choice is for plain copies and moves; jobs that name their results (organizing)
+    // and duplicates always keep both.
+    let options = if job.names.is_empty() && matches!(job.kind, JobKind::Copy | JobKind::Move) { options } else { TransferOptions { conflict: Conflict::KeepBoth, ..options } };
     let mut run = Run::new(shared, stop, paused, ctx, matches!(job.kind, JobKind::Move | JobKind::Undo | JobKind::Sync), options);
     let mut left = Vec::new();
     let mut tried = Vec::new();
@@ -2182,7 +2195,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 let before = if crate::remote::is_remote(source) { None } else { snapshot(source) };
                 let size_before = crate::remote::is_remote(source).then(|| crate::remote::transfer::measure(source));
                 let copied = crate::remote::transfer::copy(source, dest, wanted.get(source.as_path()).copied(), run.durable, &mut |bytes, name| {
-                    run.advance(bytes, OsStr::new(name));
+                    run.copied(bytes, OsStr::new(name));
                     !run.stopped()
                 });
                 match (job.kind, copied) {
@@ -2195,7 +2208,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             (JobKind::Delete, _) if crate::remote::is_remote(source) => crate::remote::transfer::delete(source).map(|()| run.advance(1, &label)),
             (JobKind::Duplicate, _) if crate::remote::is_remote(source) => match crate::remote::parent(source) {
                 Some(parent) => crate::remote::transfer::copy(source, &parent, None, false, &mut |bytes, name| {
-                    run.advance(bytes, OsStr::new(name));
+                    run.copied(bytes, OsStr::new(name));
                     !run.stopped()
                 })
                 .map(|_| ()),
@@ -2322,7 +2335,11 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             (now, was)
         }));
     }
-    let undo = if !moved.is_empty() {
+    // A job that replaced older files can't be undone by putting things back: the older ones are
+    // in the trash, to be restored from there, which is said.
+    let undo = if run.replaced > 0 {
+        None
+    } else if !moved.is_empty() {
         Some(UndoStep::Moved(moved))
     } else if !placed.is_empty() {
         Some(UndoStep::Placed(placed))
@@ -2617,6 +2634,11 @@ enum Landing {
 fn landing(source: &Path, dest_dir: &Path, name: &OsStr, is_dir: bool, run: &Run) -> Landing {
     let plain = dest_dir.join(name);
     let Ok(there) = fs::symlink_metadata(&plain) else { return Landing::At(plain) };
+    // Into its own folder (a duplicate, or a paste where it already is): what's there is itself,
+    // so a copy is always kept beside it.
+    if source.parent().is_some_and(|parent| resolved(parent) == resolved(dest_dir)) {
+        return Landing::At(copy_path(dest_dir, name, is_dir));
+    }
     match run.options.conflict {
         Conflict::KeepBoth => Landing::At(copy_path(dest_dir, name, is_dir)),
         Conflict::Skip => Landing::Skip,
@@ -2660,7 +2682,19 @@ fn replace_with(staged: &Path, older: &Path) -> Result<(), String> {
         remove_unfinished(staged);
         return Err(format!("The older one couldn't be moved to the trash, so it was left as it was: {error}"));
     }
-    crate::fsguard::place_new(staged, older).map_err(|e| format!("{} The new copy is kept as {}.", describe_error(&e), staged.display()))
+    crate::fsguard::place_new(staged, older).or_else(|error| keep_visibly(staged, older, &error))
+}
+
+/// The new one couldn't take the older one's name (something took it meanwhile): it's given a
+/// plain copy name beside it, never left under a hidden working name, and that's said.
+fn keep_visibly(staged: &Path, older: &Path, error: &io::Error) -> Result<(), String> {
+    let dir = older.parent().unwrap_or(Path::new("."));
+    let is_dir = fs::symlink_metadata(staged).is_ok_and(|meta| meta.is_dir());
+    let visible = copy_path(dir, older.file_name().unwrap_or_default(), is_dir);
+    match crate::fsguard::place_new(staged, &visible) {
+        Ok(()) => Err(format!("{} The older one is in the trash, and the new one is kept as {}.", describe_error(error), visible.display())),
+        Err(_) => Err(format!("{} The older one is in the trash, and the new one is kept as {}.", describe_error(error), staged.display())),
+    }
 }
 
 fn skip(source: &Path, name: &OsStr, run: &mut Run) {
@@ -2692,6 +2726,7 @@ fn copy_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
             let _active = Active::new(&staged);
             copy_tree(source, &staged, run)?;
             replace_with(&staged, &older)?;
+            run.replaced += 1;
             Ok(None)
         }
     }
@@ -2832,7 +2867,11 @@ fn copy_file(source: &Path, target: &Path, len: u64, run: &mut Run) -> Result<()
         let _ = remove_file_anyway(&partial);
     }
     outcome?;
-    run.advance(if piecewise { 1 } else { len + 1 }, label);
+    if piecewise {
+        run.advance(1, label);
+    } else {
+        run.copied(len + 1, label);
+    }
     run.end_file();
     Ok(())
 }
@@ -2885,7 +2924,7 @@ fn copy_in_pieces(source: &Path, partial: &Path, run: &mut Run, label: &OsStr) -
             Err(error) => return Err(describe_error(&error)),
         };
         to.write_all(&piece[..read]).map_err(|e| describe_error(&e))?;
-        run.advance(read as u64, label);
+        run.copied(read as u64, label);
     }
     to.flush().map_err(|e| describe_error(&e))?;
     if let Ok(modified) = meta.modified() {
@@ -3031,7 +3070,11 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
             let _active = Active::new(&staged);
             let before = snapshot(source);
             match crate::fsguard::place_new(source, &staged) {
-                Ok(()) => replace_with_or_put_back(&staged, &older, source)?,
+                Ok(()) => {
+                    replace_with_or_put_back(&staged, &older, source)?;
+                    // Renamed, not copied: its size is what it counts for.
+                    run.advance(measure(&older, run.stop), name);
+                }
                 Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
                     copy_tree(source, &staged, run)?;
                     replace_with(&staged, &older)?;
@@ -3039,7 +3082,7 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
                 }
                 Err(error) => return Err(describe_error(&error)),
             }
-            run.advance(measure(&older, run.stop), name);
+            run.replaced += 1;
             return Ok(None);
         }
     };
@@ -3066,10 +3109,13 @@ fn move_into(source: &Path, dest_dir: &Path, wanted: Option<&str>, run: &mut Run
 fn replace_with_or_put_back(staged: &Path, older: &Path, original: &Path) -> Result<(), String> {
     let trashed = if crate::fsextra::has_recycle_bin(older) { to_trash(older) } else { Err("there's no Recycle Bin on that drive".to_owned()) };
     if let Err(why) = trashed {
-        let _ = crate::fsguard::place_new(staged, original);
-        return Err(format!("The older one couldn't be moved to the trash ({why}), so nothing was replaced."));
+        return match crate::fsguard::place_new(staged, original) {
+            Ok(()) => Err(format!("The older one couldn't be moved to the trash ({why}), so nothing was replaced.")),
+            // It couldn't go back either: it stays beside the older one under a plain copy name.
+            Err(error) => keep_visibly(staged, older, &error),
+        };
     }
-    crate::fsguard::place_new(staged, older).map_err(|e| format!("{} It's kept as {}.", describe_error(&e), staged.display()))
+    crate::fsguard::place_new(staged, older).or_else(|error| keep_visibly(staged, older, &error))
 }
 
 fn trash_one(source: &Path, run: &mut Run) -> Result<(), String> {
@@ -3354,6 +3400,22 @@ mod tests {
         assert!(!moving.exists());
     }
 
+    /// A copy into the folder it's already in (a duplicate, a paste where it is) always keeps
+    /// both, whatever the taken-name choice; and work that moves no bytes isn't slowed by the
+    /// speed limit.
+    #[test]
+    fn copies_into_their_own_folder_keep_both_and_renames_are_never_slowed() {
+        let sandbox = Sandbox::new("own-folder");
+        let source = sandbox.file("report.txt", "x");
+        for conflict in [Conflict::Skip, Conflict::ReplaceOlder] {
+            let landed = with_options(TransferOptions { conflict, ..TransferOptions::default() }, |run| copy_into(&source, &sandbox.0, None, run)).unwrap();
+            assert!(landed.is_some_and(|copy| copy != source && copy.exists()), "{conflict:?}");
+        }
+        let started = Instant::now();
+        with_options(TransferOptions { limit: 1024, ..TransferOptions::default() }, |run| run.advance(50 << 20, OsStr::new("renamed")));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
     /// Checking a copy against its original: a match passes, a difference is refused.
     #[test]
     fn copies_are_checked_against_their_originals_when_asked() {
@@ -3378,7 +3440,7 @@ mod tests {
     fn the_speed_limit_holds_copies_back() {
         let started = Instant::now();
         with_options(TransferOptions { limit: 1 << 20, ..TransferOptions::default() }, |run| {
-            run.advance(300 << 10, OsStr::new("x"));
+            run.copied(300 << 10, OsStr::new("x"));
         });
         assert!(started.elapsed() >= Duration::from_millis(250), "{:?}", started.elapsed());
     }

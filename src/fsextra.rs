@@ -34,6 +34,16 @@ pub fn has_recycle_bin(path: &Path) -> bool {
         use windows::core::HSTRING;
         use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
         let text = path.to_string_lossy();
+        // Documents, Desktop and the like keep a Recycle Bin even when they're redirected to a
+        // network share, as companies often set them up.
+        let lower = text.to_lowercase();
+        let known = [dirs::document_dir(), dirs::desktop_dir(), dirs::picture_dir(), dirs::video_dir(), dirs::audio_dir(), dirs::download_dir()];
+        if known.iter().flatten().any(|place| {
+            let place = place.to_string_lossy().to_lowercase();
+            lower == place || lower.starts_with(&format!("{place}\\"))
+        }) {
+            return true;
+        }
         if text.starts_with(r"\\") && !text.starts_with(r"\\?\") {
             return false; // A share named directly.
         }

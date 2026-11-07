@@ -438,7 +438,18 @@ app: &mut App, ui: &mut Ui, paths: Vec<PathBuf>) -> Option<Modal> {
         }
         let trash = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
         ui.label(if in_trash { "This can't be undone.".to_owned() } else { format!("This skips the {trash} and can't be undone.") });
-        if !in_trash && paths.iter().any(|path| !fsextra::has_recycle_bin(path)) {
+        // Asked of the drives once, not on every repaint (a share that's stopped answering would
+        // freeze the window).
+        let no_bin_id = gid(("confirm-delete-no-bin", paths.len(), paths.first().cloned()));
+        let no_bin = match ui.ctx().data(|d| d.get_temp::<bool>(no_bin_id)) {
+            Some(known) => known,
+            None => {
+                let known = paths.iter().take(50).any(|path| !fsextra::has_recycle_bin(path));
+                ui.ctx().data_mut(|d| d.insert_temp(no_bin_id, known));
+                known
+            }
+        };
+        if !in_trash && no_bin {
             ui.label(RichText::new(format!("It's on a network or removable drive, which has no {trash}, so it can only be deleted permanently.")).color(p.dim));
         }
         ui.add_space(4.0);

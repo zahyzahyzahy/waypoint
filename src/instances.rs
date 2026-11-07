@@ -108,10 +108,14 @@ fn read_others() -> Vec<PathBuf> {
         }
         let Ok(lock) = fs::OpenOptions::new().write(true).open(&path) else { continue };
         if lock.try_lock().is_ok() {
-            // Nobody holds it: that Waypoint has gone. Its files are tidied away.
+            // Nobody holds it: that Waypoint has gone. Its files are tidied away, unless the lock
+            // is only moments old (a Waypoint starting right now, between making it and locking it).
             drop(lock);
-            let _ = fs::remove_file(&list);
-            let _ = fs::remove_file(&path);
+            let young = fs::metadata(&path).and_then(|meta| meta.modified()).is_ok_and(|made| made.elapsed().unwrap_or_default() < Duration::from_secs(10));
+            if !young {
+                let _ = fs::remove_file(&list);
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         if let Ok(text) = fs::read_to_string(&list) {
@@ -124,7 +128,8 @@ fn read_others() -> Vec<PathBuf> {
 /// Whether another running Waypoint is writing in the folder that holds `path`.
 pub fn another_is_writing_beside(path: &Path) -> bool {
     let Some(parent) = path.parent() else { return false };
-    others_writing().iter().any(|folder| folder == parent)
+    // Compared as the disk does (without regard to case on Windows and most Macs).
+    others_writing().iter().any(|folder| crate::history::same_place(folder, parent))
 }
 
 /// Starts this Waypoint's entry, so others know it's running. Called once at start.
@@ -149,6 +154,8 @@ mod tests {
         other.try_lock().unwrap();
         fs::write(dir.join("other.folders"), format!("{}\n", working.display())).unwrap();
         fs::write(dir.join("gone.lock"), "").unwrap();
+        // Old enough not to be a Waypoint that's only just starting.
+        fs::File::options().write(true).open(dir.join("gone.lock")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
         fs::write(dir.join("gone.folders"), format!("{}\n", crashed.display())).unwrap();
 
         let found = read_others();

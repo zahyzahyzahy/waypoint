@@ -420,13 +420,14 @@ impl App {
                 if fsextra::is_trash(&self.pane().dir) {
                     self.purge_or_confirm();
                 } else if !self.refuse_if_computer() {
-                    let sources = self.pane().selected_paths();
-                    if sources.iter().any(|source| !fsextra::has_recycle_bin(source)) {
-                        // A network or USB drive has no Recycle Bin: binning would delete for good, so
-                        // that's asked, as a permanent delete is.
-                        self.sh.modal = Some(Modal::ConfirmDelete(sources));
-                    } else if !sources.is_empty() {
-                        self.sh.worker.submit(Job::new(JobKind::Trash, sources, None));
+                    // What can go to the Recycle Bin goes there; only what's on a drive without one (a
+                    // network share, a USB stick, a server) is asked about, as a permanent delete is.
+                    let (binnable, not): (Vec<PathBuf>, Vec<PathBuf>) = self.pane().selected_paths().into_iter().partition(|source| fsextra::has_recycle_bin(source));
+                    if !binnable.is_empty() {
+                        self.sh.worker.submit(Job::new(JobKind::Trash, binnable, None));
+                    }
+                    if !not.is_empty() {
+                        self.sh.modal = Some(Modal::ConfirmDelete(not));
                     }
                 }
             }
