@@ -272,6 +272,31 @@ fn read_picture(bitmap: HBITMAP) -> Option<([usize; 2], Vec<u8>)> {
 mod tests {
     use super::*;
 
+    /// How long reading this computer's real menu takes, level by level. Run by hand.
+    #[test]
+    #[ignore]
+    fn speed_of_reading_every_submenu() {
+        let dir = std::env::temp_dir().join(format!("waypoint-menu-speed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("report.txt");
+        std::fs::write(&file, "x").unwrap();
+        let started = std::time::Instant::now();
+        let shell = ShellMenu::for_items(std::slice::from_ref(&file), &dir, false).unwrap();
+        eprintln!("menu made in {:?}", started.elapsed());
+        let started = std::time::Instant::now();
+        let top = shell.items(None);
+        eprintln!("top level, {} items, in {:?}", top.len(), started.elapsed());
+        let mut waiting: Vec<(String, isize)> = top.iter().filter_map(|item| Some((item.label.clone(), item.submenu?))).collect();
+        while let Some((label, handle)) = waiting.pop() {
+            let started = std::time::Instant::now();
+            let items = shell.items(Some(handle));
+            eprintln!("  {label}: {} items in {:?}", items.len(), started.elapsed());
+            waiting.extend(items.iter().filter_map(|item| Some((format!("{label} > {}", item.label), item.submenu?))));
+        }
+        drop(shell);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn labels_lose_their_shortcut_markers() {
         assert_eq!(clean_label("&Open"), "Open");

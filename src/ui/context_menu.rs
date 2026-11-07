@@ -548,29 +548,45 @@ fn read_children(state: &mut MenuState, path: &[usize], keymap: &Keymap) {
     }
 }
 
-/// Filtering looks everywhere, so every submenu has to be read first.
-fn read_all_children(state: &mut MenuState, keymap: &Keymap) {
-    fn lazy_paths(items: &[MenuItem], path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+/// The next submenu that hasn't been read yet, outermost first. Ones inside it are found once it's read.
+fn next_unread(items: &[MenuItem]) -> Option<Vec<usize>> {
+    fn find(items: &[MenuItem], path: &mut Vec<usize>) -> bool {
         for (index, item) in items.iter().enumerate() {
             path.push(index);
-            if item.lazy_children.is_some() {
-                out.push(path.clone());
+            if item.lazy_children.is_some() || find(&item.children, path) {
+                return true;
             }
-            lazy_paths(&item.children, path, out);
             path.pop();
         }
+        false
     }
-    // Submenus inside submenus are found on the next pass; system menus don't go deep.
-    for _ in 0..4 {
-        let mut waiting = Vec::new();
-        lazy_paths(&state.items, &mut Vec::new(), &mut waiting);
-        if waiting.is_empty() {
-            return;
-        }
-        for path in waiting {
-            read_children(state, &path, keymap);
+    let mut path = Vec::new();
+    find(items, &mut path).then_some(path)
+}
+
+/// Filtering looks everywhere, so every submenu has to be read first.
+fn read_all_children(state: &mut MenuState, keymap: &Keymap) {
+    // System menus don't go deep, but a submenu that never says it's read mustn't loop for ever.
+    for _ in 0..64 {
+        let Some(path) = next_unread(&state.items) else { return };
+        read_children(state, &path, keymap);
+        if let Some(item) = menu::item_at_mut(&mut state.items, &path) {
+            item.lazy_children = None;
         }
     }
+}
+
+/// Reads one submenu ahead of time, so that by the time anything is typed into the filter there's
+/// nothing left to wait for. Some take a good part of a second (Windows' "Open with" above all) and
+/// the system only lets them be read on the window's own thread, so it's one per frame, starting once
+/// the menu is on screen. Gives back whether there's more to read.
+fn read_one_ahead(state: &mut MenuState, keymap: &Keymap) -> bool {
+    let Some(path) = next_unread(&state.items) else { return false };
+    read_children(state, &path, keymap);
+    if let Some(item) = menu::item_at_mut(&mut state.items, &path) {
+        item.lazy_children = None;
+    }
+    true
 }
 
 fn apply_choices(state: &mut MenuState, settings: &crate::settings::Settings) {
@@ -732,13 +748,26 @@ fn draw_row(ui: &mut Ui, row: &Row, item: &MenuItem, selected: bool, group_open:
     RowOutcome { clicked: response.clicked(), star_clicked, hide_clicked, hovered: response.hovered() }
 }
 
+/// Reading submenus ahead starts once the menu has been on screen this long, so it shows at once.
+const READ_AHEAD_AFTER: std::time::Duration = std::time::Duration::from_millis(40);
+
 pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Option<Modal> {
     let ctx = ui.ctx().clone();
     let p = app.sh.palette;
-    if !state.query.trim().is_empty() && !state.read_everything {
-        state.read_everything = true;
-        read_all_children(&mut state, &app.sh.keymap);
-        apply_choices(&mut state, &app.sh.settings);
+    if !state.read_everything {
+        if !state.query.trim().is_empty() {
+            // Typed before everything was read ahead: the rest is read now.
+            state.read_everything = true;
+            read_all_children(&mut state, &app.sh.keymap);
+            apply_choices(&mut state, &app.sh.settings);
+        } else if state.born.elapsed() >= READ_AHEAD_AFTER {
+            let more = read_one_ahead(&mut state, &app.sh.keymap);
+            apply_choices(&mut state, &app.sh.settings);
+            state.read_everything = !more;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(READ_AHEAD_AFTER);
+        }
     }
     let list = menu::rows(&state.items, &state.open, &app.sh.menu_pins, &state.query);
     let (down, up, enter, escape, _) = list_keys(&ctx);
@@ -916,4 +945,28 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
         return None;
     }
     Some(Modal::ContextMenu(state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lazy(label: &str) -> MenuItem {
+        MenuItem { lazy_children: Some(1), ..MenuItem::new(label, label, None) }
+    }
+
+    /// Submenus are read ahead outermost first, one at a time, and ones found inside a submenu
+    /// once it's read come next; when none are left, there's nothing more to do.
+    #[test]
+    fn submenus_are_read_ahead_one_at_a_time() {
+        let mut items = vec![MenuItem::new("Copy", "Copy", None), lazy("Open with"), lazy("Send to")];
+        assert_eq!(next_unread(&items), Some(vec![1]));
+        items[1].lazy_children = None;
+        items[1].children = vec![MenuItem::new("Notepad", "Notepad", None), lazy("More")];
+        assert_eq!(next_unread(&items), Some(vec![1, 1]), "what turned up inside comes next");
+        items[1].children[1].lazy_children = None;
+        assert_eq!(next_unread(&items), Some(vec![2]));
+        items[2].lazy_children = None;
+        assert_eq!(next_unread(&items), None);
+    }
 }
