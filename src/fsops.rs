@@ -1848,7 +1848,7 @@ impl Worker {
     }
 }
 
-const STOPPED: &str = "Stopped.";
+pub(crate) const STOPPED: &str = "Stopped.";
 
 struct Run<'a> {
     shared: &'a Mutex<Progress>,
@@ -2256,7 +2256,7 @@ pub(crate) fn identity_of(path: &Path) -> Option<FileId> {
 
 /// Removes what has just been copied elsewhere, but only if it still looks as it did before the
 /// copy began. Anything edited meanwhile is kept, so the edit isn't lost, and both are left.
-fn remove_if_unchanged(path: &Path, before: Option<&Snapshot>, copy: &Path) -> Result<(), String> {
+pub(crate) fn remove_if_unchanged(path: &Path, before: Option<&Snapshot>, copy: &Path) -> Result<(), String> {
     if before.is_none() || snapshot(path).as_ref() != before {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         return Err(format!("\"{name}\" changed while it was being copied, so both are kept: the copy at {}, and the changed one where it was.", copy.display()));
@@ -2547,7 +2547,7 @@ fn copy_in_pieces(source: &Path, partial: &Path, run: &mut Run, label: &OsStr) -
 /// Mac and Linux flush through a read-only handle, so permissions are never touched there. On
 /// Windows flushing needs write access, and a copy of a read-only file is read-only too, so that's
 /// lifted for a moment and put back.
-fn flush_to_disk(path: &Path) -> Result<(), String> {
+pub(crate) fn flush_to_disk(path: &Path) -> Result<(), String> {
     #[cfg(not(windows))]
     let result = fs::File::open(path).and_then(|file| file.sync_all());
     #[cfg(windows)]
@@ -2704,7 +2704,7 @@ fn delete_one(source: &Path, run: &mut Run) -> Result<(), String> {
 }
 
 /// Removes a file, a folder and its contents, or a link (never what a link points to).
-fn remove_path(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         // Windows treats links to folders as folders, the others as files.

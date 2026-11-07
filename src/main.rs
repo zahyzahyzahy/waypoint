@@ -33,6 +33,7 @@ mod pane;
 mod preview;
 #[cfg(target_os = "macos")]
 mod quicklook;
+mod remote;
 mod settings;
 mod sync;
 mod table;
@@ -51,6 +52,10 @@ use std::time::Duration;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // Started by ssh to fetch a password for a remote connection: do only that.
+    if let Some(variable) = std::env::var_os(remote::ASKPASS_VARIABLE) {
+        std::process::exit(remote::answer_askpass(&variable.to_string_lossy()));
+    }
     // Other running Waypoints learn this one is here, so they leave its work in progress alone.
     instances::announce();
     let mut options = app::Options { screenshot: None, start_dir: None };
