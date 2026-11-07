@@ -110,8 +110,9 @@ because it's signed for your own use rather than through an Apple developer acco
   menu, and clicking a column header sorts the results by that column instead. The words inside small text and code
   files, and inside Word, Excel, PowerPoint and OpenDocument files, can be indexed too, for `content:word` (only the
   text inside a document is unpacked, never its pictures or macros). Changes are followed as
-  they happen; at start, and when a drive comes back, only folders that changed are read again. A drive that isn't
-  connected keeps its items, marked as not connected. The index is saved, compressed, in Waypoint's own data folder,
+  they happen; at start, when a drive comes back, and whenever the watcher loses track, every folder is read through
+  in the background, so files edited while Waypoint wasn't watching are caught. A drive that isn't connected keeps its
+  items, marked as not connected; folders that can't be watched yet are tried again every few seconds. The index is saved, compressed, in Waypoint's own data folder,
   replaced whole each time; a damaged one is noticed and built again. Pause, resume and rebuild are on the same page.
 - **Right-click menu:** choose what it shows under Settings, Right-click menu, separately for files and for inside
   folders, including commands other programs add. The eye beside a command hides it from the menu itself.
@@ -123,14 +124,19 @@ because it's signed for your own use rather than through an Apple developer acco
   "report.txt - Shortcut.lnk", and need no special rights.
 - **Safe copies:** each file is written under a hidden temporary name and only takes its real name once it's whole,
   so a stop, a crash or a full disk never leaves a half-copied file. A copy or a move between drives that fails or is
-  stopped takes its unfinished copy away again, and a move removes the original only once the copy is on the disk.
+  stopped takes its unfinished copy away again (only what it made itself, never something another program put
+  there meanwhile), and a move removes the original only once the copy is on the disk. Read-only files move like any
+  other. Renames never replace another file, including a change of letter case alone and renaming many at once; a
+  batch rename cut off by a crash leaves names that Clean up unfinished copies can put back. Pipes and devices inside
+  a folder are refused rather than copied.
 - **Unfinished copies:** if a copy was cut off (a crash, a pulled drive), the folder says so in the status bar, and
   Clean up unfinished copies moves the pieces to the trash or keeps them named "(unfinished)". A copy still running is
   never touched.
 - **Archives:** open a .zip, .tar, .tar.gz or .tgz to browse it like a folder. Open or preview files inside, copy
   things out, or use Extract in the right-click menu. Names that would land outside the destination are refused.
   Archives that would unpack to over 1,000 times their size, hold over 200,000 items or need more room than is free are
-  refused before anything is written.
+  refused before anything is written. A name the archive holds twice is written by the later entry, and names a disk
+  can't keep apart go under a free name. Stop works inside a big file.
   Compress makes ZIPs on every system. Archives are read only; 7z isn't supported.
 - **Transfers and history:** every copy, move, rename, delete, extraction and sync is listed in Transfers
   (Cmd/Ctrl+Shift+J, or click the progress in the status bar), with progress and speed. Pause, resume or stop the

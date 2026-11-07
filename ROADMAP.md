@@ -40,6 +40,22 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - Richer previews in the inspector: coloured code in twenty languages with find, JSON trees with copying and exact
   error places, sortable CSV and TSV tables, PDFs page by page, sound with tags, cover art and playback, and video
   frames and details. Every reader is bounded and tested against damaged and cut-off files.
+- A reliability pass (checked by three independent reviews and run on Linux as well as Windows):
+  - Copies, moves, syncs, undos and extractions that fail or are stopped remove only what they made.
+  - Renames that change only letter case, and batch renames, never replace another file.
+  - Read-only files move between drives.
+  - Undo and sync copies are flushed to disk before anything is removed.
+  - Never-replace renames are done by the system on Linux and Macs.
+  - Crash recovery checks a copy against its original.
+  - Linux's reused file numbers can't fool a retried delete.
+  - Pipes and devices are refused instead of hanging a copy.
+  - A failed job or reader is reported instead of leaving things waiting for ever.
+  - Archives: old TAR dates, duplicate and case-clashing names, Stop inside big files, and names such as "C:".
+  - The search index reads every folder on its full checks, so files edited while it wasn't watching are caught,
+    and it remakes lost watches.
+  - Sync treats names differing only in case as conflicts.
+  - Speed: big folders sort, filter and group faster, with no per-frame work for big selections or the pattern
+    dialog. Picture memory is budgeted, and pictures decode on more threads.
 
 ## Worth some thought
 
@@ -56,25 +72,34 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - **Operation history, what's left:** Ctrl/Cmd+Z only reaches this run's jobs (older ones are undone from Transfers);
   there's no redo; deleting for good and emptying the trash can't be undone, and restoring from the trash isn't kept
   for retrying after a restart; an interrupted duplicate, link, resize or extraction can't tell how far it got, so it's
-  offered again whole; an interrupted copy counts an item as done if something of that name is in the destination;
+  offered again whole; an interrupted copy counts an item as done only if what's in the destination matches it by size and item count,
+  so a copy that went to "name - Copy" because the name was taken is offered again; a permanent delete takes its
+  notes of how each item looked when it starts, not when it was asked for, so one queued behind a long job deletes
+  what's there by then (retries are checked against the first notes);
   undo after a copy of more than 200 files checks the rest by size and time only, and jobs of more than 20,000 items
   are listed without what's needed to retry or undo them after a restart; a second Waypoint window lists its own jobs
   only until it closes.
 - **Search index, what's left:** words inside PDFs (plain text, code and office documents are read; a PDF's text
   needs its fonts' character maps to come out right, which is more than a small reader can promise);
   low priority on Mac and Linux (only Windows lowers the thread's priority, elsewhere it's paced with short rests);
-  at start, a file edited in place in a folder whose own date didn't change is only caught once the watcher sees it
-  again; a folder renamed or moved is read again rather than moved inside the index; when more than 20,000 match,
+  every full check (at start, after the watcher lost track, when a drive comes back) reads every folder, which on a
+  big Mac or Linux tree costs one look per file in the background; a folder renamed or moved is read again rather than moved inside the index; when more than 20,000 match,
   a clicked column sorts the ones kept, which the index picks by the nearest order it has (name, newest or biggest;
   for smallest-first and other columns, the best matches are sorted); on Linux, very large trees can run out of the
   system's folder watches, in which case changes are picked up at the next start.
 
 - **7z archives:** need a 7z library, which would add weight, so they're left out for now.
 - **Making TAR archives:** only ZIPs are made at the moment.
+- **Transfers, what's left:** a move to another drive flushes each file to the disk before its original goes,
+  which makes moving thousands of small files about three times slower than a plain copy; batching the flushes would
+  need the copy to give each file its final name before it's known to be on the disk, so safety was kept. Trash on a
+  network share or a drive with no Recycle Bin may delete for good, as Windows decides. Two Waypoint windows don't
+  know each other's unfinished copies, so one's clean-up could list the other's work in progress.
 - **Known gaps in testing:** a full disk and a network drive dropping out mid-copy can't be made to happen in the
   self-checks; both go through the same error path that's tested (an unreadable file, a destination that isn't a
   folder), but haven't been seen for real. On Windows, hard links in the space map and folder sizes are counted once
-  per name, since telling them apart would mean opening every file.
+  per name, since telling them apart would mean opening every file. The self-checks run on Windows and on Linux (in a container);
+  Macs are covered by the linter and the builds in GitHub Actions, and by hand with the Mac test bundle.
 - **Organizing, what's left:** rules only run when asked, never by watching a folder; dates come from the file's
   own times, not from picture details (EXIF) or a name; the folders a run makes stay if its moves are undone; a
   file that appears where a planned name was, between the preview and Apply, still gets a copy name rather than

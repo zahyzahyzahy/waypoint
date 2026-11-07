@@ -166,6 +166,8 @@ pub fn scan_dir_stats(root: &Path, stop: &AtomicBool) -> DirStats {
     stats
 }
 
+const MOST_CACHED_STATS: usize = 20_000;
+
 fn stats_cache() -> &'static Mutex<HashMap<PathBuf, DirStats>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, DirStats>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -196,7 +198,14 @@ pub fn spawn_stats(dirs: Vec<PathBuf>, ctx: egui::Context) -> (Receiver<(PathBuf
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            stats_cache().lock().unwrap().insert(dir.clone(), stats);
+            let mut cache = stats_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Sizes of folders looked at long ago are worked out again if wanted, rather than kept
+            // for the whole session.
+            if cache.len() >= MOST_CACHED_STATS {
+                cache.clear();
+            }
+            cache.insert(dir.clone(), stats);
+            drop(cache);
             if tx.send((dir, stats)).is_err() {
                 return;
             }
