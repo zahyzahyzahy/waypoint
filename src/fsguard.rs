@@ -100,7 +100,7 @@ pub fn place_new(from: &Path, to: &Path) -> io::Result<()> {
         use windows::core::HSTRING;
         use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
         // Without MOVEFILE_REPLACE_EXISTING, Windows itself refuses if the name is taken.
-        unsafe { MoveFileExW(&HSTRING::from(from.as_os_str()), &HSTRING::from(to.as_os_str()), MOVE_FILE_FLAGS(0)) }
+        unsafe { MoveFileExW(&HSTRING::from(long_form(from)), &HSTRING::from(long_form(to)), MOVE_FILE_FLAGS(0)) }
             .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xFFFF))
     }
     #[cfg(not(windows))]
@@ -130,6 +130,32 @@ pub fn place_new(from: &Path, to: &Path) -> io::Result<()> {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
         fs::rename(from, to)
+    }
+}
+
+/// A path Windows accepts past its old 260-character limit: absolute ones get the `\\?\` form,
+/// as Rust's own file calls do for themselves. Anything else is given as it is.
+#[cfg(windows)]
+pub fn long_form(path: &Path) -> std::ffi::OsString {
+    let text = path.as_os_str().to_string_lossy();
+    if text.len() < 240 || text.starts_with(r"\\?\") || !path.is_absolute() {
+        return path.as_os_str().to_owned();
+    }
+    // The long form takes no shortcuts, so "." and ".." are worked out first, and slashes turned.
+    let mut clean = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    let clean = clean.as_os_str().to_string_lossy().replace('/', "\\");
+    match clean.strip_prefix(r"\\") {
+        Some(share) => format!(r"\\?\UNC\{share}").into(),
+        None => format!(r"\\?\{clean}").into(),
     }
 }
 
