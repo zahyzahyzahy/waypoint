@@ -11,13 +11,13 @@ use eframe::egui::{
 };
 
 use crate::menu::MenuTarget;
-use super::{divider, drop_how, drop_target, gid, menu_item, paint_centered_y, paint_right_y, row_height, text_galley, DragPaths, GROUP_H};
+use super::{divider, drop_how, drop_target, gid, label_galley, menu_item, meter, paint_centered_y, paint_right_y, row_height, text_galley, DragPaths, GROUP_H};
 use crate::app::{Action, Request, Shared};
 use crate::fsextra;
 use crate::fsops::{self, Entry, Kind};
 use crate::pane::{Pane, RowKind, ViewMode};
 use crate::preview::THUMBNAIL_SIZE;
-use crate::theme::{draw_file, draw_folder, draw_icon, Icon, Palette};
+use crate::theme::{draw_icon, Icon, Palette};
 use crate::view::{self, Column, ColumnKind};
 
 const HEADER_H: f32 = 26.0;
@@ -25,7 +25,11 @@ const ICON_SIZE: f32 = 16.0;
 /// Extra room before the icon when selection boxes are shown, so the box has a column of its own
 /// as in the original (`0x140129c7d`, "BorderBlock" then "CheckOverlay" before the icon) and never
 /// touches the icon.
-const SELECTION_ROOM: f32 = 10.0;
+/// The selection checkbox: its size, and how far it sits in from the item's edge.
+const BOX_SIZE: f32 = 13.0;
+const BOX_INSET: f32 = 8.0;
+/// The room a checkbox takes before the icon, with a gap after it.
+const SELECTION_ROOM: f32 = BOX_INSET + BOX_SIZE + 3.0;
 const MIN_NAME_W: f32 = 140.0;
 const LIST_CELL_W: f32 = 260.0;
 const TREE_INDENT: f32 = 16.0;
@@ -51,7 +55,7 @@ struct RowInput {
 pub fn draw_pane(ui: &mut Ui, pane: &mut Pane, sh: &mut Shared, is_active: bool) {
     let p = sh.palette;
     let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0.0, p.list);
+    ui.painter().rect_filled(rect, 0.0, p.frosted(p.list, false));
 
     // Sits under the rows, so it only gets clicks on the empty space around them.
     let background = ui.interact(rect, ui.scope_id().with("background"), Sense::click_and_drag());
@@ -304,8 +308,8 @@ fn column_header(ui: &mut Ui, rect: Rect, pane: &mut Pane, sh: &mut Shared) {
             ui.painter().rect_filled(cell, 3.0, p.hover);
         }
         let sorted = view.sort == kind.sort_key() && kind != ColumnKind::Location;
-        let color = if sorted { p.text } else { p.dim };
-        let galley = text_galley(ui, kind.label(), 12.0, color, right - left - 12.0);
+        let color = if sorted { p.text } else if p.ledger { p.group } else { p.dim };
+        let galley = label_galley(ui, &p, kind.label(), 12.0, color, right - left - 12.0);
         let text_width = galley.size().x;
         let text_left = if kind.right_aligned() { right - text_width } else { left + if kind == ColumnKind::Name { 24.0 } else { 0.0 } };
         paint_centered_y(ui, cell, text_left, galley);
@@ -500,10 +504,13 @@ fn selection_box(ui: &Ui, cell: Rect, response: &Response, entry: &Entry, at: us
         return;
     }
     let p = sh.palette;
-    let boxed = Rect::from_center_size(pos2(cell.left() + 8.0, cell.top() + 13.0), vec2(13.0, 13.0));
+    // Clear of the edge, and centred on a row; in the corner of a tile.
+    let side = BOX_SIZE / 2.0;
+    let y = if cell.height() < 40.0 { cell.center().y } else { cell.top() + BOX_INSET + side };
+    let boxed = Rect::from_center_size(pos2(cell.left() + BOX_INSET + side, y), vec2(BOX_SIZE, BOX_SIZE));
     let click = ui.interact(boxed, ui.scope_id().with(("box", at)), Sense::click());
     let fill = if entry.selected { p.accent } else { p.field };
-    ui.painter().rect(boxed, 2.0, fill.gamma_multiply(shown), Stroke::new(1.0, p.dim.gamma_multiply(shown)), StrokeKind::Inside);
+    ui.painter().rect(boxed, 3.5, fill.gamma_multiply(shown), Stroke::new(1.0, p.dim.gamma_multiply(shown)), StrokeKind::Inside);
     if entry.selected {
         draw_icon(ui.painter(), boxed.shrink(1.5), Icon::Check, p.list.gamma_multiply(shown));
     }
@@ -616,16 +623,14 @@ pub(crate) fn draw_entry_icon(ui: &Ui, rect: Rect, entry: &Entry, p: &Palette, d
     if dimmed {
         color = color.gamma_multiply(0.45);
     }
-    if entry.kind == Kind::Folder && !fsops::is_package(&entry.path) {
-        draw_folder(ui.painter(), rect, color);
+    let page = if p.dark {
+        Color32::from_gray(if dimmed { 70 } else { 112 })
     } else {
-        let page = if p.dark {
-            Color32::from_gray(if dimmed { 70 } else { 112 })
-        } else {
-            Color32::from_gray(if dimmed { 225 } else { 200 })
-        };
-        draw_file(ui.painter(), rect, color, page);
-    }
+        Color32::from_gray(if dimmed { 225 } else { 200 })
+    };
+    // A package (an app, say) is a folder that shows as a file.
+    let kind = if entry.kind == Kind::Folder && fsops::is_package(&entry.path) { Kind::App } else { entry.kind };
+    crate::theme::draw_kind(ui.painter(), rect, kind, color, page);
     if entry.is_link {
         let badge = Rect::from_min_size(rect.left_bottom() - vec2(1.0, rect.height() * 0.42), rect.size() * 0.42);
         ui.painter().rect_filled(badge, 1.5, p.list);
@@ -670,17 +675,16 @@ fn recent_mark(ui: &Ui, center: Pos2, entry: &Entry, sh: &Shared) {
 
 fn usage_bar(ui: &Ui, rect: Rect, left: f32, right: f32, fraction: f32, p: &Palette) {
     let bar = Rect::from_min_max(pos2(left, rect.center().y - 4.0), pos2(right, rect.center().y + 4.0));
-    ui.painter().rect_filled(bar, 2.0, p.border);
-    let fraction = fraction.clamp(0.0, 1.0);
-    let color = if fraction > 0.9 { p.danger } else { p.accent };
-    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height())), 2.0, color);
+    meter(ui, bar, fraction, p, 2.0);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &ItemCx, placed: &[(usize, ColumnKind, f32, f32)], folder_total: u64, sh: &mut Shared, mode: ViewMode, open: bool, input: &mut RowInput) {
     let p = sh.palette;
     let alternate = sh.settings.alternating_rows && cx.at % 2 == 1;
-    paint_item_background(ui, rect.shrink2(vec2(4.0, 1.0)), response, entry, cx, &p, p.radius.min(4.0), alternate);
+    // In the Ledger style the chosen row is a rounded pill, set in from the panel's edge.
+    let (inset, radius) = if p.ledger { (6.0, p.radius) } else { (4.0, p.radius.min(4.0)) };
+    paint_item_background(ui, rect.shrink2(vec2(inset, 1.0)), response, entry, cx, &p, radius, alternate);
 
     for &(_, kind, left, right) in placed {
         match kind {
@@ -799,6 +803,20 @@ fn thumbnails_allowed(sh: &Shared, entry: &Entry) -> bool {
 
 fn draw_cell(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx: &ItemCx, sh: &mut Shared) {
     let p = sh.palette;
+    // In the new styles a tile rises a little toward the pointer, on a soft shadow.
+    let cell = if p.lift > 0.0 {
+        let rise = ui.ctx().animate_bool_with_time_and_easing(response.id.with("rise"), response.hovered(), ui.style().animation_time * 1.6, crate::theme::ease);
+        if rise > 0.0 {
+            let raised = cell.translate(vec2(0.0, -3.0 * rise));
+            p.paint_shadow(ui.painter(), raised, p.radius + 1.0, rise);
+            ui.painter().rect_filled(raised, p.radius + 1.0, p.frosted(p.list, false).gamma_multiply(rise));
+            raised
+        } else {
+            cell
+        }
+    } else {
+        cell
+    };
     paint_item_background(ui, cell, response, entry, cx, &p, p.radius + 1.0, false);
     let name_room = 34.0;
     let picture_area = Rect::from_min_max(cell.min + vec2(6.0, 6.0), cell.max - vec2(6.0, name_room + 2.0));
@@ -887,4 +905,3 @@ pub(crate) fn paint_fitted(ui: &Ui, area: Rect, texture: &TextureHandle) {
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
 }
-

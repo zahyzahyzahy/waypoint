@@ -8,3 +8,7 @@
 /MECHANICS.md
 /mechanics.json
 /Waypoint-for-Windows.zip
+# Built apps to hand out. Releases are built on GitHub instead.
+/Waypoint-*.dmg
+/Waypoint-*.exe
+/Waypoint-*.tar.gz

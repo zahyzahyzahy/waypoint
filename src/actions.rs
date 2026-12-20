@@ -1639,6 +1639,9 @@ impl App {
             return;
         }
         // On the real system clipboard, so Explorer or Finder can paste them too.
+        #[cfg(target_os = "macos")]
+        let on_clipboard = crate::macfinder::copy_files(&paths);
+        #[cfg(not(target_os = "macos"))]
         let on_clipboard = self.sh.clipboard.as_mut().is_some_and(|c| c.set().file_list(&paths).is_ok());
         if !on_clipboard {
             self.sh.say("Files are only copied inside this app: the system clipboard refused them", true);

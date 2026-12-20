@@ -38,6 +38,10 @@ pub const GROUP_H: f32 = 30.0;
 const FOLDER_FADE: f32 = 0.16;
 const STATUS_H: f32 = 28.0;
 const SPLITTER: f32 = 5.0;
+/// In the Ledger style, how far each panel sits in from the space it's given, and how far the
+/// panels together sit in from the window.
+const FLOAT_INSET: f32 = 3.0;
+const FLOAT_MARGIN: f32 = 5.0;
 
 #[derive(Clone)]
 pub(crate) struct DragPaths(pub Vec<PathBuf>);
@@ -81,17 +85,38 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     EguiPanel::bottom("status")
         .exact_size(STATUS_H)
         .show_separator_line(false)
-        .frame(Frame::NONE.fill(p.bar).inner_margin(Margin::symmetric(10, 0)))
+        .frame(Frame::NONE.fill(if p.ledger { p.ground } else { p.frosted(p.bar, false) }).inner_margin(Margin::symmetric(10, 0)))
         .show(ui, |ui| bars::status_bar(app, ui));
     let mut show_sidebar = app.sh.show_sidebar;
     EguiPanel::left("sidebar")
         .default_size(210.0)
         .size_range(140.0..=420.0)
-        .frame(Frame::NONE.fill(p.side).inner_margin(Margin::symmetric(6, 8)))
-        .show_collapsible(ui, &mut show_sidebar, |ui| sidebar::sidebar(app, ui));
+        .show_separator_line(!p.ledger)
+        .frame(if p.ledger {
+            Frame::NONE.fill(p.ground).inner_margin(Margin { left: 8, right: 0, top: 8, bottom: 0 })
+        } else {
+            Frame::NONE.fill(p.frosted(p.side, true)).inner_margin(Margin::symmetric(6, 8))
+        })
+        .show_collapsible(ui, &mut show_sidebar, |ui| {
+            if p.ledger {
+                // The sidebar is a panel of its own, floating on the ground.
+                Frame::NONE
+                    .fill(p.side)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(p.panel_radius())
+                    .inner_margin(Margin::symmetric(6, 8))
+                    .show(ui, |ui| sidebar::sidebar(app, ui));
+            } else {
+                sidebar::sidebar(app, ui);
+            }
+        });
     app.sh.show_sidebar = show_sidebar;
     CentralPanel::no_frame().show(ui, |ui| {
-        let rect = ui.max_rect();
+        let mut rect = ui.max_rect();
+        if p.ledger {
+            ui.painter().rect_filled(rect, 0.0, p.ground);
+            rect = Rect::from_min_max(rect.min + vec2(FLOAT_MARGIN, FLOAT_MARGIN), rect.max - vec2(FLOAT_MARGIN, 0.0));
+        }
         let App { panels, layout, sh, .. } = app;
         sh.panel_rects.clear();
         draw_node(ui, layout, panels, sh, rect);
@@ -114,11 +139,16 @@ fn draw_node(ui: &mut Ui, node: &mut Node, panels: &mut [Panel], sh: &mut Shared
     match node {
         Node::Leaf(id) => {
             let id = *id;
+            let floating = sh.palette.ledger;
+            let rect = if floating { rect.shrink(FLOAT_INSET) } else { rect };
             if let Some(panel) = panels.iter_mut().find(|panel| panel.id == id) {
                 sh.panel_rects.insert(id, rect);
                 let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel", id)).layout(Layout::top_down(eframe::egui::Align::LEFT)));
                 child.set_clip_rect(rect.intersect(ui.clip_rect()));
                 draw_panel(&mut child, panel, sh, rect);
+                if floating {
+                    round_off_panel(ui, rect, &sh.palette);
+                }
             }
         }
         Node::Split { below, ratio, first, second } => {
@@ -140,7 +170,8 @@ fn draw_node(ui: &mut Ui, node: &mut Node, panels: &mut [Panel], sh: &mut Shared
             draw_node(ui, first, panels, sh, a);
             draw_node(ui, second, panels, sh, b);
 
-            ui.painter().rect_filled(bar, 0.0, sh.palette.side);
+            let between = if sh.palette.ledger { sh.palette.ground } else { sh.palette.frosted(sh.palette.side, true) };
+            ui.painter().rect_filled(bar, 0.0, between);
             let handle = ui.interact(bar, gid(("splitter", rect.min.x.to_bits(), rect.min.y.to_bits(), *below)), Sense::drag());
             if handle.hovered() || handle.dragged() {
                 ui.ctx().set_cursor_icon(if *below { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
@@ -154,6 +185,16 @@ fn draw_node(ui: &mut Ui, node: &mut Node, panels: &mut [Panel], sh: &mut Shared
             }
         }
     }
+}
+
+/// Rounds a panel that has already been drawn square, by painting the ground back over its
+/// corners, then outlines it. The ring is just wide enough to reach each corner's tip.
+fn round_off_panel(ui: &Ui, rect: Rect, p: &Palette) {
+    let radius = p.panel_radius();
+    if radius > 0.0 {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(radius * 0.45, p.ground), StrokeKind::Outside);
+    }
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
 }
 
 /// Lets the bare parts of the top of the window move it, since a Mac's title bar is hidden behind them.
@@ -180,10 +221,9 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
     let tabs_rect = Rect::from_min_size(rect.min, vec2(rect.width(), bars::TAB_BAR_H));
     let nav_rect = Rect::from_min_size(tabs_rect.left_bottom(), vec2(rect.width(), bars::NAV_BAR_H));
     let body = Rect::from_min_max(nav_rect.left_bottom(), rect.max);
+    let (list_rect, inspector_rect) = split_for_inspector(ui, panel, sh, body);
     bars::tab_strip(ui, panel, sh, tabs_rect);
     bars::nav_bar(ui, panel, sh, nav_rect);
-
-    let (list_rect, inspector_rect) = split_for_inspector(ui, panel, sh, body);
     let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect).id_salt(("pane", panel.pane().uid)).layout(Layout::top_down(eframe::egui::Align::LEFT)));
     list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
     // A folder eases in when you arrive, rather than snapping into place.
@@ -191,7 +231,7 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
     if fade_time > 0.0 {
         let arrived = panel.pane().shown_at.elapsed().as_secs_f32() / FOLDER_FADE;
         if arrived < 1.0 {
-            list_ui.set_opacity(eframe::egui::emath::easing::cubic_out(arrived));
+            list_ui.set_opacity(crate::theme::ease(arrived).min(1.0));
             ui.ctx().request_repaint();
         }
     }
@@ -206,7 +246,7 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
     // With several panels, the one in use stands out.
     if !is_active && sh.panel_rects.len() > 1 && sh.settings.inactive_opacity < 100.0 {
         let veil = p.list.gamma_multiply(1.0 - sh.settings.inactive_opacity / 100.0);
-        ui.painter().rect_filled(body, 0.0, veil);
+        ui.painter().rect_filled(list_rect, 0.0, veil);
     }
     if is_active && sh.panel_rects.len() > 1 {
         let line = Rect::from_min_size(rect.min, vec2(rect.width(), 2.0));
@@ -228,7 +268,7 @@ fn split_for_inspector(ui: &mut Ui, panel: &mut Panel, sh: &Shared, body: Rect) 
         InspectorSide::Auto => body.width() > body.height() * 1.15,
     };
     let limit = if to_right { body.width() } else { body.height() };
-    let size = panel.inspector.size.clamp(120.0, (limit - 120.0).max(120.0)) * eframe::egui::emath::easing::cubic_out(opened);
+    let size = panel.inspector.size.clamp(120.0, (limit - 120.0).max(120.0)) * crate::theme::ease(opened);
     let (list, inspector, bar) = if to_right {
         let edge = body.right() - size;
         (
@@ -306,6 +346,39 @@ pub(crate) fn text_galley(ui: &Ui, text: &str, size: f32, color: Color32, width:
     );
     job.wrap = TextWrapping::truncate_at_width(width.max(1.0));
     ui.painter().layout_job(job)
+}
+
+/// A heading for a section or a column. In the Ledger style it's small capitals in the
+/// fixed-width font; otherwise plain text at `size`.
+pub(crate) fn label_galley(ui: &Ui, p: &Palette, text: &str, size: f32, color: Color32, width: f32) -> Arc<Galley> {
+    if !p.ledger {
+        return text_galley(ui, text, size, color, width);
+    }
+    let format = TextFormat { font_id: FontId::monospace(10.5), color, extra_letter_spacing: 0.6, ..Default::default() };
+    let mut job = LayoutJob::single_section(text.to_uppercase(), format);
+    job.wrap = TextWrapping::truncate_at_width(width.max(1.0));
+    ui.painter().layout_job(job)
+}
+
+/// How full something is. In the Ledger style a row of thin cells, otherwise a solid bar.
+pub(crate) fn meter(ui: &Ui, bar: Rect, fraction: f32, p: &Palette, radius: f32) {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let color = if fraction > 0.9 { p.danger } else { p.accent };
+    if !p.ledger {
+        ui.painter().rect_filled(bar, radius, p.border);
+        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height())), radius, color);
+        return;
+    }
+    const CELL: f32 = 3.0;
+    const GAP: f32 = 2.0;
+    let cells = ((bar.width() + GAP) / (CELL + GAP)).floor().max(1.0) as usize;
+    // Anything that takes up room at all shows at least one cell.
+    let filled = if fraction > 0.0 { ((cells as f32 * fraction).round() as usize).max(1) } else { 0 };
+    for cell in 0..cells {
+        let left = bar.left() + cell as f32 * (CELL + GAP);
+        let rect = Rect::from_min_size(pos2(left, bar.top()), vec2(CELL, bar.height()));
+        ui.painter().rect_filled(rect, 1.0, if cell < filled { color } else { p.border });
+    }
 }
 
 pub(crate) fn paint_centered_y(ui: &Ui, rect: Rect, x: f32, galley: Arc<Galley>) {

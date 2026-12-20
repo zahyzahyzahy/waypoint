@@ -95,6 +95,10 @@ pub struct Settings {
     /// Added above and below each row, 1 to 10.
     pub spacing: f32,
     pub animations: bool,
+    /// Springier, slightly slower movement when animations are on.
+    pub lively_motion: bool,
+    /// The icon pack's name, from theme::ICON_PACKS.
+    pub icon_pack: String,
     pub round_corners: bool,
     pub follow_system_theme: bool,
     pub scheme: String,
@@ -115,6 +119,8 @@ pub struct Settings {
     pub highlight_recents: bool,
     pub sort_recents: bool,
     pub tooltips: bool,
+    /// Asks GitHub, each time the app starts, whether a newer version is out.
+    pub check_updates: bool,
     pub folder_sizes: bool,
     pub folder_sizes_hard_disk: bool,
     pub folder_sizes_network: bool,
@@ -215,7 +221,7 @@ impl IndexSettings {
 const IS_MAC: bool = cfg!(target_os = "macos");
 /// A Mac's text looks right a little larger: its usual interface size is 13 pixels, not 12.
 pub const DEFAULT_FONT_SIZE: f32 = if IS_MAC { 10.0 } else { 9.0 };
-const CURRENT_DEFAULTS: u32 = 2;
+const CURRENT_DEFAULTS: u32 = 3;
 pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
 pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Saved searches", "Collections", "Storage", "Network", "GitHub", "Places", "Recent", "Open tabs"];
 pub const DEFAULT_SPACING: f32 = 4.0;
@@ -248,6 +254,16 @@ impl Settings {
             self.dark_scheme = fresh.dark_scheme;
             self.font_size = fresh.font_size;
         }
+        // The new styles arrived: anyone still on the old stock schemes moves to Mist, the new
+        // default. Schemes someone chose themself are left alone.
+        if self.defaults_version < 3 {
+            let stock = ["Mac Dark", "Mac Light", "Harbor", "Paper"];
+            if stock.contains(&self.light_scheme.as_str()) && stock.contains(&self.dark_scheme.as_str()) && stock.contains(&self.scheme.as_str()) {
+                if let Some(mist) = crate::theme::STYLES.iter().find(|style| style.name == "Mist") {
+                    mist.choose(self);
+                }
+            }
+        }
         self.defaults_version = CURRENT_DEFAULTS;
     }
 
@@ -266,11 +282,13 @@ impl Default for Settings {
             mono_font: String::new(),
             spacing: DEFAULT_SPACING,
             animations: true,
+            lively_motion: false,
+            icon_pack: "Phosphor".to_owned(),
             round_corners: true,
             follow_system_theme: IS_MAC,
-            scheme: if IS_MAC { "Mac Dark" } else { "Harbor" }.to_owned(),
-            light_scheme: if IS_MAC { "Mac Light" } else { "Paper" }.to_owned(),
-            dark_scheme: if IS_MAC { "Mac Dark" } else { "Harbor" }.to_owned(),
+            scheme: "Mist Dark".to_owned(),
+            light_scheme: "Mist Light".to_owned(),
+            dark_scheme: "Mist Dark".to_owned(),
             custom_colors: HashMap::new(),
             alternating_rows: true,
             inactive_opacity: 60.0,
@@ -285,6 +303,7 @@ impl Default for Settings {
             highlight_recents: false,
             sort_recents: false,
             tooltips: true,
+            check_updates: true,
             folder_sizes: true,
             folder_sizes_hard_disk: false,
             folder_sizes_network: false,

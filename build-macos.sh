@@ -1,10 +1,10 @@
 #!/bin/sh
-# Builds Waypoint.app on a Mac. Run this on the Mac itself:
+# Builds Waypoint.app and a Waypoint-<version>.dmg to share, on a Mac. Run this on the Mac itself:
 #
 #   sh build-macos.sh
 #
 # It needs the Rust tools (https://rustup.rs) and Apple's command line tools
-# (xcode-select --install). The finished app appears next to this script.
+# (xcode-select --install). The finished app and disk image appear next to this script.
 set -eu
 cd "$(dirname "$0")"
 
@@ -42,7 +42,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>waypoint</string>
     <key>CFBundleIconFile</key><string>Waypoint</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleShortVersionString</key><string>0.0.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -56,7 +56,33 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+# The app says the same version as Cargo.toml.
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 
 # Apple Silicon Macs only run signed apps; this signs it for use on your own Mac.
 codesign --force --deep --sign - "$app"
 echo "Done: $(pwd)/$app"
+
+# A disk image to hand to testers: the app, a shortcut to Applications, and a note on opening it.
+dmg="Waypoint-$version.dmg"
+stage="$work/dmg"
+mkdir "$stage"
+cp -R "$app" "$stage/"
+ln -s /Applications "$stage/Applications"
+cat > "$stage/Read me first.txt" <<'NOTE'
+To install, drag Waypoint onto the Applications folder.
+
+This test build is not notarised by Apple, so the first time you open it macOS
+may say it cannot check it for malicious software. To open it anyway:
+
+  - Right-click (or Control-click) Waypoint in Applications, choose Open, then Open again.
+  - Or, on newer macOS: try to open it once, then go to System Settings > Privacy & Security,
+    scroll down and click "Open Anyway".
+
+You only need to do this once.
+NOTE
+rm -f "./$dmg"
+hdiutil create -volname "Waypoint $version" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "./$dmg" >/dev/null
+rm -rf "$work"
+echo "Done: $(pwd)/$dmg"

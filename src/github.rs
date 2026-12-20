@@ -272,6 +272,21 @@ fn config_text(text: &str) -> String {
 
 /// Runs one request. Returns the status and body; with `save_to`, the body goes to that file.
 fn request(url: &str, accept: &str, save_to: Option<&Path>) -> Result<(u16, String), String> {
+    request_as(url, accept, save_to, true)
+}
+
+/// The name of the newest published release of a repository, such as `v0.2.0`, or nothing when
+/// it has none that anyone can see. Asked without signing in, so it says nothing about who asks.
+pub fn latest_release(repo: &str) -> Result<Option<String>, String> {
+    let (status, body) = request_as(&format!("{API}/repos/{repo}/releases/latest"), "application/vnd.github+json", None, false)?;
+    if status != 200 {
+        return Ok(None);
+    }
+    let answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| "GitHub's answer couldn't be read.".to_owned())?;
+    Ok(answer.get("tag_name").and_then(|tag| tag.as_str()).map(str::to_owned))
+}
+
+fn request_as(url: &str, accept: &str, save_to: Option<&Path>, signed_in: bool) -> Result<(u16, String), String> {
     let program = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut child = command(program)
         .args(["--silent", "--show-error", "--location", "--max-time", "30", "--config", "-"])
@@ -285,7 +300,7 @@ fn request(url: &str, accept: &str, save_to: Option<&Path>) -> Result<(u16, Stri
         config_text(url),
         config_text(&format!("Accept: {accept}")),
     );
-    if let Some(token) = token() {
+    if let Some(token) = signed_in.then(token).flatten() {
         config.push_str(&format!("header = {}\n", config_text(&format!("Authorization: Bearer {token}"))));
     }
     if let Some(file) = save_to {

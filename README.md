@@ -2,6 +2,27 @@
 
 A fast, keyboard-friendly file manager, written in Rust with egui.
 
+## Download
+
+Ready-made apps for Windows, macOS and Linux are on the
+[releases page](https://github.com/zahyzahyzahy/waypoint/releases/latest). The site in `site/` goes to
+GitHub Pages and links to the same downloads.
+
+When Waypoint starts it asks GitHub whether a newer release is out and, if so, says so in the status bar;
+clicking the note opens the download page. Nothing about you or your files is sent, and Settings has a
+switch for it (Check for updates).
+
+## Publish a release
+
+1. Set the new version in `Cargo.toml`, build once so `Cargo.lock` follows, and commit.
+2. Tag that commit with the same version and push the tag:
+
+       git tag v0.2.0
+       git push origin v0.2.0
+
+GitHub then builds the three downloads and publishes them as a release (`.github/workflows/release.yml`).
+The tag has to match the version in `Cargo.toml`, or the build stops and says so.
+
 ## Build
 
     cargo build --release
@@ -47,6 +68,16 @@ because it's signed for your own use rather than through an Apple developer acco
   (`*` is any run of characters, `?` one), on its own or added to what's selected.
 - **Copy path as:** in the right-click menu and the command list: plain text, in quotes, a `file://` link, a
   Markdown link, or with forward slashes.
+- **Styles:** Settings › Appearance offers Mist, Dusk, Sage, Glass and Ledger, each with a light and a dark side that
+  follows the system, plus the classic look. Ledger floats each panel on a plain ground, with small capital
+  labels, drives as cards and bars drawn as rows of cells. It brings its own typefaces, Geist and Geist Mono,
+  unless you've chosen fonts of your own in Settings. Tiles in the icon views lift toward the pointer on a soft shadow.
+  On a Mac, Glass frosts the desktop behind the window with the system's own blur. Motion can be off, gentle
+  or lively (a little springy).
+- **Icon packs:** the built-in icons, or the open-source Lucide, Phosphor (light, regular, bold, duotone, fill),
+  Tabler, Remix or MingCute. Licenses are in `assets/ICON-PACKS-LICENSES.md`.
+- **Drives come and go:** a USB stick, SD card or disk image shows up in the sidebar within a couple of seconds
+  of being connected, and leaves when it's ejected or unplugged.
 - **Six views:** details, tree, compact list and three icon sizes, with thumbnails.
 - **Columns:** dates, type, size, folder and file counts, and share-of-folder bars. Add, move and resize them.
 - **Sorting and groups:** by name, date, size, type, extension or item count; folders first, last or mixed.

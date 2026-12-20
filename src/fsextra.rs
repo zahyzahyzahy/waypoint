@@ -404,6 +404,46 @@ pub fn free_space(path: &Path) -> Option<u64> {
     disks.iter().filter(|disk| full.starts_with(disk.mount_point())).max_by_key(|disk| disk.mount_point().as_os_str().len()).map(|disk| disk.available_space())
 }
 
+/// A cheap fingerprint of what's mounted, which changes when a drive comes or goes. It only lists
+/// names (it never looks inside a drive), so a disconnected network share can't make it hang.
+fn mount_signature() -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        // Every drive a Mac mounts for people, USB sticks and SD cards included, shows up here.
+        let mut names: Vec<std::ffi::OsString> = fs::read_dir("/Volumes").map(|dir| dir.flatten().map(|entry| entry.file_name()).collect()).unwrap_or_default();
+        names.sort();
+        names.iter().flat_map(|name| name.as_encoded_bytes().iter().copied().chain([0])).collect()
+    }
+    #[cfg(windows)]
+    {
+        // One bit per drive letter in use.
+        unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() }.to_le_bytes().to_vec()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        fs::read("/proc/self/mounts").unwrap_or_default()
+    }
+}
+
+/// Watches for drives being connected or removed, on a thread of its own, and sets `changed`
+/// (waking the window) when they are. Checking takes microseconds, so it can look often.
+pub fn watch_mounts(ctx: egui::Context, changed: Arc<AtomicBool>) {
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(1500);
+    let spawned = std::thread::Builder::new().name("mount watch".into()).spawn(move || {
+        let mut last = mount_signature();
+        loop {
+            std::thread::sleep(EVERY);
+            let now = mount_signature();
+            if now != last {
+                last = now;
+                changed.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
+        }
+    });
+    drop(spawned);
+}
+
 /// A disconnected network drive can hang for seconds, so call this on a background thread.
 pub fn find_volumes() -> Vec<Volume> {
     let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else { return Vec::new() };
@@ -852,6 +892,39 @@ pub fn run_batch(plan: &[(PathBuf, String)]) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connecting a drive changes what the mount watcher sees, and the new drive is then listed
+    /// (it used to need a restart). A disk image mounts in /Volumes just as a USB stick does.
+    /// Mounts something, so it only runs when asked: `cargo test -- --ignored drive_plugged_in`.
+    /// Some Macs won't let a test make a disk image; make one first and name it in
+    /// WAYPOINT_TEST_IMAGE (`hdiutil create -size 4m -fs ExFAT -volname WaypointTestStick stick.dmg`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn drive_plugged_in_is_noticed() {
+        use std::process::Command;
+        let dir = PathBuf::from(format!("/private/tmp/waypoint-mount-test-{}", std::process::id()));
+        let image = match std::env::var_os("WAYPOINT_TEST_IMAGE") {
+            Some(image) => PathBuf::from(image),
+            None => {
+                let _ = fs::create_dir_all(&dir);
+                let image = dir.join("stick.dmg");
+                let made = Command::new("hdiutil").args(["create", "-size", "4m", "-fs", "ExFAT", "-volname", "WaypointTestStick", "-ov"]).arg(&image).output().unwrap();
+                assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+                image
+            }
+        };
+        let before = mount_signature();
+        let attached = Command::new("hdiutil").args(["attach", "-nobrowse"]).arg(&image).output().unwrap();
+        assert!(attached.status.success(), "{}", String::from_utf8_lossy(&attached.stderr));
+        let after = mount_signature();
+        let listed = find_volumes().iter().any(|v| v.place.path == Path::new("/Volumes/WaypointTestStick"));
+        let _ = Command::new("hdiutil").args(["detach", "/Volumes/WaypointTestStick"]).output();
+        let _ = fs::remove_dir_all(&dir);
+        assert_ne!(before, after, "the watcher didn't see the drive arrive");
+        assert!(listed, "the new drive wasn't listed");
+        assert_eq!(mount_signature(), before, "the watcher didn't see the drive leave");
+    }
 
     /// The system drive has a Recycle Bin; a share named directly doesn't (Windows would delete
     /// there for good).

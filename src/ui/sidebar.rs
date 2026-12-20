@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{pos2, vec2, Rect, Response, ScrollArea, Sense, TextEdit, Ui};
+use eframe::egui::{epaint::RectShape, pos2, vec2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui};
 
 use super::{drop_target, gid, menu_item, paint_centered_y, text_galley};
 use crate::app::{Action, App, Request, Shared};
@@ -80,12 +80,23 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let path = volume.place.path.clone();
-                let response = place_row(ui, sh, fsextra::PlaceState::Here, "Storage", &volume.place.label, &path, Some(Icon::Drive), path == current);
+                let icon = if volume.info.removable || volume.info.ejectable { Icon::Usb } else { Icon::Drive };
+                // In the Ledger style each drive is a card. Its background is painted last, once
+                // its size is known, into a place kept for it under the row.
+                let card = p.ledger.then(|| ui.painter().add(Shape::Noop));
+                let response = place_row(ui, sh, fsextra::PlaceState::Here, "Storage", &volume.place.label, &path, Some(icon), path == current);
                 let used = volume.info.percent_full() as f32 / 100.0;
-                let bar = Rect::from_min_size(pos2(response.rect.left() + 30.0, response.rect.bottom() - 4.0), vec2((response.rect.width() - 38.0).max(1.0), 2.5));
-                ui.painter().rect_filled(bar, 1.0, p.border);
-                let color = if used > 0.9 { p.danger } else { p.accent };
-                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * used, bar.height())), 1.0, color);
+                if let Some(card) = card {
+                    let (below, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                    let whole = response.rect.union(below);
+                    ui.painter().set(card, RectShape::new(whole, (p.radius + 2.0) as u8, p.card, Stroke::new(1.0, p.border), StrokeKind::Inside));
+                    let bar = Rect::from_min_max(pos2(below.left() + 9.0, below.top() + 1.0), pos2(below.right() - 9.0, below.bottom() - 8.0));
+                    super::meter(ui, bar, used, &p, 1.0);
+                    ui.add_space(4.0);
+                } else {
+                    let bar = Rect::from_min_size(pos2(response.rect.left() + 30.0, response.rect.bottom() - 4.0), vec2((response.rect.width() - 38.0).max(1.0), 2.5));
+                    super::meter(ui, bar, used, &p, 1.0);
+                }
                 let free = format!("{} free of {}", fsops::format_size(volume.info.free), fsops::format_size(volume.info.total));
                 let response = response.on_hover_text(format!("{free}\n{}", volume.info.file_system));
                 place_menu(ui, &response, sh, &path, PlaceKind::Plain);
@@ -336,8 +347,8 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
     let open = !sh.collapsed_sections.contains(title);
     let arrow = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), vec2(9.0, 9.0));
     draw_icon(ui.painter(), arrow, if open { Icon::Collapse } else { Icon::Expand }, p.faint);
-    let color = if response.hovered() { p.dim } else { p.faint };
-    let galley = text_galley(ui, title, 11.5, color, rect.width() - 18.0);
+    let color = if p.ledger { if response.hovered() { p.text } else { p.group } } else if response.hovered() { p.dim } else { p.faint };
+    let galley = super::label_galley(ui, &p, title, 11.5, color, rect.width() - 18.0);
     paint_centered_y(ui, rect, rect.left() + 16.0, galley);
     if response.clicked() {
         if open {

@@ -452,6 +452,13 @@ pub struct Shared {
     pub transfers_shown_for: u64,
     /// Set by background work on a server; panels showing servers are listed again.
     pub remote_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set when a drive is connected or removed; the drives are read again.
+    pub mounts_changed: Arc<AtomicBool>,
+    /// Whether the Glass style's blur is wanted, and how many frames have tried to put it in.
+    pub blur_wanted: bool,
+    pub blur_tries: u8,
+    /// Pictures taken with --screenshot can't show what's behind the window, so they go without.
+    pub no_blur: bool,
     /// The Remote storage window, while it's open.
     pub remote_manager: Option<crate::ui::remote::ManagerState>,
     /// The Remove apps window, while it's open.
@@ -490,6 +497,35 @@ impl Shared {
             wake.request_repaint();
         });
         self.place_check = Some((Instant::now(), Some(rx)));
+    }
+
+    /// Puts the Mac's blur behind the window while the Glass style is in use, and takes it away
+    /// when another is chosen. The window may not be ready on the first frames, so it tries again.
+    pub fn follow_blur(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            const TRIES: u8 = 60;
+            let want = self.palette.glass && !self.no_blur;
+            if want != self.blur_wanted {
+                self.blur_wanted = want;
+                self.blur_tries = 0;
+            }
+            if want == theme::blur_active() || self.blur_tries >= TRIES {
+                return;
+            }
+            self.blur_tries += 1;
+            let on = crate::macblur::set(want);
+            if on != theme::blur_active() {
+                theme::set_blur_active(on);
+                self.palette = theme::palette_for(&self.settings, ctx);
+                self.palette.apply(ctx);
+            }
+            if want && !on {
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = ctx;
     }
 
     pub fn scan_volumes(&mut self, ctx: &egui::Context) {
@@ -603,8 +639,8 @@ impl App {
         // Older saves have the default columns from before they were corrected.
         let old_columns = settings.defaults_version < 2;
         settings.bring_up_to_date();
-        theme::install_fonts(&ctx, &settings);
         let palette = theme::palette_for(&settings, &ctx);
+        theme::install_fonts(&ctx, &settings, palette.ledger);
         theme::apply_settings(&settings, &palette, &ctx);
 
         let (tx, volumes_rx) = std::sync::mpsc::channel();
@@ -699,6 +735,16 @@ impl App {
             remotes_told: Vec::new(),
             transfers_shown_for: 0,
             remote_changed: Default::default(),
+            blur_wanted: false,
+            blur_tries: 0,
+            no_blur: options.screenshot.is_some(),
+            mounts_changed: {
+                let changed = Arc::new(AtomicBool::new(false));
+                if options.screenshot.is_none() {
+                    fsextra::watch_mounts(ctx.clone(), changed.clone());
+                }
+                changed
+            },
             remote_manager: None,
             apps: None,
             changed,
@@ -943,11 +989,23 @@ impl App {
         if self.sh.style_dirty {
             self.sh.style_dirty = false;
             self.sh.palette = theme::palette_for(&self.sh.settings, ctx);
+            if theme::follow_fonts(ctx, &self.sh.settings, &self.sh.palette) {
+                self.sh.extra_fonts_requested = false;
+            }
             theme::apply_settings(&self.sh.settings, &self.sh.palette, ctx);
         }
         self.resolve_views();
         self.sh.sync_index();
         self.sh.follow_transfer_settings();
+        if self.sh.mounts_changed.swap(false, Ordering::Relaxed) {
+            // A drive came or went: the sidebar and any Computer tab show the new list.
+            self.sh.scan_volumes(ctx);
+            for panel in &mut self.panels {
+                if fsextra::is_computer(&panel.pane().dir) {
+                    panel.pane_mut().refresh(ctx);
+                }
+            }
+        }
         if self.sh.remote_changed.swap(false, Ordering::Relaxed) {
             for panel in &mut self.panels {
                 if crate::remote::is_remote(&panel.pane().dir) {
@@ -1278,10 +1336,20 @@ fn restore_node(node: &SavedNode,
 pub const SAVE_KEY: &str = "waypoint";
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // See-through only where the Glass style's blur is behind; solid everywhere else, since
+        // the window itself is see-through on a Mac.
+        if self.sh.palette.frost { [0.0; 4] } else { self.sh.palette.side.to_normalized_gamma_f32() }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
+        if self.sh.settings.check_updates && self.screenshot.is_none() {
+            crate::update::check(&ctx);
+        }
         self.poll_everything(&ctx);
+        self.sh.follow_blur(&ctx);
         self.sync_watcher(&ctx);
         self.handle_keys(&ctx);
         self.apply_requests(&ctx);

@@ -19,6 +19,8 @@ mod instances;
 mod index;
 mod jsontree;
 #[cfg(target_os = "macos")]
+mod macblur;
+#[cfg(target_os = "macos")]
 mod macfinder;
 mod rename;
 mod resize;
@@ -45,6 +47,7 @@ mod system;
 mod testdrive;
 mod theme;
 mod ui;
+mod update;
 mod view;
 
 use std::path::PathBuf;
@@ -107,7 +110,9 @@ fn main() -> eframe::Result {
         .with_icon(icon);
     // On a Mac the window's content runs up behind the title bar, as Finder's does.
     #[cfg(target_os = "macos")]
-    let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    // See-through, so the Glass style can show the system's blur behind it. Other styles paint
+    // every pixel solid, so they look as before.
+    let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false).with_transparent(!taking_picture);
     let native = eframe::NativeOptions {
         viewport,
         persist_window: !taking_picture,

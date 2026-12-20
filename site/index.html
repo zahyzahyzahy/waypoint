@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waypoint, a fast, keyboard-friendly file manager</title>
+<meta name="description" content="Waypoint is a fast, keyboard-friendly file manager for Windows, macOS and Linux, written in Rust.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>
+:root {
+  --ground: #e9eae6; --side: #f4f5f2; --card: #ffffff; --border: #e3e5e0;
+  --text: #17181a; --dim: #63665f; --group: #696c65; --ink: #17181a; --on-ink: #ffffff;
+  --folder: #b9801f; --ok: #46705a;
+  --shadow: 0 1px 2px rgba(23,24,26,.05), 0 8px 24px rgba(23,24,26,.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0e0f10; --side: #1b1c1e; --card: #232426; --border: #2e3033;
+    --text: #ecedea; --dim: #a0a39c; --group: #8c8f88; --ink: #f2f1ea; --on-ink: #17181a;
+    --folder: #e0b25c; --ok: #8dbb9c;
+    --shadow: 0 1px 3px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.4);
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--text); font: 16px/1.55 Geist, system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+header { display: flex; align-items: center; gap: 10px; padding: 24px 0; }
+header .name { font-weight: 600; font-size: 17px; letter-spacing: -.01em; flex: 1; }
+header a.plain { color: var(--dim); text-decoration: none; font-size: 14px; }
+header a.plain:hover { color: var(--text); }
+.label { font: 500 11px/1 "Geist Mono", ui-monospace, Menlo, Consolas, monospace; letter-spacing: .08em; text-transform: uppercase; color: var(--group); }
+.hero { padding: 40px 0 32px; }
+h1 { margin: 14px 0 16px; font-size: clamp(38px, 6vw, 64px); line-height: 1.02; letter-spacing: -.035em; font-weight: 600; max-width: 14ch; text-wrap: balance; }
+.lede { margin: 0 0 28px; max-width: 52ch; font-size: 18px; color: var(--dim); }
+.downloads { display: flex; flex-wrap: wrap; gap: 10px; }
+.button { display: inline-flex; flex-direction: column; gap: 2px; min-width: 190px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); text-decoration: none; box-shadow: 0 1px 2px rgba(23,24,26,.06); }
+.button b { font-weight: 500; }
+.button span { font: 12px/1.3 "Geist Mono", ui-monospace, Menlo, Consolas, monospace; color: var(--dim); }
+.button.mine { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
+.button.mine span { color: inherit; opacity: .72; }
+.button:hover { border-color: var(--dim); }
+.button:focus-visible, a:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.note { margin: 14px 0 0; font-size: 14px; color: var(--dim); }
+.shot { margin: 40px 0 0; padding: 10px; background: var(--side); border: 1px solid var(--border); border-radius: 20px; box-shadow: var(--shadow); }
+.shot img { display: block; width: 100%; height: auto; border-radius: 12px; }
+section { padding: 72px 0 0; }
+h2 { margin: 12px 0 28px; font-size: 30px; line-height: 1.15; letter-spacing: -.025em; font-weight: 600; max-width: 24ch; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
+.cell { padding: 20px; background: var(--side); border: 1px solid var(--border); border-radius: 16px; }
+.cell h3 { margin: 0 0 6px; font-size: 16px; font-weight: 500; }
+.cell p { margin: 0; font-size: 15px; color: var(--dim); }
+.steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; }
+.steps .cell { background: var(--card); }
+code { font: 13px/1.4 "Geist Mono", ui-monospace, Menlo, Consolas, monospace; padding: 2px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--ground); }
+footer { margin-top: 80px; padding: 24px 0 48px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 14px; color: var(--dim); }
+footer a { color: var(--dim); }
+footer span { flex: 1; min-width: 200px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#1B1C23"/><path d="M5 9.5A1.5 1.5 0 0 1 6.5 8h3L11 9.5h6.5A1.5 1.5 0 0 1 19 11v5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 16z" fill="#E5B567"/><circle cx="16" cy="14.5" r="1.8" fill="#5B9BFF"/></svg>
+  <span class="name">Waypoint</span>
+  <a class="plain" href="https://github.com/zahyzahyzahy/waypoint">Source</a>
+  <a class="plain" href="https://github.com/zahyzahyzahy/waypoint/releases">All releases</a>
+</header>
+
+<main>
+<div class="hero">
+  <div class="label">File manager · Windows · macOS · Linux</div>
+  <h1>Find your way around your files.</h1>
+  <p class="lede">Waypoint is a fast, keyboard-friendly file manager. Split the window into as many panels as you like, keep tabs and whole workspaces, and search everything from one box.</p>
+  <div class="downloads">
+    <a class="button" data-os="mac" href="https://github.com/zahyzahyzahy/waypoint/releases/latest/download/Waypoint-macos.dmg"><b>Download for macOS</b><span>Apple Silicon and Intel · .dmg</span></a>
+    <a class="button" data-os="win" href="https://github.com/zahyzahyzahy/waypoint/releases/latest/download/Waypoint-windows-x64.exe"><b>Download for Windows</b><span>64-bit · .exe</span></a>
+    <a class="button" data-os="linux" href="https://github.com/zahyzahyzahy/waypoint/releases/latest/download/Waypoint-linux-x64.tar.gz"><b>Download for Linux</b><span>64-bit · .tar.gz</span></a>
+  </div>
+  <p class="note">Free and open source. These always fetch the newest release.</p>
+  <div class="shot">
+    <picture>
+      <source srcset="waypoint-dark.png" media="(prefers-color-scheme: dark)">
+      <img src="waypoint-light.png" width="1514" height="872" alt="The Waypoint window: a sidebar with bookmarks and drives beside a list of files with their type, date and size.">
+    </picture>
+  </div>
+</div>
+
+<section>
+  <div class="label">What it does</div>
+  <h2>Everything a file manager should do, and quickly.</h2>
+  <div class="grid">
+    <div class="cell"><h3>Panels and tabs</h3><p>Split the window right or below as often as you like. Each panel has its own tabs; drag them between panels, pin them, reopen closed ones.</p></div>
+    <div class="cell"><h3>Workspaces</h3><p>Save the window, its panels, tabs and views under a name, and switch between them. Waypoint starts where you left off.</p></div>
+    <div class="cell"><h3>Search that sticks</h3><p>Search a folder, its subfolders, whole drives or an index. Save a search to the sidebar, or keep a smart collection that refreshes by itself.</p></div>
+    <div class="cell"><h3>Six views</h3><p>Details, tree, compact list and three icon sizes with thumbnails. Add, move and resize columns; sort and group by anything.</p></div>
+    <div class="cell"><h3>Beyond this computer</h3><p>Shared folders on your network, SFTP, FTP, WebDAV and S3 servers, and your GitHub repositories, all browsed like folders.</p></div>
+    <div class="cell"><h3>Yours to style</h3><p>Six looks with light and dark sides that follow the system, ten icon packs, and every colour and key open to change.</p></div>
+  </div>
+</section>
+
+<section>
+  <div class="label">Installing</div>
+  <h2>Up and running in a minute.</h2>
+  <div class="steps">
+    <div class="cell"><h3>macOS</h3><p>Open the disk image and drag Waypoint onto Applications. The app isn't notarised by Apple, so the first time, right-click it and choose Open.</p></div>
+    <div class="cell"><h3>Windows</h3><p>Put <code>Waypoint-windows-x64.exe</code> wherever you keep programs and run it. Windows may ask you to confirm the first time, since the app isn't signed.</p></div>
+    <div class="cell"><h3>Linux</h3><p>Unpack the archive and run <code>./Waypoint/waypoint</code>. It needs a desktop with X11 or Wayland.</p></div>
+  </div>
+</section>
+
+<section>
+  <div class="label">Updates</div>
+  <h2>It tells you when there's a newer version.</h2>
+  <p class="lede">When Waypoint starts, it asks GitHub for the newest release. If there is one, a note appears in the status bar; click it to open the download. Nothing about you or your files is sent, and you can turn the check off in Settings.</p>
+</section>
+</main>
+
+<footer>
+  <span>Waypoint is written in Rust with egui.</span>
+  <a href="https://github.com/zahyzahyzahy/waypoint">Source on GitHub</a>
+  <a href="https://github.com/zahyzahyzahy/waypoint/releases">Releases</a>
+</footer>
+</div>
+<script>
+// Puts the visitor's own system first among the downloads.
+(function () {
+  var agent = navigator.userAgent;
+  var os = /Windows/.test(agent) ? "win" : /Mac/.test(agent) ? "mac" : /Linux|X11/.test(agent) ? "linux" : "";
+  var mine = os && document.querySelector('.button[data-os="' + os + '"]');
+  if (mine) { mine.classList.add("mine"); mine.parentNode.insertBefore(mine, mine.parentNode.firstChild); }
+})();
+</script>
+</body>
+</html>

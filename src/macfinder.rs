@@ -272,3 +272,55 @@ mod tests {
         assert_eq!(extension.dimensions(), (64, 64));
     }
 }
+
+/// Puts files on the clipboard the way Finder does, so any app can paste them. Each file gets its
+/// own item with its address; the first also carries the older list of paths, which some apps
+/// still read instead (Microsoft's Windows App, for one, to send files to a remote PC), and the
+/// names as plain text. Returns whether the clipboard took them.
+pub fn copy_files(paths: &[PathBuf]) -> bool {
+    use objc2_app_kit::{NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString};
+    autoreleasepool(|_| {
+        let paths: Vec<PathBuf> = paths.iter().filter_map(|path| path.canonicalize().ok()).collect();
+        if paths.is_empty() {
+            return false;
+        }
+        let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let item = NSPasteboardItem::new();
+                let url = file_url(path).absoluteString().unwrap_or_default();
+                item.setString_forType(&url, unsafe { NSPasteboardTypeFileURL });
+                if i == 0 {
+                    let all: Vec<Retained<NSString>> = paths.iter().map(|p| NSString::from_str(&p.to_string_lossy())).collect();
+                    let list = NSArray::from_retained_slice(&all);
+                    unsafe { item.setPropertyList_forType(&list, &NSString::from_str("NSFilenamesPboardType")) };
+                    let names: Vec<String> = paths.iter().map(|p| p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())).collect();
+                    item.setString_forType(&NSString::from_str(&names.join("\r")), unsafe { NSPasteboardTypeString });
+                }
+                ProtocolObject::from_retained(item)
+            })
+            .collect();
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        pasteboard.writeObjects(&NSArray::from_retained_slice(&items))
+    })
+}
+
+#[cfg(test)]
+mod copy_tests {
+    /// Changes the real clipboard, so it only runs when asked for: `cargo test -- --ignored copied_files`.
+    #[test]
+    #[ignore]
+    fn copied_files_look_like_finders() {
+        let dir = std::env::temp_dir().join("waypoint copy test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("one.txt"), dir.join("two words.txt"));
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        assert!(super::copy_files(&[a.clone(), b.clone()]));
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        let back = clipboard.get().file_list().unwrap();
+        assert_eq!(back, vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()]);
+    }
+}

@@ -223,6 +223,16 @@ impl Cx<'_> {
 fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx: &mut Effects) {
     let view = app.pane().view_settings.clone();
     let s = &mut app.sh.settings;
+    heading(ui, "Style", cx.accent);
+    fx.restyle |= style_picker(ui, cx, s);
+    fx.restyle |= icon_pack_picker(ui, cx, s);
+    let mut motion = if !s.animations { 0 } else if s.lively_motion { 2 } else { 1 };
+    if cx.choice(ui, "Motion", "How things move as they open, change and settle.", &mut motion, &[(0, "Off"), (1, "Gentle"), (2, "Lively, a little springy")]) {
+        s.animations = motion > 0;
+        s.lively_motion = motion == 2;
+        fx.restyle = true;
+    }
+
     heading(ui, "Theme", cx.accent);
     fx.restyle |= cx.toggle(ui, "Follow the system's light or dark", "Changes scheme when the system does.", &mut s.follow_system_theme);
     fx.restyle |= cx.scheme(ui, "Colour scheme", "Used when not following the system.", &mut s.scheme);
@@ -274,10 +284,82 @@ fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsStat
 
     heading(ui, "Details", cx.accent);
     fx.restyle |= cx.toggle(ui, "Round corners", "Rounds buttons, pop-ups and selections.", &mut s.round_corners);
-    fx.restyle |= cx.toggle(ui, "Animations", "Small movements when things open.", &mut s.animations);
     fx.restyle |= cx.toggle(ui, "Tooltips", "Explains buttons when you point at them.", &mut s.tooltips);
+    cx.toggle(ui, "Check for updates", "Asks GitHub when Waypoint starts whether a newer version is out, and tells you in the status bar. Nothing about you or your files is sent.", &mut s.check_updates);
     cx.toggle(ui, "Alternating row colours", "Shades every other row.", &mut s.alternating_rows);
     row(ui, cx.query, "Inactive panel opacity", "How clearly panels you aren't using show.", cx.dim, |ui| ui.add(Slider::new(&mut s.inactive_opacity, 0.0..=100.0).step_by(1.0).suffix("%")).changed());
+}
+
+/// The styles and the classic look, each shown as a small picture of the window.
+fn style_picker(ui: &mut Ui, cx: &Cx, s: &mut Settings) -> bool {
+    if !visible(cx.query, "Style look mist dusk sage glass ledger classic") {
+        return false;
+    }
+    let mut changed = false;
+    let in_use = theme::style_in_use(s).map(|style| style.name);
+    let dark_now = theme::scheme_named(&s.scheme).dark;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+        for style in theme::STYLES {
+            let p = theme::scheme_named(if dark_now { style.dark } else { style.light });
+            let (rect, response) = ui.allocate_exact_size(vec2(118.0, 96.0), Sense::click());
+            let chosen = in_use == Some(style.name);
+            let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered() || chosen);
+            let rect = rect.translate(vec2(0.0, -2.0 * lit));
+            let picture = egui::Rect::from_min_size(rect.min, vec2(rect.width(), 70.0));
+            // A tiny window: the sidebar, the list and a selected row.
+            ui.painter().rect_filled(picture, 9.0, p.side);
+            let card = egui::Rect::from_min_max(picture.min + vec2(30.0, 0.0), picture.max);
+            ui.painter().rect_filled(card, egui::CornerRadius { nw: 0, sw: 0, ne: 9, se: 9 }, p.list);
+            for (i, width) in [0.5f32, 0.75, 0.6].iter().enumerate() {
+                let y = card.top() + 9.0 + i as f32 * 12.0;
+                let line = egui::Rect::from_min_size(egui::pos2(card.left() + 8.0, y), vec2((card.width() - 16.0) * width, 6.0));
+                ui.painter().rect_filled(line, 3.0, if i == 1 { p.selected } else { p.border });
+            }
+            for i in 0..4 {
+                let dot = egui::pos2(picture.left() + 17.0, picture.top() + 16.0 + i as f32 * 12.0);
+                ui.painter().circle_filled(dot, 3.0, if i == 0 { p.folder } else { p.dim.gamma_multiply(0.6) });
+            }
+            let ring = if chosen { Stroke::new(2.0, cx.accent) } else { Stroke::new(1.0, cx.off) };
+            ui.painter().rect_stroke(picture, 9.0, ring, egui::StrokeKind::Outside);
+            ui.painter().text(egui::pos2(rect.left() + 2.0, picture.bottom() + 8.0), egui::Align2::LEFT_TOP, style.name, egui::FontId::proportional(13.0), if chosen { cx.accent } else { ui.visuals().text_color() });
+            if response.on_hover_text(style.about).clicked() && !chosen {
+                style.choose(s);
+                s.follow_system_theme = true;
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    changed
+}
+
+/// Icon packs, each with a few of its icons to compare.
+fn icon_pack_picker(ui: &mut Ui, cx: &Cx, s: &mut Settings) -> bool {
+    row(ui, cx.query, "Icons", "Open-source icon sets: Lucide, Phosphor, Tabler, Remix and MingCute.", cx.dim, |ui| {
+        let mut changed = false;
+        ComboBox::from_id_salt("icon-pack").selected_text(s.icon_pack.as_str()).width(190.0).height(360.0).show_ui(ui, |ui| {
+            for (name, _) in theme::ICON_PACKS {
+                let selected = s.icon_pack == *name;
+                let response = ui.selectable_label(selected, *name);
+                // Shows the pack's own icons beside its name, drawn from that pack.
+                let before = s.icon_pack.clone();
+                theme::set_icon_pack(name);
+                let color = ui.visuals().text_color();
+                for (i, icon) in [theme::Icon::Home, theme::Icon::Search, theme::Icon::Usb, theme::Icon::Trash, theme::Icon::Gear].into_iter().enumerate() {
+                    let spot = egui::Rect::from_center_size(egui::pos2(response.rect.right() - 82.0 + i as f32 * 17.0, response.rect.center().y), vec2(13.0, 13.0));
+                    theme::draw_icon(ui.painter(), spot, icon, color);
+                }
+                theme::set_icon_pack(&before);
+                if response.clicked() && !selected {
+                    (*name).clone_into(&mut s.icon_pack);
+                    theme::set_icon_pack(name);
+                    changed = true;
+                }
+            }
+        });
+        changed
+    })
 }
 
 fn colours_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
@@ -861,7 +943,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, mut state: SettingsState) -> 
         app.mark_all_views_dirty();
     }
     if fx.fonts {
-        theme::install_fonts(&ctx, &app.sh.settings);
+        theme::install_fonts(&ctx, &app.sh.settings, app.sh.palette.ledger);
         app.sh.extra_fonts_requested = false;
     }
     let nothing_focused = ctx.memory(|m| m.focused().is_none());

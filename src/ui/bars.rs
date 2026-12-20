@@ -31,7 +31,7 @@ struct TabDrag {
 
 pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let p = sh.palette;
-    ui.painter().rect_filled(full, 0.0, p.side);
+    ui.painter().rect_filled(full, 0.0, p.frosted(p.side, true));
     let count = panel.tabs.len();
     let room = full.width() - 44.0;
     let top = full.top() + 4.0;
@@ -65,7 +65,9 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         let active = index == panel.active;
         // Tabs ease between their colours rather than snapping.
         let lit = ui.ctx().animate_bool(response.id.with("lit"), active || response.hovered());
-        let fill = p.side.lerp_to_gamma(if active { p.bar } else { p.hover }, lit);
+        // Over the blur, tabs tint what's under them rather than covering it.
+        let base = if p.frost { Color32::TRANSPARENT } else { p.side };
+        let fill = base.lerp_to_gamma(if active { p.frosted(p.bar, false) } else { p.hover }, lit);
         let corner = p.radius as u8 + 1;
         ui.painter().rect_filled(rect.shrink2(vec2(1.0, 0.0)), CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }, fill);
 
@@ -163,7 +165,8 @@ fn tab_menu(ui: &mut Ui, sh: &mut Shared, panel: u64, index: usize, pinned: bool
 
 pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let p = sh.palette;
-    ui.painter().rect_filled(full, 0.0, p.bar);
+    // In the Ledger style this bar belongs to the list under it, below the grey strip of tabs.
+    ui.painter().rect_filled(full, 0.0, if p.ledger { p.list } else { p.frosted(p.bar, false) });
     let inner = full.shrink2(vec2(6.0, 6.0));
     let mut bar = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
     bar.spacing_mut().item_spacing = vec2(1.0, 0.0);
@@ -1028,6 +1031,13 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
             let tip = tip_for(&app.sh, "Left by a copy that was stopped or cut off. Click to clean them up", Action::CleanLeftovers);
             if ui.add(egui::Button::new(RichText::new(label).size(12.0).color(p.danger)).frame(false)).on_hover_text(tip).clicked() {
                 app.sh.pending.push(Action::CleanLeftovers);
+            }
+        }
+
+        if let Some(version) = crate::update::available().filter(|_| app.sh.settings.check_updates) {
+            let label = RichText::new(format!("Waypoint {version} is out")).size(12.0).color(p.accent);
+            if ui.add(egui::Button::new(label).frame(false)).on_hover_text("A newer version is ready. Click to open its download page").clicked() {
+                crate::update::open_downloads();
             }
         }
 

@@ -90,7 +90,7 @@ enum Shows<'a> {
 
 pub fn draw(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, area: Rect) {
     let p = sh.palette;
-    ui.painter().rect_filled(area, 0.0, p.side);
+    ui.painter().rect_filled(area, 0.0, p.frosted(p.side, false));
     ui.spacing_mut().item_spacing = vec2(2.0, 4.0);
     let id = panel.id;
     let Panel { tabs, active, inspector, .. } = panel;
