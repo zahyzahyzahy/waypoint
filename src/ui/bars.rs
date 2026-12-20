@@ -29,6 +29,9 @@ struct TabDrag {
     index: usize,
 }
 
+/// The room above and below a tab in the Ledger style.
+const LEDGER_TAB_GAP: f32 = 5.0;
+
 pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let p = sh.palette;
     ui.painter().rect_filled(full, 0.0, p.frosted(p.side, true));
@@ -56,10 +59,10 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     }
 
     for index in 0..count {
-        let rect = Rect::from_min_max(
-            pos2(start + index as f32 * tab_w, top),
-            pos2(start + (index + 1) as f32 * tab_w, full.bottom()),
-        );
+        // In Ledger a tab is a card with the same room above and below, so what's in it sits in
+        // the middle of the strip. The panel's edge takes a little off the top, hence the half.
+        let (tab_top, tab_bottom) = if p.ledger { (full.top() + LEDGER_TAB_GAP + 0.5, full.bottom() - LEDGER_TAB_GAP + 0.5) } else { (top, full.bottom()) };
+        let rect = Rect::from_min_max(pos2(start + index as f32 * tab_w, tab_top), pos2(start + (index + 1) as f32 * tab_w, tab_bottom));
         let response = ui.interact(rect, gid(("tab", panel.id, index)), Sense::click_and_drag());
         response.dnd_set_drag_payload(TabDrag { panel: panel.id, index });
         let active = index == panel.active;
@@ -67,9 +70,21 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         let lit = ui.ctx().animate_bool(response.id.with("lit"), active || response.hovered());
         // Over the blur, tabs tint what's under them rather than covering it.
         let base = if p.frost { Color32::TRANSPARENT } else { p.side };
-        let fill = base.lerp_to_gamma(if active { p.frosted(p.bar, false) } else { p.hover }, lit);
         let corner = p.radius as u8 + 1;
-        ui.painter().rect_filled(rect.shrink2(vec2(1.0, 0.0)), CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }, fill);
+        if p.ledger {
+            // The strip and the bar below share a colour here, so the tab in use is a raised card
+            // with an edge, not a tab joined to the bar.
+            let pill = rect.shrink2(vec2(1.0, 0.0));
+            // On the dark side a card is barely lighter than the strip, so the selection grey is used.
+            let fill = base.lerp_to_gamma(if !active { p.hover } else if p.dark { p.selected } else { p.card }, lit);
+            ui.painter().rect_filled(pill, p.radius, fill);
+            if active {
+                ui.painter().rect_stroke(pill, p.radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            }
+        } else {
+            let fill = base.lerp_to_gamma(if active { p.frosted(p.bar, false) } else { p.hover }, lit);
+            ui.painter().rect_filled(rect.shrink2(vec2(1.0, 0.0)), CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }, fill);
+        }
 
         let label = panel.tabs[index].title();
         let color = if active { p.text } else { p.dim };
@@ -123,7 +138,8 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         response.context_menu(|ui| tab_menu(ui, sh, panel_id, index, pinned));
     }
 
-    let plus = Rect::from_center_size(pos2(start + count as f32 * tab_w + 16.0, (top + full.bottom()) / 2.0), vec2(22.0, 22.0));
+    let plus_y = if p.ledger { full.center().y + 0.5 } else { (top + full.bottom()) / 2.0 };
+    let plus = Rect::from_center_size(pos2(start + count as f32 * tab_w + 16.0, plus_y), vec2(22.0, 22.0));
     let plus_tip = tip_for(sh, "New tab", Action::NewTab);
     let plus_response = ui.interact(plus, gid(("tab-new", panel.id)), Sense::click()).on_hover_text(plus_tip);
     if plus_response.hovered() {

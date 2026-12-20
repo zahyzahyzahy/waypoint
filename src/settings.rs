@@ -221,7 +221,7 @@ impl IndexSettings {
 const IS_MAC: bool = cfg!(target_os = "macos");
 /// A Mac's text looks right a little larger: its usual interface size is 13 pixels, not 12.
 pub const DEFAULT_FONT_SIZE: f32 = if IS_MAC { 10.0 } else { 9.0 };
-const CURRENT_DEFAULTS: u32 = 3;
+const CURRENT_DEFAULTS: u32 = 4;
 pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
 pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Saved searches", "Collections", "Storage", "Network", "GitHub", "Places", "Recent", "Open tabs"];
 pub const DEFAULT_SPACING: f32 = 4.0;
@@ -254,13 +254,14 @@ impl Settings {
             self.dark_scheme = fresh.dark_scheme;
             self.font_size = fresh.font_size;
         }
-        // The new styles arrived: anyone still on the old stock schemes moves to Mist, the new
-        // default. Schemes someone chose themself are left alone.
-        if self.defaults_version < 3 {
-            let stock = ["Mac Dark", "Mac Light", "Harbor", "Paper"];
-            if stock.contains(&self.light_scheme.as_str()) && stock.contains(&self.dark_scheme.as_str()) && stock.contains(&self.scheme.as_str()) {
-                if let Some(mist) = crate::theme::STYLES.iter().find(|style| style.name == "Mist") {
-                    mist.choose(self);
+        // Ledger became the default: anyone still on the old stock schemes, or on Mist, the
+        // default before it, moves to Ledger. Other schemes someone chose themself are left alone.
+        if self.defaults_version < 4 {
+            let stock: &[&str] = if self.defaults_version < 3 { &["Mac Dark", "Mac Light", "Harbor", "Paper"] } else { &[] };
+            let was_default = |scheme: &str| stock.contains(&scheme) || scheme.starts_with("Mist ");
+            if was_default(&self.light_scheme) && was_default(&self.dark_scheme) && was_default(&self.scheme) {
+                if let Some(ledger) = crate::theme::STYLES.iter().find(|style| style.name == "Ledger") {
+                    ledger.choose(self);
                 }
             }
         }
@@ -286,9 +287,9 @@ impl Default for Settings {
             icon_pack: "Phosphor".to_owned(),
             round_corners: true,
             follow_system_theme: IS_MAC,
-            scheme: "Mist Dark".to_owned(),
-            light_scheme: "Mist Light".to_owned(),
-            dark_scheme: "Mist Dark".to_owned(),
+            scheme: "Ledger Dark".to_owned(),
+            light_scheme: "Ledger Light".to_owned(),
+            dark_scheme: "Ledger Dark".to_owned(),
             custom_colors: HashMap::new(),
             alternating_rows: true,
             inactive_opacity: 60.0,
@@ -568,6 +569,19 @@ mod tests {
         settings.font_size = 20.0;
         settings.bring_up_to_date();
         assert_eq!(settings.font_size, 20.0);
+    }
+
+    #[test]
+    fn the_old_default_style_moves_to_ledger_but_a_chosen_one_stays() {
+        let on = |light: &str, dark: &str| {
+            let mut settings = Settings { defaults_version: 3, scheme: dark.to_owned(), light_scheme: light.to_owned(), dark_scheme: dark.to_owned(), ..Settings::default() };
+            settings.bring_up_to_date();
+            (settings.light_scheme, settings.dark_scheme)
+        };
+        assert_eq!(on("Mist Light", "Mist Dark"), ("Ledger Light".to_owned(), "Ledger Dark".to_owned()));
+        assert_eq!(on("Sage Light", "Sage Dark"), ("Sage Light".to_owned(), "Sage Dark".to_owned()));
+        assert_eq!(on("Mist Light", "Dusk Dark"), ("Mist Light".to_owned(), "Dusk Dark".to_owned()));
+        assert_eq!(Settings::default().light_scheme, "Ledger Light");
     }
 
     #[test]

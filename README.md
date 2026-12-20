@@ -68,8 +68,8 @@ because it's signed for your own use rather than through an Apple developer acco
   (`*` is any run of characters, `?` one), on its own or added to what's selected.
 - **Copy path as:** in the right-click menu and the command list: plain text, in quotes, a `file://` link, a
   Markdown link, or with forward slashes.
-- **Styles:** Settings › Appearance offers Mist, Dusk, Sage, Glass and Ledger, each with a light and a dark side that
-  follows the system, plus the classic look. Ledger floats each panel on a plain ground, with small capital
+- **Styles:** Waypoint starts in Ledger. Settings › Appearance offers Mist, Dusk, Sage, Glass and Ledger, each
+  with a light and a dark side that follows the system, plus the classic look. Ledger floats each panel on a plain ground, with small capital
   labels, drives as cards and bars drawn as rows of cells. It brings its own typefaces, Geist and Geist Mono,
   unless you've chosen fonts of your own in Settings. Tiles in the icon views lift toward the pointer on a soft shadow.
   On a Mac, Glass frosts the desktop behind the window with the system's own blur. Motion can be off, gentle
