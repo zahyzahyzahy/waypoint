@@ -1,0 +1,82 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds Waypoint for Windows, macOS and Linux and publishes the
+# three downloads as a GitHub release. The tag must match the version in Cargo.toml.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            file: Waypoint-windows-x64.exe
+          - os: macos-latest
+            file: Waypoint-macos.dmg
+          - os: ubuntu-latest
+            file: Waypoint-linux-x64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the tag matches the version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag is $GITHUB_REF_NAME but Cargo.toml says $version. Change one to match the other."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install the libraries the window needs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the Mac disk image
+        if: runner.os == 'macOS'
+        run: |
+          sh build-macos.sh
+          mv "Waypoint-$VERSION.dmg" "${{ matrix.file }}"
+      - name: Build the Windows app
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release
+          cp target/release/waypoint.exe "${{ matrix.file }}"
+      - name: Build the Linux app
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release
+          mkdir Waypoint
+          cp target/release/waypoint README.md Waypoint/
+          tar -czf "${{ matrix.file }}" Waypoint
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Waypoint ${GITHUB_REF_NAME#v}" \
+            --generate-notes
