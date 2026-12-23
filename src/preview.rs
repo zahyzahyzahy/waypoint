@@ -192,7 +192,6 @@ impl Loader {
     }
 
     /// Whether any thumbnail has been stored since Waypoint started.
-    #[allow(dead_code)] // Asked once there's a notice to show the first time.
     pub fn first_stored(&self) -> bool {
         self.keeping.stored.load(Ordering::Relaxed)
     }

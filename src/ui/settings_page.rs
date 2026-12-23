@@ -10,8 +10,10 @@ use crate::commands::COMMANDS;
 use crate::fsops;
 use crate::network;
 use crate::resize::ResizeFit;
-use crate::settings::{CharacterKeys, LoadThumbnails, MenuChoices, TREE_GAP_RANGE, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, UI_ZOOM_RANGE};
+use crate::settings::{CharacterKeys, LoadThumbnails, MenuChoices, TREE_GAP_RANGE, InspectorSide, NewTabPlace, Settings, Startup, StoreRecents, FONT_SIZE_RANGE, SIDEBAR_SECTIONS, SPACING_RANGE, THUMBNAIL_LIMIT_RANGE, UI_ZOOM_RANGE};
 use crate::theme::{self, ACCENTS, CUSTOM_COLORS, SCHEMES};
+use crate::thumbjobs::ThumbJob;
+use crate::thumbstore::{self, Usage};
 use crate::view::ViewMode;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,8 @@ pub struct SettingsState {
     /// What's typed for the index's exclusions, applied with a button so typing doesn't rebuild it.
     index_folders: Option<String>,
     index_extensions: Option<String>,
+    /// The thumbnail limit while it's being dragged or typed, which isn't applied until then.
+    limit_typed: Option<u32>,
 }
 
 impl SettingsState {
@@ -85,6 +89,7 @@ impl SettingsState {
             github_rx: Some(check_github(ctx)),
             index_folders: None,
             index_extensions: None,
+            limit_typed: None,
         }
     }
 }
@@ -495,7 +500,121 @@ fn sidebar_page(app: &mut App, ui: &mut Ui, cx: &Cx) {
     }
 }
 
-fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
+/// A whole number with a comma every three digits.
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn megabytes(bytes: u64) -> String {
+    let size = bytes as f64 / f64::from(1 << 20);
+    if size < 10.0 {
+        format!("{:.1} MB", size.max(0.1))
+    } else {
+        format!("{} MB", grouped(size.round() as u64))
+    }
+}
+
+fn thumbnails(count: u64) -> String {
+    format!("{} {}", grouped(count), if count == 1 { "thumbnail" } else { "thumbnails" })
+}
+
+/// How much is kept, as Settings shows it.
+pub(crate) fn usage_text(usage: &Usage) -> String {
+    if usage.count == 0 {
+        return "Nothing kept yet".to_owned();
+    }
+    format!("{} in {}", megabytes(usage.bytes), thumbnails(usage.count))
+}
+
+/// What Trim now or Remove all did.
+pub(crate) fn freed_text(usage: &Usage) -> String {
+    if usage.count == 0 {
+        return "Nothing to remove".to_owned();
+    }
+    format!("Removed {}, {}", thumbnails(usage.count), megabytes(usage.bytes))
+}
+
+/// The number box for the limit. `value` only changes once it's let go or typing is done, as
+/// dragging through a low number would delete thumbnails.
+fn limit_control(ui: &mut Ui, typed: &mut Option<u32>, value: &mut u32) -> egui::Response {
+    let mut shown = typed.unwrap_or(*value);
+    let response = ui.add(egui::DragValue::new(&mut shown).range(THUMBNAIL_LIMIT_RANGE).speed(10.0).suffix(" MB"));
+    if response.dragged() || response.has_focus() {
+        *typed = Some(shown);
+    } else {
+        *value = shown;
+        *typed = None;
+    }
+    response
+}
+
+/// Whether thumbnails are kept between runs, where, how much room they take and ways to free it.
+fn kept_thumbnails(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState) {
+    cx.toggle(ui, "Keep thumbnails between runs", "Thumbnails of pictures you've seen are kept on this computer, so folders open with their pictures at once.", &mut app.sh.settings.keep_thumbnails);
+    if !visible(cx.query, "Kept in thumbnails size now limit trim remove all") {
+        return;
+    }
+    ui.add_enabled_ui(app.sh.settings.keep_thumbnails, |ui| {
+        if let Some(folder) = thumbstore::folder() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Kept in:");
+                ui.add(egui::Label::new(folder.display().to_string()).selectable(true).wrap());
+            });
+            let show = if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else if cfg!(windows) {
+                "Show in Explorer"
+            } else {
+                "Show in Files"
+            };
+            if ui.button(show).clicked() {
+                // The folder is only made once there's something to keep.
+                let there = folder.ancestors().find(|place| place.is_dir()).unwrap_or(&folder);
+                if let Err(error) = crate::actions::reveal(there) {
+                    app.sh.say(format!("Couldn't show it: {error}"), true);
+                }
+            }
+        }
+        let size = match &app.sh.thumbnails {
+            // Still being counted, on another thread.
+            Some(store) if !store.loaded() => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                "Counting…".to_owned()
+            }
+            Some(store) => usage_text(&store.usage()),
+            None => usage_text(&Usage::default()),
+        };
+        ui.label(format!("Size now: {size}"));
+        ui.horizontal(|ui| {
+            ui.label("Limit:");
+            limit_control(ui, &mut state.limit_typed, &mut app.sh.settings.thumbnail_limit_mb);
+        });
+        ui.horizontal(|ui| {
+            let busy = app.sh.thumbnail_jobs.busy();
+            let trim = ui.add_enabled(!busy, Button::new("Trim now")).on_hover_text("Removes thumbnails of pictures that have changed or gone. Pictures on drives that aren't connected are left.");
+            if trim.clicked() {
+                app.sh.start_thumbnail_job(ThumbJob::Trim, ui.ctx());
+            }
+            if ui.add_enabled(!busy, Button::new("Remove all")).clicked() {
+                app.sh.start_thumbnail_job(ThumbJob::RemoveAll, ui.ctx());
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+    });
+    ui.add_space(6.0);
+}
+
+fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx: &mut Effects) {
     let s = &mut app.sh.settings;
     heading(ui, "Showing files", cx.accent);
     cx.toggle(ui, "Show file extensions", "Shows .txt, .png and so on.", &mut s.show_extension);
@@ -505,6 +624,8 @@ fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, fx: &mut Effects) {
     if cx.choice(ui, "Thumbnails", "Small previews of pictures. On network drives they're slower, because each picture has to be fetched.", &mut thumbnails, &[(LoadThumbnails::Never, "Never"), (LoadThumbnails::LocalDisk, "Local disks only"), (LoadThumbnails::Always, "Always")]) {
         s.set_load_thumbnails(thumbnails);
     }
+    kept_thumbnails(app, ui, cx, state);
+    let s = &mut app.sh.settings;
     if cfg!(target_os = "macos") {
         cx.toggle(ui, "System icons", "The Mac's own icons for apps and files.", &mut s.system_icons);
     }
@@ -843,7 +964,9 @@ fn data_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx:
             ui.label("This puts every setting back as it was at first. Bookmarks and layouts stay.");
             ui.horizontal(|ui| {
                 if ui.button("Reset all settings").clicked() {
-                    app.sh.settings = Settings::default();
+                    // The note about kept thumbnails is only ever said once.
+                    let thumbnails_notice_shown = app.sh.settings.thumbnails_notice_shown;
+                    app.sh.settings = Settings { thumbnails_notice_shown, ..Settings::default() };
                     fx.restyle = true;
                     fx.fonts = true;
                     fx.relist = true;
@@ -864,7 +987,7 @@ fn draw_page(page: Page, app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut Settin
         Page::Appearance => appearance_page(app, ui, cx, state, fx),
         Page::Colours => colours_page(app, ui, cx, fx),
         Page::Sidebar => sidebar_page(app, ui, cx),
-        Page::Files => files_page(app, ui, cx, fx),
+        Page::Files => files_page(app, ui, cx, state, fx),
         Page::Pictures => pictures_page(app, ui, cx),
         Page::Copying => copying_page(app, ui, cx),
         Page::Menu => menu_page(app, ui, cx),
@@ -953,6 +1076,10 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, mut state: SettingsState) -> 
     let nothing_focused = ctx.memory(|m| m.focused().is_none());
     let escape = nothing_focused && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     if !open || escape {
+        // Closed while the limit was still being typed.
+        if let Some(limit) = state.limit_typed {
+            app.sh.settings.thumbnail_limit_mb = limit;
+        }
         return None;
     }
     Some(Modal::Options(Box::new(state)))
@@ -976,5 +1103,69 @@ pub fn view_name(mode: ViewMode) -> &'static str {
         ViewMode::Medium => "M icons",
         ViewMode::Large => "L icons",
         ViewMode::Huge => "XL icons",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, Pos2, Rect};
+
+    #[test]
+    fn sizes_are_said_plainly() {
+        assert_eq!(usage_text(&Usage { bytes: 0, count: 0 }), "Nothing kept yet");
+        assert_eq!(usage_text(&Usage { bytes: 212 << 20, count: 18_430 }), "212 MB in 18,430 thumbnails");
+        assert_eq!(usage_text(&Usage { bytes: 900 << 10, count: 1 }), "0.9 MB in 1 thumbnail");
+        assert_eq!(freed_text(&Usage { bytes: 0, count: 0 }), "Nothing to remove");
+        assert_eq!(freed_text(&Usage { bytes: 212 << 20, count: 18_430 }), "Removed 18,430 thumbnails, 212 MB");
+    }
+
+    /// One frame of the limit's number box, and where it was drawn.
+    fn frame(ctx: &egui::Context, events: Vec<Event>, typed: &mut Option<u32>, value: &mut u32) -> Rect {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
+        let mut drawn = Rect::NOTHING;
+        let _ = ctx.run_ui(input, |ui| drawn = limit_control(ui, typed, value).rect);
+        drawn
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    /// Dragging passes through low values, which would delete thumbnails, so nothing changes until
+    /// the box is let go.
+    #[test]
+    fn a_dragged_limit_waits_to_be_let_go() {
+        let ctx = egui::Context::default();
+        let (mut typed, mut value) = (None, 500);
+        let at = frame(&ctx, Vec::new(), &mut typed, &mut value).center();
+        frame(&ctx, vec![Event::PointerMoved(at), button(at, true)], &mut typed, &mut value);
+        let low = at - vec2(150.0, 0.0);
+        frame(&ctx, vec![Event::PointerMoved(low)], &mut typed, &mut value);
+        frame(&ctx, Vec::new(), &mut typed, &mut value);
+        assert_eq!(value, 500);
+        assert!(typed.is_some_and(|shown| shown < 500), "{typed:?}");
+        frame(&ctx, vec![button(low, false)], &mut typed, &mut value);
+        frame(&ctx, Vec::new(), &mut typed, &mut value);
+        assert!(value < 500);
+        assert_eq!(typed, None);
+    }
+
+    #[test]
+    fn a_typed_limit_waits_until_typing_is_done() {
+        let ctx = egui::Context::default();
+        let (mut typed, mut value) = (None, 500);
+        let at = frame(&ctx, Vec::new(), &mut typed, &mut value).center();
+        frame(&ctx, vec![Event::PointerMoved(at), button(at, true)], &mut typed, &mut value);
+        frame(&ctx, vec![button(at, false)], &mut typed, &mut value);
+        frame(&ctx, Vec::new(), &mut typed, &mut value);
+        frame(&ctx, vec![Event::Text("1000".to_owned())], &mut typed, &mut value);
+        frame(&ctx, Vec::new(), &mut typed, &mut value);
+        assert_eq!((typed, value), (Some(1000), 500));
+        let elsewhere = Pos2::new(350.0, 250.0);
+        frame(&ctx, vec![Event::PointerMoved(elsewhere), button(elsewhere, true)], &mut typed, &mut value);
+        frame(&ctx, vec![button(elsewhere, false)], &mut typed, &mut value);
+        frame(&ctx, Vec::new(), &mut typed, &mut value);
+        assert_eq!((typed, value), (None, 1000));
     }
 }

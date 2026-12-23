@@ -18,6 +18,8 @@ use crate::pane::{ListOptions, Pane};
 use crate::preview::Loader;
 use crate::settings::{InspectorSide, Saved, SavedLayout, SavedNode, SavedPanel, SavedShare, SavedView, Settings, Startup, StoreRecents};
 use crate::theme::{self, Palette};
+use crate::thumbjobs::{Jobs, ThumbJob};
+use crate::ui::settings_page::freed_text;
 use crate::thumbstore::Store;
 use crate::ui;
 use crate::view::{self, ViewSettings};
@@ -477,6 +479,8 @@ pub struct Shared {
     thumbnail_limit_told: u64,
     /// Removing thumbnails that no longer fit a new limit.
     thumbnail_limit_work: Option<std::thread::JoinHandle<()>>,
+    /// Trim now, Remove all, or emptying the folder as they're switched off.
+    pub thumbnail_jobs: Jobs,
 }
 
 impl Shared {
@@ -773,6 +777,7 @@ impl App {
             thumbnails: None,
             thumbnail_limit_told: 0,
             thumbnail_limit_work: None,
+            thumbnail_jobs: Jobs::default(),
             settings,
         };
 
@@ -1024,6 +1029,7 @@ impl App {
         self.sh.sync_index();
         self.sh.follow_transfer_settings();
         self.sh.follow_thumbnail_settings(ctx);
+        self.sh.say_once_thumbnails_are_kept();
         if self.sh.mounts_changed.swap(false, Ordering::Relaxed) {
             // A drive came or went: the sidebar and any Computer tab show the new list.
             self.sh.scan_volumes(ctx);
@@ -1353,6 +1359,12 @@ impl Shared {
         let limit = self.settings.thumbnail_limit_bytes();
         match &self.thumbnails {
             None if self.settings.keep_thumbnails => {
+                // Switched back on while the folder is still being emptied: wait, or what's newly
+                // kept could be removed with the rest.
+                if self.thumbnail_jobs.busy() {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
                 let Some(folder) = crate::thumbstore::folder() else { return };
                 let store = Arc::new(Store::open(folder, limit));
                 Store::tend(&store);
@@ -1361,9 +1373,8 @@ impl Shared {
                 self.thumbnail_limit_told = limit;
             }
             Some(store) if !self.settings.keep_thumbnails => {
-                let store = store.clone();
-                std::thread::spawn(move || store.flush());
                 self.loader.set_store(None);
+                self.thumbnail_jobs.switch_off(store.clone());
                 self.thumbnails = None;
             }
             Some(store) if self.thumbnail_limit_told != limit => {
@@ -1377,6 +1388,30 @@ impl Shared {
                 self.thumbnail_limit_told = limit;
             }
             _ => {}
+        }
+    }
+
+    /// Trims or removes the kept thumbnails on another thread, and says what that freed.
+    pub fn start_thumbnail_job(&mut self, job: ThumbJob, ctx: &egui::Context) {
+        let Some(store) = self.thumbnails.clone() else {
+            self.say("Thumbnails aren't being kept between runs", false);
+            return;
+        };
+        let (notes, wake) = (self.notes.0.clone(), ctx.clone());
+        let started = self.thumbnail_jobs.start(store, job, move |freed| {
+            let _ = notes.send((freed_text(&freed), false));
+            wake.request_repaint();
+        });
+        if !started {
+            self.say("Still working on the thumbnails", false);
+        }
+    }
+
+    /// The first time any thumbnail is kept, says so, and where to look. Never again.
+    fn say_once_thumbnails_are_kept(&mut self) {
+        if self.settings.keep_thumbnails && !self.settings.thumbnails_notice_shown && self.loader.first_stored() {
+            self.say("Thumbnails are now kept between runs. Settings › Files shows where, and can remove them.", false);
+            self.settings.thumbnails_notice_shown = true;
         }
     }
 
@@ -1530,6 +1565,7 @@ impl eframe::App for App {
     /// Every way of closing ends here, a picture run's too. `save` is also called now and then
     /// while Waypoint runs, when writing the list of thumbnails would hold up the window.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.sh.thumbnail_jobs.finish();
         if let Some(store) = &self.sh.thumbnails {
             store.flush();
         }

@@ -5,6 +5,7 @@ use std::process::Command as Process;
 
 use eframe::egui;
 
+use crate::thumbjobs::ThumbJob;
 use crate::menu::MenuTarget;
 use crate::network;
 use crate::system;
@@ -513,6 +514,8 @@ impl App {
                     }
                 }
             }
+            A::TrimThumbnails => self.sh.start_thumbnail_job(ThumbJob::Trim, ctx),
+            A::RemoveThumbnails => self.sh.start_thumbnail_job(ThumbJob::RemoveAll, ctx),
             A::ClearBookmarks => self.sh.bookmarks.clear(),
             A::ClearRecents => {
                 self.sh.recents.clear();
@@ -1978,7 +1981,7 @@ fn stepped_scale(scale: ImageScale, step: f32) -> ImageScale {
     ImageScale::Custom((current + step).clamp(0.05, 32.0))
 }
 
-fn reveal(path: &Path) -> std::io::Result<()> {
+pub(crate) fn reveal(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

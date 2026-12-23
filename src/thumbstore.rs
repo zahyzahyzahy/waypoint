@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,7 +53,6 @@ pub struct Usage {
 
 /// How the picture a thumbnail was made from is now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // Used once thumbnails can be trimmed from Settings.
 pub enum Presence {
     Same,
     Changed,
@@ -63,23 +62,16 @@ pub enum Presence {
 }
 
 /// Looks at a picture on disk. It can take seconds for a network share.
-#[allow(dead_code)] // Used once thumbnails can be trimmed from Settings.
+///
+/// Gone is only said when the folder it was in is there without it. A missing folder is how a
+/// drive that isn't connected looks, and drives can be mounted anywhere.
 pub fn presence(path: &Path, stamp: Stamp) -> Presence {
     match fs::metadata(path) {
-        Ok(meta) if (meta.len(), meta.modified().ok()) == stamp => return Presence::Same,
-        Ok(_) => return Presence::Changed,
-        Err(error) if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Presence::Unreachable,
-        Err(_) => {}
+        Ok(meta) if (meta.len(), meta.modified().ok()) == stamp => Presence::Same,
+        Ok(_) => Presence::Changed,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => Presence::Gone,
+        Err(_) => Presence::Unreachable,
     }
-    if fs::metadata(crate::fsextra::root_of(path)).is_err() {
-        return Presence::Unreachable;
-    }
-    // Linux puts drives in these folders, and one that's missing looks like any deleted folder.
-    let on_linux_drive = cfg!(target_os = "linux") && ["/media", "/run", "/mnt"].iter().any(|place| path.starts_with(place));
-    if on_linux_drive && !path.parent().is_some_and(Path::is_dir) {
-        return Presence::Unreachable;
-    }
-    Presence::Gone
 }
 
 /// A thumbnail in the index.
@@ -151,11 +143,13 @@ pub struct Store {
     count: AtomicU64,
     /// Held while the index is written or removed. Always taken before `kept`.
     saving: Mutex<()>,
+    /// Turned off: nothing more is read or kept.
+    closed: AtomicBool,
 }
 
 impl Store {
     pub fn open(root: PathBuf, limit_bytes: u64) -> Store {
-        Store { root, limit: AtomicU64::new(limit_bytes), kept: OnceLock::new(), bytes: AtomicU64::new(0), count: AtomicU64::new(0), saving: Mutex::new(()) }
+        Store { root, limit: AtomicU64::new(limit_bytes), kept: OnceLock::new(), bytes: AtomicU64::new(0), count: AtomicU64::new(0), saving: Mutex::new(()), closed: AtomicBool::new(false) }
     }
 
     /// Reads the index in now, and from then on saves it once a minute while it changes, on a
@@ -164,7 +158,7 @@ impl Store {
         let store = Arc::downgrade(store);
         std::thread::spawn(move || {
             if let Some(store) = store.upgrade() {
-                store.usage();
+                drop(store.kept());
             }
             loop {
                 std::thread::sleep(SAVE_EVERY);
@@ -214,6 +208,9 @@ impl Store {
 
     /// The thumbnail kept for a picture that looks like this. It counts as used now.
     pub fn get(&self, path: &Path, stamp: Stamp) -> Option<RgbaImage> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
         let text = path.to_str()?;
         let name = name_of(text, stamp);
         let file = self.root.join(&name);
@@ -259,7 +256,8 @@ impl Store {
         let Ok(temporary) = self.write_beside(&name, &packed, false) else { return false };
         // Put in place and noted in one go, or it could be removed for room in between.
         let mut kept = self.kept();
-        if fs::rename(&temporary, self.root.join(&name)).is_err() {
+        // Asked while `kept` is held, so this can't slip in after [`Store::close`] has cleared.
+        if self.closed.load(Ordering::SeqCst) || fs::rename(&temporary, self.root.join(&name)).is_err() {
             let _ = fs::remove_file(&temporary);
             return false;
         }
@@ -287,12 +285,14 @@ impl Store {
         Ok(temporary)
     }
 
-    /// How much is kept. Never waits for other work, except to read the index in if nothing has yet.
+    /// How much is kept. Never waits for anything: nothing until the index has been read in.
     pub fn usage(&self) -> Usage {
-        if self.kept.get().is_none() {
-            drop(self.kept());
-        }
         Usage { bytes: self.bytes.load(Ordering::Relaxed), count: self.count.load(Ordering::Relaxed) }
+    }
+
+    /// Whether the index has been read in, and so [`Store::usage`] means something.
+    pub fn loaded(&self) -> bool {
+        self.kept.get().is_some()
     }
 
     /// Changes how much may be kept, and removes what no longer fits.
@@ -304,7 +304,6 @@ impl Store {
     }
 
     /// Removes the thumbnails of pictures that have changed or gone, and returns what that freed.
-    #[allow(dead_code)] // Called once thumbnails can be trimmed from Settings.
     pub fn trim(&self, look: &dyn Fn(&Path, Stamp) -> Presence) -> Usage {
         let all: Vec<(String, String, Stamp)> = self.kept().entries.iter().map(|(name, entry)| (name.clone(), entry.path.clone(), (entry.size, entry.modified.map(time_from)))).collect();
         let mut freed = Usage::default();
@@ -322,7 +321,6 @@ impl Store {
 
     /// Removes every thumbnail and the index, and returns what that freed. Anything else someone
     /// put in the folder stays.
-    #[allow(dead_code)] // Called once thumbnails can be removed from Settings.
     pub fn clear(&self) -> Usage {
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let mut kept = self.kept();
@@ -350,6 +348,13 @@ impl Store {
         freed
     }
 
+    /// Removes every thumbnail for good, as when they're turned off: whatever is still under way
+    /// on other threads puts nothing back.
+    pub fn close(&self) -> Usage {
+        self.closed.store(true, Ordering::SeqCst);
+        self.clear()
+    }
+
     /// Saves the index if it has changed.
     pub fn flush(&self) {
         // Nothing has been read in, so nothing has changed.
@@ -357,6 +362,9 @@ impl Store {
             return;
         }
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
         let body = {
             let mut kept = self.kept();
             if !kept.changed {
@@ -680,15 +688,42 @@ mod tests {
         assert_eq!(presence(&path, at), Presence::Changed);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(presence(&path, at), Presence::Gone);
-        // The folder it was in is gone as well, but the drive isn't.
+        // The folder it was in is gone as well. That looks the same as a drive that isn't connected,
+        // wherever it was mounted, so it's left alone.
         std::fs::remove_dir(&folder).unwrap();
-        assert_eq!(presence(&path, at), Presence::Gone);
-        if cfg!(target_os = "macos") {
-            assert_eq!(presence(Path::new("/Volumes/No Such Drive Here/a.jpg"), at), Presence::Unreachable);
-        }
-        if cfg!(target_os = "linux") {
-            assert_eq!(presence(Path::new("/media/someone/No Such Drive Here/a.jpg"), at), Presence::Unreachable);
-        }
+        assert_eq!(presence(&path, at), Presence::Unreachable);
+        assert_eq!(presence(&dir.join("never-mounted/photos/a.jpg"), at), Presence::Unreachable);
+        // A file stands where its folder should be.
+        std::fs::write(&folder, b"x").unwrap();
+        assert_eq!(presence(&path, at), Presence::Unreachable);
+    }
+
+    /// The window shows the figures, so asking for them never reads the index in.
+    #[test]
+    fn asking_how_much_is_kept_never_waits_for_the_index() {
+        let root = sandbox("store-usage");
+        let store = Store::open(root.to_path_buf(), 10 << 20);
+        assert!(store.put(Path::new("/p/a.jpg"), stamp(1), &thumb(1)));
+        store.flush();
+        let again = Store::open(root.to_path_buf(), 10 << 20);
+        assert_eq!(again.usage(), Usage::default());
+        assert!(again.kept.get().is_none());
+        assert!(again.get(Path::new("/p/a.jpg"), stamp(1)).is_some());
+        assert_eq!(again.usage().count, 1);
+    }
+
+    /// Turned off while a picture is still being read: nothing it does afterwards may put anything
+    /// back in the folder.
+    #[test]
+    fn a_closed_store_stays_empty() {
+        let root = sandbox("store-closed");
+        let store = Store::open(root.to_path_buf(), 10 << 20);
+        assert!(store.put(Path::new("/p/a.jpg"), stamp(1), &thumb(1)));
+        assert_eq!(store.close().count, 1);
+        assert!(!store.put(Path::new("/p/b.jpg"), stamp(2), &thumb(2)));
+        assert!(store.get(Path::new("/p/a.jpg"), stamp(1)).is_none());
+        store.flush();
+        assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0);
     }
 
     /// The name must be the same in every run and every build, or nothing kept would be found.
@@ -713,7 +748,8 @@ mod tests {
     fn two_stores_share_a_folder() {
         let root = sandbox("store-shared");
         let (one, two) = (Store::open(root.to_path_buf(), 10 << 20), Store::open(root.to_path_buf(), 10 << 20));
-        assert_eq!((one.usage().count, two.usage().count), (0, 0));
+        // Both read the folder in while it's empty.
+        drop((one.kept(), two.kept()));
         one.put(Path::new("/p/1.jpg"), stamp(1), &thumb(1));
         two.put(Path::new("/p/2.jpg"), stamp(2), &thumb(2));
         // Found though it was the other one that made it.
@@ -722,6 +758,7 @@ mod tests {
         one.flush();
         two.flush();
         let third = Store::open(root.to_path_buf(), 10 << 20);
+        drop(third.kept());
         assert_eq!(third.usage(), two.usage());
         // What one removes, the other stops counting when it next saves.
         assert_eq!(third.clear().count, 2);
@@ -778,6 +815,7 @@ mod tests {
             file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
         }
         let again = Store::open(root.to_path_buf(), 10 << 20);
+        drop(again.kept());
         assert_eq!(again.usage().count, 0);
         assert!(!old.exists() && !half_written.exists() && someone_elses.exists());
         assert!(again.get(Path::new("/p/new.jpg"), stamp(2)).is_some());
