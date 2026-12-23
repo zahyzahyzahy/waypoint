@@ -115,6 +115,12 @@ pub struct Settings {
     pub show_system: bool,
     pub thumbnails: bool,
     pub thumbnails_network: bool,
+    /// Thumbnails are kept on disk, so a folder seen before shows them straight away.
+    pub keep_thumbnails: bool,
+    /// How many megabytes they may take; [`THUMBNAIL_LIMIT_RANGE`].
+    pub thumbnail_limit_mb: u32,
+    /// Whether it's been said once that thumbnails are kept, and where.
+    pub thumbnails_notice_shown: bool,
     pub store_recents: StoreRecents,
     pub highlight_recents: bool,
     pub sort_recents: bool,
@@ -225,6 +231,8 @@ const CURRENT_DEFAULTS: u32 = 4;
 pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
 pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Saved searches", "Collections", "Storage", "Network", "GitHub", "Places", "Recent", "Open tabs"];
 pub const DEFAULT_SPACING: f32 = 4.0;
+/// In megabytes.
+pub const THUMBNAIL_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 50..=20_000;
 pub const DEFAULT_TREE_GAP: f32 = 10.0;
 pub const TREE_GAP_RANGE: std::ops::RangeInclusive<f32> = 0.0..=30.0;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=32.0;
@@ -242,6 +250,11 @@ impl Settings {
     pub fn set_load_thumbnails(&mut self, choice: LoadThumbnails) {
         self.thumbnails = choice != LoadThumbnails::Never;
         self.thumbnails_network = choice == LoadThumbnails::Always;
+    }
+
+    /// How many bytes the thumbnails kept between runs may take.
+    pub fn thumbnail_limit_bytes(&self) -> u64 {
+        u64::from(self.thumbnail_limit_mb.clamp(*THUMBNAIL_LIMIT_RANGE.start(), *THUMBNAIL_LIMIT_RANGE.end())) << 20
     }
 
     /// Gives settings saved by an older version the look newer ones start with.
@@ -300,6 +313,9 @@ impl Default for Settings {
             show_system: false,
             thumbnails: true,
             thumbnails_network: false,
+            keep_thumbnails: true,
+            thumbnail_limit_mb: 500,
+            thumbnails_notice_shown: false,
             store_recents: StoreRecents::Always,
             highlight_recents: false,
             sort_recents: false,
@@ -504,6 +520,16 @@ mod tests {
         assert_eq!(back.default_view.unwrap().content_zoom, 0.5);
         assert!(back.folder_views[&PathBuf::from("/d")].subfolders);
         assert_eq!(back.keys["Rename"], ["F9"]);
+    }
+
+    #[test]
+    fn older_saves_keep_thumbnails_within_the_usual_limit() {
+        let old: Settings = ron::from_str("(thumbnails: false)").unwrap();
+        assert!(!old.thumbnails && old.keep_thumbnails && !old.thumbnails_notice_shown);
+        assert_eq!((old.thumbnail_limit_mb, old.thumbnail_limit_bytes()), (500, 500 << 20));
+        for (chosen, bytes) in [(0, 50 << 20), (50, 50 << 20), (u32::MAX, 20_000 << 20)] {
+            assert_eq!(Settings { thumbnail_limit_mb: chosen, ..Settings::default() }.thumbnail_limit_bytes(), bytes);
+        }
     }
 
     #[test]

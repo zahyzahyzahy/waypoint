@@ -146,7 +146,6 @@ pub fn note_thumbnail_shown() {
 }
 
 /// A thumbnail came from those kept between runs.
-#[allow(dead_code)] // Called once thumbnails are kept between runs.
 pub fn note_from_store() {
     if on() {
         FROM_STORE.fetch_add(1, Ordering::Relaxed);

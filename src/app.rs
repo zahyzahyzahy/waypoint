@@ -18,6 +18,7 @@ use crate::pane::{ListOptions, Pane};
 use crate::preview::Loader;
 use crate::settings::{InspectorSide, Saved, SavedLayout, SavedNode, SavedPanel, SavedShare, SavedView, Settings, Startup, StoreRecents};
 use crate::theme::{self, Palette};
+use crate::thumbstore::Store;
 use crate::ui;
 use crate::view::{self, ViewSettings};
 
@@ -471,6 +472,11 @@ pub struct Shared {
     pub index: Option<crate::index::IndexService>,
     /// What the index was last told to do, so it's only told again when that changes.
     index_told: Option<(crate::index::Config, bool)>,
+    /// The thumbnails kept between runs, while they are, and the limit they were last given.
+    pub thumbnails: Option<Arc<Store>>,
+    thumbnail_limit_told: u64,
+    /// Removing thumbnails that no longer fit a new limit.
+    thumbnail_limit_work: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Shared {
@@ -764,6 +770,9 @@ impl App {
             last_auto_reload: Instant::now(),
             index: None,
             index_told: None,
+            thumbnails: None,
+            thumbnail_limit_told: 0,
+            thumbnail_limit_work: None,
             settings,
         };
 
@@ -1014,6 +1023,7 @@ impl App {
         self.resolve_views();
         self.sh.sync_index();
         self.sh.follow_transfer_settings();
+        self.sh.follow_thumbnail_settings(ctx);
         if self.sh.mounts_changed.swap(false, Ordering::Relaxed) {
             // A drive came or went: the sidebar and any Computer tab show the new list.
             self.sh.scan_volumes(ctx);
@@ -1169,6 +1179,9 @@ impl App {
                     let _ = std::fs::write(path, report);
                 }
                 if run.state.load(Ordering::Relaxed) == 3 {
+                    if let Some(store) = &self.sh.thumbnails {
+                        store.flush();
+                    }
                     std::process::exit(1);
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1334,6 +1347,39 @@ impl Shared {
         self.index_told = Some(wanted);
     }
 
+    /// Opens or closes the thumbnails kept between runs as the settings say, and gives them a new
+    /// limit. The disk is only touched on other threads.
+    fn follow_thumbnail_settings(&mut self, ctx: &egui::Context) {
+        let limit = self.settings.thumbnail_limit_bytes();
+        match &self.thumbnails {
+            None if self.settings.keep_thumbnails => {
+                let Some(folder) = crate::thumbstore::folder() else { return };
+                let store = Arc::new(Store::open(folder, limit));
+                Store::tend(&store);
+                self.loader.set_store(Some(store.clone()));
+                self.thumbnails = Some(store);
+                self.thumbnail_limit_told = limit;
+            }
+            Some(store) if !self.settings.keep_thumbnails => {
+                let store = store.clone();
+                std::thread::spawn(move || store.flush());
+                self.loader.set_store(None);
+                self.thumbnails = None;
+            }
+            Some(store) if self.thumbnail_limit_told != limit => {
+                // One at a time, so an earlier limit can't be set after a later one.
+                if self.thumbnail_limit_work.as_ref().is_some_and(|work| !work.is_finished()) {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+                let store = store.clone();
+                self.thumbnail_limit_work = Some(std::thread::spawn(move || store.set_limit(limit)));
+                self.thumbnail_limit_told = limit;
+            }
+            _ => {}
+        }
+    }
+
     /// The drives a search of whole drives covers: those chosen, or else every SSD.
     pub fn search_roots(&self) -> Vec<PathBuf> {
         self.volumes
@@ -1479,6 +1525,14 @@ impl eframe::App for App {
             workspace: sh.workspace.clone(),
         };
         eframe::set_value(storage, SAVE_KEY, &saved);
+    }
+
+    /// Every way of closing ends here, a picture run's too. `save` is also called now and then
+    /// while Waypoint runs, when writing the list of thumbnails would hold up the window.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(store) = &self.sh.thumbnails {
+            store.flush();
+        }
     }
 
     fn persist_egui_memory(&self) -> bool {

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime};
@@ -14,6 +15,7 @@ use image::{DynamicImage, ImageReader};
 
 use crate::highlight::{self, Lang, Span};
 use crate::media::MediaInfo;
+use crate::thumbstore::Store;
 
 pub(crate) const MAX_IMAGE_FILE: u64 = 256 * 1024 * 1024;
 pub const MAX_TEXT_PREVIEW: usize = 512 * 1024;
@@ -117,6 +119,20 @@ struct Queue {
     jobs: Vec<Job>,
 }
 
+/// The thumbnails kept between runs, if they are, as the loader's threads share them.
+#[derive(Default)]
+struct Keeping {
+    store: Mutex<Option<Arc<Store>>>,
+    /// Whether any has been stored in this run.
+    stored: AtomicBool,
+}
+
+impl Keeping {
+    fn store(&self) -> Option<Arc<Store>> {
+        self.store.lock().ok()?.clone()
+    }
+}
+
 type PageSlot = (Option<Option<(egui::TextureHandle, Option<usize>)>>, u64);
 
 pub struct Loader {
@@ -131,6 +147,7 @@ pub struct Loader {
     details_requested: Option<(PathBuf, Stamp)>,
     /// What the inspector wants details of now, so work on anything else can stop early.
     wanted: Arc<Mutex<Option<PathBuf>>>,
+    keeping: Arc<Keeping>,
     frame: u64,
     /// The last generation given to details that arrived.
     generation: u64,
@@ -140,6 +157,7 @@ impl Loader {
     pub fn new(ctx: egui::Context) -> Loader {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let wanted = Arc::new(Mutex::new(None));
+        let keeping = Arc::new(Keeping::default());
         let (tx, results) = std::sync::mpsc::channel();
         // Decoding pictures is slow work that spreads well over the processor's cores; one is left
         // for the window.
@@ -149,7 +167,8 @@ impl Loader {
             let tx = tx.clone();
             let ctx = ctx.clone();
             let wanted = wanted.clone();
-            std::thread::spawn(move || work(&queue, &tx, &ctx, &wanted));
+            let keeping = keeping.clone();
+            std::thread::spawn(move || work(&queue, &tx, &ctx, &wanted, &keeping));
         }
         Loader {
             queue,
@@ -159,9 +178,23 @@ impl Loader {
             details: None,
             details_requested: None,
             wanted,
+            keeping,
             frame: 0,
             generation: 0,
         }
+    }
+
+    /// Says where thumbnails are kept between runs. With `None` they aren't.
+    pub fn set_store(&mut self, store: Option<Arc<Store>>) {
+        if let Ok(mut current) = self.keeping.store.lock() {
+            *current = store;
+        }
+    }
+
+    /// Whether any thumbnail has been stored since Waypoint started.
+    #[allow(dead_code)] // Asked once there's a notice to show the first time.
+    pub fn first_stored(&self) -> bool {
+        self.keeping.stored.load(Ordering::Relaxed)
     }
 
     fn push(&mut self, job: Job) {
@@ -342,7 +375,31 @@ pub(crate) fn readable(path: &Path) -> std::borrow::Cow<'_, Path> {
     std::borrow::Cow::Borrowed(path)
 }
 
-fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Context, wanted: &Mutex<Option<PathBuf>>) {
+/// Loads a picture, or for a thumbnail takes the one kept from before. A new one is kept.
+fn load_or_kept(path: &Path, size: u32, keeping: &Keeping) -> Option<egui::ColorImage> {
+    let store = keeping.store().filter(|_| size == THUMBNAIL_SIZE && crate::thumbstore::storable(path));
+    let look = || fs::metadata(path).ok().filter(fs::Metadata::is_file).map(|meta| (meta.len(), meta.modified().ok()));
+    let Some((store, stamp)) = store.and_then(|store| Some((store, look()?))) else {
+        return load_image(&readable(path), size);
+    };
+    if let Some(kept) = store.get(path, stamp) {
+        crate::timings::note_from_store();
+        return Some(egui::ColorImage::from_rgba_unmultiplied([kept.width() as usize, kept.height() as usize], kept.as_raw()));
+    }
+    let image = load_image(path, size)?;
+    // Not if the file changed while it was read, as it may be the new picture under the old
+    // stamp, nor if thumbnails stopped being kept meanwhile.
+    if look() == Some(stamp) && keeping.store().is_some_and(|now| Arc::ptr_eq(&now, &store)) {
+        let bytes = image.pixels.iter().flat_map(egui::Color32::to_srgba_unmultiplied).collect();
+        let thumbnail = image::RgbaImage::from_raw(image.width() as u32, image.height() as u32, bytes);
+        if thumbnail.is_some_and(|thumbnail| store.put(path, stamp, &thumbnail)) {
+            keeping.stored.store(true, Ordering::Relaxed);
+        }
+    }
+    Some(image)
+}
+
+fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Context, wanted: &Mutex<Option<PathBuf>>, keeping: &Keeping) {
     let (lock, wake) = queue;
     loop {
         let job = {
@@ -358,7 +415,7 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
             Job::Image(key) => {
                 // Timed only while the timings overlay is showing.
                 let started = crate::timings::on().then(Instant::now);
-                let image = load_image(&readable(&key.0), key.1);
+                let image = load_or_kept(&key.0, key.1, keeping);
                 if let Some(started) = started {
                     crate::timings::note_decode(started.elapsed());
                 }
@@ -700,6 +757,82 @@ mod tests {
         fs::write(&text, "just words").unwrap();
         let details = load_details(&text, &|| true);
         assert!(details.dimensions.is_none() && details.text.is_some());
+    }
+
+    /// Asks for a picture as the window does, afresh, and waits until it's come or failed.
+    fn shown(loader: &mut Loader, path: &Path, size: u32) -> Option<[usize; 2]> {
+        let ctx = egui::Context::default();
+        let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        loader.textures.clear();
+        let started = Instant::now();
+        loop {
+            if let Some(texture) = loader.image(path, size, modified) {
+                return Some(texture.size());
+            }
+            if loader.image_failed(path, size, modified) {
+                return None;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the picture never came");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            loader.poll(&ctx);
+        }
+    }
+
+    #[test]
+    fn thumbnails_are_kept_and_come_back_without_the_picture() {
+        let dir = crate::decode::tests::sandbox("loader-store");
+        let store = Arc::new(Store::open(dir.join("kept"), 10 << 20));
+        let mut loader = Loader::new(egui::Context::default());
+        loader.set_store(Some(store.clone()));
+        let path = dir.join("a.png");
+        image::RgbaImage::from_pixel(800, 400, image::Rgba([10, 200, 30, 255])).save(&path).unwrap();
+
+        // Only thumbnails are kept, not the inspector's larger pictures.
+        assert_eq!(shown(&mut loader, &path, PREVIEW_SIZE), Some([800, 400]));
+        assert_eq!((store.usage().count, loader.first_stored()), (0, false));
+        assert_eq!(shown(&mut loader, &path, THUMBNAIL_SIZE), Some([192, 96]));
+        assert_eq!((store.usage().count, loader.first_stored()), (1, true));
+
+        // The same size and time, but no longer a picture: only the store can have it.
+        let meta = fs::metadata(&path).unwrap();
+        fs::write(&path, vec![b'x'; meta.len() as usize]).unwrap();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+        assert_eq!(shown(&mut loader, &path, THUMBNAIL_SIZE), Some([192, 96]));
+        loader.set_store(None);
+        assert_eq!(shown(&mut loader, &path, THUMBNAIL_SIZE), None);
+
+        // Another picture under the same name is shown as it is now. With the store off it isn't
+        // kept, and with it on it is.
+        image::RgbaImage::from_pixel(300, 600, image::Rgba([10, 20, 230, 255])).save(&path).unwrap();
+        assert_eq!(shown(&mut loader, &path, THUMBNAIL_SIZE), Some([96, 192]));
+        assert_eq!(store.usage().count, 1);
+        loader.set_store(Some(store.clone()));
+        assert_eq!(shown(&mut loader, &path, THUMBNAIL_SIZE), Some([96, 192]));
+        assert_eq!(store.usage().count, 2);
+        assert_eq!(store.trim(&crate::thumbstore::presence).count, 1);
+    }
+
+    /// Thumbnails still show when none can be kept, and what's inside an archive never is.
+    #[test]
+    fn thumbnails_show_without_being_kept() {
+        let dir = crate::decode::tests::sandbox("loader-unkept");
+        let path = dir.join("a.png");
+        image::RgbaImage::from_pixel(800, 400, image::Rgba([10, 200, 30, 255])).save(&path).unwrap();
+        // A folder named like an archive is taken for one, by its name.
+        let inside = dir.join("photos.zip");
+        fs::create_dir(&inside).unwrap();
+        fs::copy(&path, inside.join("a.png")).unwrap();
+        let blocked = dir.join("blocked");
+        fs::write(&blocked, "a file where the folder should be").unwrap();
+        let mut loader = Loader::new(egui::Context::default());
+        for store in [Store::open(dir.join("none"), 0), Store::open(blocked, 10 << 20)] {
+            loader.set_store(Some(Arc::new(store)));
+            assert_eq!(shown(&mut loader, &path, THUMBNAIL_SIZE), Some([192, 96]));
+        }
+        let store = Arc::new(Store::open(dir.join("kept"), 10 << 20));
+        loader.set_store(Some(store.clone()));
+        shown(&mut loader, &inside.join("a.png"), THUMBNAIL_SIZE);
+        assert_eq!((store.usage().count, loader.first_stored()), (0, false));
     }
 
     #[test]
