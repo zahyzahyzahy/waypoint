@@ -1133,8 +1133,8 @@ impl App {
             run.quiet_frames = if settled { run.quiet_frames + 1 } else { 0 };
             !run.steps.is_empty()
         };
-        // A script that waits for slow work is bounded by the picture run's own time limit
-        // instead of a count of frames.
+        // A script may wait for slow work, so it isn't cut off after a count of frames. The limit
+        // on it is the one on every picture run: `main` exits with an error after two minutes.
         #[cfg(debug_assertions)]
         let loading = loading || script_due;
         #[cfg(debug_assertions)]

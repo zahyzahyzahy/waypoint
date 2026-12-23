@@ -9,7 +9,14 @@ use std::time::{Duration, Instant};
 /// How far back the frame figures look.
 const WINDOW: Duration = Duration::from_secs(2);
 
+#[cfg(not(test))]
 static ON: AtomicBool = AtomicBool::new(false);
+// In tests each thread has its own switch. Many tests list folders, and with one switch for the
+// process they would change the figures of whichever test had turned it on.
+#[cfg(test)]
+thread_local! {
+    static ON: AtomicBool = const { AtomicBool::new(false) };
+}
 /// Microseconds; 0 means nothing has been timed since the overlay was turned on.
 static DECODE: AtomicU64 = AtomicU64::new(0);
 static HANDOVER: AtomicU64 = AtomicU64::new(0);
@@ -41,12 +48,18 @@ pub fn since_launch() -> Option<Duration> {
 
 /// Whether the overlay is showing. Read by the thumbnail threads, which time nothing otherwise.
 pub fn on() -> bool {
-    ON.load(Ordering::Relaxed)
+    #[cfg(not(test))]
+    return ON.load(Ordering::Relaxed);
+    #[cfg(test)]
+    return ON.with(|on| on.load(Ordering::Relaxed));
 }
 
 /// Shows or hides the overlay. Hiding it forgets the times.
 pub fn set_on(on: bool) {
+    #[cfg(not(test))]
     ON.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    ON.with(|switch| switch.store(on, Ordering::Relaxed));
     if !on {
         for slot in [&DECODE, &HANDOVER, &FOLDER_START, &UNTIL_LAST, &DECODE_SUM, &SHARP, &RESIZE] {
             slot.store(0, Ordering::Relaxed);
@@ -285,8 +298,8 @@ mod tests {
         assert!(frames.summary(start + Duration::from_secs(5)).is_none());
     }
 
-    /// Everything that flips the process-wide switch is in this one test, so two never flip it at
-    /// once.
+    /// Everything that turns the switch on is in this one test, as the figures behind it are shared
+    /// and turning it off clears them.
     #[test]
     fn times_and_folder_totals_are_kept_only_while_on() {
         set_on(false);
@@ -311,6 +324,8 @@ mod tests {
         note_thumbnail_shown();
         note_thumbnail_shown();
         note_from_store();
+        // Tests on other threads list folders while this one runs; they mustn't touch its figures.
+        std::thread::spawn(note_folder_start).join().unwrap();
         note_sharp(Duration::from_millis(310));
         note_resize(Duration::from_secs(12), 100);
         assert_eq!(last_decode(), Some(Duration::from_millis(7)));
