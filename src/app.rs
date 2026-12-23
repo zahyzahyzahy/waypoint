@@ -595,6 +595,7 @@ pub(crate) struct ScreenshotRun {
     busy: Duration,
 }
 
+#[derive(Clone)]
 pub struct Options {
     pub screenshot: Option<PathBuf>,
     pub start_dir: Option<PathBuf>,

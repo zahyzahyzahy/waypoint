@@ -23,6 +23,7 @@ mod macblur;
 #[cfg(target_os = "macos")]
 mod macfinder;
 mod rename;
+mod render;
 mod resize;
 mod keys;
 #[cfg(target_os = "macos")]
@@ -113,14 +114,43 @@ fn main() -> eframe::Result {
     // See-through, so the Glass style can show the system's blur behind it. Other styles paint
     // every pixel solid, so they look as before.
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false).with_transparent(!taking_picture);
+    let choice = render::first_choice(std::env::var(render::VARIABLE).ok().as_deref());
+    match run(choice, false, viewport.clone(), options.clone(), taking_picture) {
+        Err(error) if render::should_fall_back(choice, render::app_created()) => {
+            // The modern renderer couldn't start (no usable Metal, DirectX or Vulkan): OpenGL, as before.
+            eprintln!("Couldn't start the modern renderer ({error}); starting with OpenGL");
+            run(render::Choice::OpenGl, true, viewport, options, taking_picture)
+        }
+        result => result,
+    }
+}
+
+/// Opens the window with the given renderer and runs until it closes. `fell_back` says this is
+/// the second try, after the modern renderer couldn't start.
+fn run(
+    choice: render::Choice,
+    fell_back: bool,
+    viewport: egui::ViewportBuilder,
+    options: app::Options,
+    taking_picture: bool,
+) -> eframe::Result {
     let native = eframe::NativeOptions {
         viewport,
         persist_window: !taking_picture,
+        renderer: match choice {
+            render::Choice::Modern => eframe::Renderer::Wgpu,
+            render::Choice::OpenGl => eframe::Renderer::Glow,
+        },
         ..Default::default()
     };
     eframe::run_native(
         "Waypoint",
         native,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, options)))),
+        Box::new(move |cc| {
+            render::note_app_created();
+            let backend = cc.wgpu_render_state.as_ref().map(|state| render::backend_name(state.adapter.get_info().backend));
+            render::set_in_use(render::label(backend, fell_back));
+            Ok(Box::new(app::App::new(cc, options)))
+        }),
     )
 }
