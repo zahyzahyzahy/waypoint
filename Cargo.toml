@@ -39,6 +39,7 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media",
     "Win32_Media_Multimedia",
     "Win32_NetworkManagement_NetManagement",
@@ -65,7 +66,10 @@ libc = "0.2"
 muda = "0.17"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
+objc2-image-io = "0.3"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }

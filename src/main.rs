@@ -5,6 +5,11 @@ mod app;
 mod apps;
 mod archive;
 mod commands;
+mod decode;
+#[cfg(target_os = "macos")]
+mod decode_mac;
+#[cfg(windows)]
+mod decode_win;
 mod diskuse;
 mod doctext;
 mod dsstore;

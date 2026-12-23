@@ -645,7 +645,9 @@ fn image_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, entry: &E
     let area = ui.available_rect_before_wrap();
     let response = ui.interact(area, gid(("inspector-image", id)), Sense::click_and_drag());
     let Some(texture) = sh.loader.image(&entry.path, PREVIEW_SIZE, entry.modified) else {
-        ui.painter().text(area.center(), Align2::CENTER_CENTER, "Loading…", FontId::proportional(12.5), p.faint);
+        let failed = sh.loader.image_failed(&entry.path, PREVIEW_SIZE, entry.modified);
+        let message = if failed { "This picture can't be shown here" } else { "Loading…" };
+        ui.painter().text(area.center(), Align2::CENTER_CENTER, message, FontId::proportional(12.5), p.faint);
         return;
     };
     // The preview may be scaled down from the file; "actual size" means the file's own pixels.

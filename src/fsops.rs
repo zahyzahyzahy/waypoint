@@ -185,7 +185,9 @@ pub(crate) fn kind_of(lower: &str, is_dir: bool) -> Kind {
         return Kind::Other;
     };
     match ext {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff" | "heic" | "ico" => Kind::Image,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff" | "heic" | "heif" | "avif" | "ico" => Kind::Image,
+        // What cameras save before making a JPEG of it.
+        "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw" => Kind::Image,
         "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "wmv" => Kind::Video,
         "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "aiff" => Kind::Audio,
         "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "dmg" | "iso" => Kind::Archive,
@@ -3813,6 +3815,13 @@ mod tests {
         assert_eq!(extension_of("a.tar.gz"), Some("gz"));
         assert_eq!(kind_of("photo.jpg", false), Kind::Image);
         assert_eq!(kind_of("photo.jpg", true), Kind::Folder);
+    }
+
+    #[test]
+    fn phone_and_camera_pictures_are_pictures() {
+        for name in ["a.avif", "a.heif", "a.dng", "a.cr3", "a.arw"] {
+            assert_eq!(kind_of(name, false), Kind::Image, "{name}");
+        }
     }
 
     #[test]

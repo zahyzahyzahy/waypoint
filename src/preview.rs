@@ -10,12 +10,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime};
 
 use eframe::egui;
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::{DynamicImage, ImageReader};
 
 use crate::highlight::{self, Lang, Span};
 use crate::media::MediaInfo;
 
-const MAX_IMAGE_FILE: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_FILE: u64 = 256 * 1024 * 1024;
 pub const MAX_TEXT_PREVIEW: usize = 512 * 1024;
 /// JSON bigger than this is shown as text only.
 pub const MAX_JSON_TREE: u64 = 16 * 1024 * 1024;
@@ -517,20 +517,8 @@ fn load_image(path: &Path, size: u32) -> Option<egui::ColorImage> {
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg")) {
         return load_svg(path, size);
     }
-    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(1024 * 1024 * 1024);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().ok()?;
-    let orientation = decoder.orientation().ok()?;
-    let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
-    decoded.apply_orientation(orientation);
-    let scaled = if decoded.width() > size || decoded.height() > size {
-        decoded.thumbnail(size, size)
-    } else {
-        decoded
-    };
-    Some(to_color_image(&scaled))
+    let image = crate::decode::decode(path, Some(size))?.image;
+    Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
 /// Fills what one source doesn't know from another.
@@ -579,7 +567,13 @@ fn load_details(path: &Path, still_wanted: &dyn Fn() -> bool) -> Details {
         .ok()
         .and_then(|r| r.with_guessed_format().ok())
         .filter(|r| r.format().is_some())
-        .and_then(|r| r.into_dimensions().ok());
+        .and_then(|r| r.into_dimensions().ok())
+        // Only for what's shown as a picture: the system also finds a size in PDFs and drawings.
+        .or_else(|| {
+            let lower = name.to_ascii_lowercase();
+            let is_picture = crate::fsops::kind_of(&lower, false) == crate::fsops::Kind::Image && !lower.ends_with(".svg");
+            is_picture.then(|| crate::decode::real_size(path)).flatten()
+        });
     if dimensions.is_some() {
         return Details { dimensions, ..Details::default() };
     }
@@ -682,6 +676,25 @@ mod tests {
         assert_eq!(text_from_bytes(b"a\0b"), None);
         assert_eq!(text_from_bytes(b"a\xFFb"), None);
         assert_eq!(text_from_bytes(b""), None);
+    }
+
+    /// The `image` crate can't read a TIFF as it's built here, so its size comes from the system.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn details_give_the_size_of_what_only_the_system_reads() {
+        let dir = std::env::temp_dir().join(format!("waypoint-details-size-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (png, tiff) = (dir.join("p.png"), dir.join("p.tiff"));
+        image::RgbaImage::from_pixel(64, 48, image::Rgba([200, 30, 30, 255])).save(&png).unwrap();
+        let made = std::process::Command::new("/usr/bin/sips").args(["-s", "format", "tiff"]).arg(&png).arg("--out").arg(&tiff).output().unwrap();
+        assert!(made.status.success(), "sips could not make a TIFF");
+        assert_eq!(load_details(&tiff, &|| true).dimensions, Some((64, 48)));
+        // A file that only claims to be a picture is still shown for what it is.
+        let text = dir.join("notes.tiff");
+        fs::write(&text, "just words").unwrap();
+        let details = load_details(&text, &|| true);
+        assert!(details.dimensions.is_none() && details.text.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
