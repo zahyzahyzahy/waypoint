@@ -44,6 +44,7 @@ mod preview;
 mod quicklook;
 mod remote;
 mod settings;
+mod sharp;
 mod sync;
 mod table;
 #[cfg(windows)]

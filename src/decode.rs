@@ -26,13 +26,13 @@ mod system {
 }
 
 /// The longest side a picture asked for whole may have; a larger one is shrunk to it.
-pub(crate) const MAX_SIDE: u32 = 8192;
+pub(crate) const MAX_SIDE: u32 = crate::sharp::LARGEST_SIDE;
 
 pub struct Picture {
     /// The right way up.
     pub image: RgbaImage,
     /// The file's own size in pixels, the right way up, however small `image` was asked to be.
-    #[allow(dead_code)] // Used once zooming in asks for the whole picture.
+    #[allow(dead_code)] // Only tests read it: the inspector takes a picture's size from its details.
     pub real: (u32, u32),
 }
 

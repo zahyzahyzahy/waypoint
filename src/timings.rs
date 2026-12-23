@@ -163,7 +163,6 @@ pub fn folder_totals() -> Option<FolderTotals> {
 }
 
 /// How long a zoomed picture took to become sharp.
-#[allow(dead_code)] // Called once zooming asks for the full picture.
 pub fn note_sharp(took: Duration) {
     note(&SHARP, took);
 }

@@ -18,6 +18,7 @@ use crate::fsops::{self, Entry, Kind};
 use crate::highlight::{Span, Tok};
 use crate::jsontree;
 use crate::media::MediaInfo;
+use crate::sharp;
 use crate::preview::{Details, JsonPreview, PageState, MAX_TEXT_PREVIEW, PREVIEW_SIZE};
 use crate::settings::FONT_SIZE_RANGE;
 use crate::table::{self, Table};
@@ -104,6 +105,10 @@ pub fn draw(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, area: Rect) {
     let details = single.map(|_| loaded.unwrap_or_default());
     let shown_path = single.map(|entry| entry.path.clone());
     if inspector.view.path != shown_path {
+        // The whole picture of what was shown before is of no more use.
+        if inspector.view.path.as_deref().is_some_and(|before| sh.loader.holds_full(before)) {
+            sh.loader.drop_full();
+        }
         inspector.view = PreviewState { path: shown_path.clone(), ..PreviewState::default() };
     }
     inspector.view.follow(generation);
@@ -652,7 +657,31 @@ fn image_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, entry: &E
     };
     // The preview may be scaled down from the file; "actual size" means the file's own pixels.
     let real = details.dimensions.map_or(texture.size_vec2(), |(w, h)| vec2(w as f32, h as f32));
-    zoomable(ui, inspector, area, &response, &texture, real, &p);
+    let shown = whole_if_zoomed(ui, sh, inspector, entry, area, real, texture, id);
+    zoomable(ui, inspector, area, &response, &shown, real, &p);
+}
+
+/// The whole picture, once the zoom would show more than the preview has and it has arrived, and
+/// the preview until then.
+#[allow(clippy::too_many_arguments)]
+fn whole_if_zoomed(ui: &Ui, sh: &mut Shared, inspector: &Inspector, entry: &Entry, area: Rect, real: Vec2, preview: egui::TextureHandle, id: u64) -> egui::TextureHandle {
+    // An inspector sliding shut asks for nothing.
+    if !inspector.open {
+        return preview;
+    }
+    let side = sharp::full_side(ui.ctx().input(|i| i.max_texture_side));
+    let points = current_scale(inspector, area, real) * real.x.max(real.y);
+    let have = preview.size().into_iter().max().unwrap_or(0) as u32;
+    if !sharp::needs_full((real.x as u32, real.y as u32), points, ui.ctx().pixels_per_point(), have, side) {
+        sh.loader.keep_full(&entry.path);
+        return preview;
+    }
+    // There's room for one. With two inspectors zoomed, the panel in use has it, so they don't
+    // take it from each other every frame.
+    if sh.active_panel != id && !sh.loader.full_free_for(&entry.path) {
+        return preview;
+    }
+    sh.loader.full_image(&entry.path, entry.modified, side).unwrap_or(preview)
 }
 
 /// A PDF, a page at a time, drawn in the background. Zooming in asks for a sharper drawing.
