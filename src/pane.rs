@@ -315,6 +315,7 @@ impl Pane {
         self.stats_rx = None;
         self.stats_guard = None;
         self.needs_view = true;
+        crate::timings::note_folder_start();
         self.start_listing(dir, ctx);
     }
 

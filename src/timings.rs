@@ -1,8 +1,9 @@
-//! Figures for the Show timings overlay: how long frames take, and how long thumbnails take to
-//! decode and hand over. Nothing is measured while the overlay is off.
+//! Figures for the Show timings overlay: how long frames take, how long thumbnails take to decode
+//! and hand over, and how long a folder of them, a sharp picture and a batch resize take. Nothing
+//! is measured while the overlay is off.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How far back the frame figures look.
@@ -12,6 +13,19 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// Microseconds; 0 means nothing has been timed since the overlay was turned on.
 static DECODE: AtomicU64 = AtomicU64::new(0);
 static HANDOVER: AtomicU64 = AtomicU64::new(0);
+
+/// When the folder being timed was listed, in microseconds after [`EPOCH`]; 0 means none has been.
+static FOLDER_START: AtomicU64 = AtomicU64::new(0);
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static SHOWN: AtomicU32 = AtomicU32::new(0);
+static FROM_STORE: AtomicU32 = AtomicU32::new(0);
+/// Microseconds.
+static UNTIL_LAST: AtomicU64 = AtomicU64::new(0);
+static DECODE_SUM: AtomicU64 = AtomicU64::new(0);
+/// Microseconds; 0 means not timed yet.
+static SHARP: AtomicU64 = AtomicU64::new(0);
+static RESIZE: AtomicU64 = AtomicU64::new(0);
+static RESIZED: AtomicU32 = AtomicU32::new(0);
 
 static LAUNCHED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
@@ -30,12 +44,16 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Shows or hides the overlay. Hiding it forgets the thumbnail times.
+/// Shows or hides the overlay. Hiding it forgets the times.
 pub fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
     if !on {
-        DECODE.store(0, Ordering::Relaxed);
-        HANDOVER.store(0, Ordering::Relaxed);
+        for slot in [&DECODE, &HANDOVER, &FOLDER_START, &UNTIL_LAST, &DECODE_SUM, &SHARP, &RESIZE] {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for count in [&SHOWN, &FROM_STORE, &RESIZED] {
+            count.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -55,6 +73,9 @@ fn last(slot: &AtomicU64) -> Option<Duration> {
 /// How long a thumbnail took to read and decode, on its background thread.
 pub fn note_decode(took: Duration) {
     note(&DECODE, took);
+    if on() {
+        DECODE_SUM.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// How long a finished thumbnail took to hand to the renderer. The copy to the graphics card
@@ -69,6 +90,86 @@ pub fn last_decode() -> Option<Duration> {
 
 pub fn last_handover() -> Option<Duration> {
     last(&HANDOVER)
+}
+
+/// What the overlay shows about the thumbnails of the folder last listed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FolderTotals {
+    pub shown: u32,
+    /// From the folder being listed to the last thumbnail so far.
+    pub until_last: Duration,
+    /// Every thread's decoding added up, so it can be more than the time that passed.
+    pub decode_sum: Duration,
+    /// How many came from the thumbnails kept between runs.
+    pub from_store: u32,
+}
+
+/// Microseconds since the first folder was timed, never 0.
+fn stamp() -> u64 {
+    (EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64).max(1)
+}
+
+/// A pane listed a new folder: its thumbnails are counted from now.
+pub fn note_folder_start() {
+    if !on() {
+        return;
+    }
+    for count in [&SHOWN, &FROM_STORE] {
+        count.store(0, Ordering::Relaxed);
+    }
+    for slot in [&UNTIL_LAST, &DECODE_SUM] {
+        slot.store(0, Ordering::Relaxed);
+    }
+    FOLDER_START.store(stamp(), Ordering::Relaxed);
+}
+
+/// A thumbnail was finished and can be drawn.
+pub fn note_thumbnail_shown() {
+    let start = FOLDER_START.load(Ordering::Relaxed);
+    if on() && start != 0 {
+        SHOWN.fetch_add(1, Ordering::Relaxed);
+        UNTIL_LAST.store(stamp().saturating_sub(start), Ordering::Relaxed);
+    }
+}
+
+/// A thumbnail came from those kept between runs.
+#[allow(dead_code)] // Called once thumbnails are kept between runs.
+pub fn note_from_store() {
+    if on() {
+        FROM_STORE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Nothing until a folder has been listed with the overlay on.
+pub fn folder_totals() -> Option<FolderTotals> {
+    (FOLDER_START.load(Ordering::Relaxed) != 0).then(|| FolderTotals {
+        shown: SHOWN.load(Ordering::Relaxed),
+        until_last: Duration::from_micros(UNTIL_LAST.load(Ordering::Relaxed)),
+        decode_sum: Duration::from_micros(DECODE_SUM.load(Ordering::Relaxed)),
+        from_store: FROM_STORE.load(Ordering::Relaxed),
+    })
+}
+
+/// How long a zoomed picture took to become sharp.
+#[allow(dead_code)] // Called once zooming asks for the full picture.
+pub fn note_sharp(took: Duration) {
+    note(&SHARP, took);
+}
+
+pub fn last_sharp() -> Option<Duration> {
+    last(&SHARP)
+}
+
+/// How long a batch resize took, and how many copies it made.
+pub fn note_resize(took: Duration, pictures: u32) {
+    if on() {
+        RESIZED.store(pictures, Ordering::Relaxed);
+        note(&RESIZE, took);
+    }
+}
+
+pub fn last_resize() -> Option<(Duration, u32)> {
+    last(&RESIZE).map(|took| (took, RESIZED.load(Ordering::Relaxed)))
 }
 
 /// The frames of the last two seconds: when each was drawn and how long it took to build.
@@ -117,13 +218,18 @@ impl Frames {
 }
 
 /// What the overlay says, a line at a time. A dash stands for anything not known yet.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn timing_lines(
     renderer: &str,
     frames: Option<&FrameSummary>,
     waiting: usize,
     decode: Option<Duration>,
     handover: Option<Duration>,
+    folder: Option<&FolderTotals>,
+    sharp: Option<Duration>,
+    resize: Option<(Duration, u32)>,
 ) -> Vec<String> {
+    let counted = |count: u32, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
     let ms = |took: Option<Duration>| took.map_or_else(|| "–".to_owned(), |took| format!("{:.1} ms", took.as_secs_f64() * 1000.0));
     let (frame, last_second) = match frames {
         Some(f) => (format!("Frame: {:.1} ms (average {:.1}, worst {:.1})", f.latest_ms, f.average_ms, f.worst_ms), f.last_second.to_string()),
@@ -135,6 +241,15 @@ pub(crate) fn timing_lines(
         format!("Frames in the last second: {last_second}"),
         format!("Thumbnails waiting: {waiting}"),
         format!("Last thumbnail: decode {}, hand-over {}", ms(decode), ms(handover)),
+        match folder.filter(|folder| folder.shown > 0) {
+            Some(f) => format!("Folder: {} in {:.2} s (decoding {:.1} s summed, {} kept)", counted(f.shown, "thumbnail"), f.until_last.as_secs_f64(), f.decode_sum.as_secs_f64(), f.from_store),
+            None => "Folder: –".to_owned(),
+        },
+        format!("Sharp picture: {}", sharp.map_or_else(|| "–".to_owned(), |took| format!("{} ms", took.as_millis()))),
+        match resize {
+            Some((took, pictures)) => format!("Resize: {} in {:.1} s", counted(pictures, "picture"), took.as_secs_f64()),
+            None => "Resize: –".to_owned(),
+        },
     ]
 }
 
@@ -170,16 +285,50 @@ mod tests {
         assert!(frames.summary(start + Duration::from_secs(5)).is_none());
     }
 
+    /// Everything that flips the process-wide switch is in this one test, so two never flip it at
+    /// once.
     #[test]
-    fn thumbnail_times_are_kept_only_while_on() {
+    fn times_and_folder_totals_are_kept_only_while_on() {
         set_on(false);
+        note_folder_start();
         note_decode(Duration::from_millis(7));
+        note_thumbnail_shown();
+        note_from_store();
+        note_sharp(Duration::from_millis(310));
+        note_resize(Duration::from_secs(12), 100);
         assert_eq!(last_decode(), None);
+        assert!(folder_totals().is_none());
+        assert_eq!((last_sharp(), last_resize()), (None, None));
+
         set_on(true);
+        // No folder has been listed since the overlay came on.
+        note_thumbnail_shown();
+        assert!(folder_totals().is_none());
+        note_folder_start();
+        note_decode(Duration::from_millis(5));
         note_decode(Duration::from_millis(7));
+        std::thread::sleep(Duration::from_millis(2));
+        note_thumbnail_shown();
+        note_thumbnail_shown();
+        note_from_store();
+        note_sharp(Duration::from_millis(310));
+        note_resize(Duration::from_secs(12), 100);
         assert_eq!(last_decode(), Some(Duration::from_millis(7)));
+        let totals = folder_totals().unwrap();
+        assert_eq!((totals.shown, totals.from_store), (2, 1));
+        assert_eq!(totals.decode_sum, Duration::from_millis(12));
+        assert!(totals.until_last >= Duration::from_millis(2));
+        assert_eq!(last_sharp(), Some(Duration::from_millis(310)));
+        assert_eq!(last_resize(), Some((Duration::from_secs(12), 100)));
+
+        note_folder_start();
+        let totals = folder_totals().unwrap();
+        assert_eq!((totals.shown, totals.from_store, totals.decode_sum, totals.until_last), (0, 0, Duration::ZERO, Duration::ZERO));
+
         set_on(false);
         assert_eq!(last_decode(), None);
+        assert!(folder_totals().is_none());
+        assert_eq!((last_sharp(), last_resize()), (None, None));
     }
 
     #[test]
@@ -192,26 +341,44 @@ mod tests {
 
     #[test]
     fn lines_show_dashes_for_what_is_not_known() {
-        let lines = timing_lines("Metal", None, 0, None, None);
+        let lines = timing_lines("Metal", None, 0, None, None, None, None, None);
         assert_eq!(lines, [
             "Drawing: Metal",
             "Frame: – ms (average –, worst –)",
             "Frames in the last second: –",
             "Thumbnails waiting: 0",
             "Last thumbnail: decode –, hand-over –",
+            "Folder: –",
+            "Sharp picture: –",
+            "Resize: –",
         ]);
     }
 
     #[test]
     fn lines_show_figures_to_one_decimal() {
         let summary = FrameSummary { latest_ms: 6.0, average_ms: 6.67, worst_ms: 10.0, last_second: 2 };
-        let lines = timing_lines("OpenGL (fallback)", Some(&summary), 12, Some(Duration::from_micros(7300)), Some(Duration::from_micros(400)));
+        let totals = FolderTotals { shown: 412, until_last: Duration::from_millis(1840), decode_sum: Duration::from_millis(9200), from_store: 0 };
+        let lines = timing_lines("OpenGL (fallback)", Some(&summary), 12, Some(Duration::from_micros(7300)), Some(Duration::from_micros(400)), Some(&totals), Some(Duration::from_millis(310)), Some((Duration::from_millis(12_400), 100)));
         assert_eq!(lines, [
             "Drawing: OpenGL (fallback)",
             "Frame: 6.0 ms (average 6.7, worst 10.0)",
             "Frames in the last second: 2",
             "Thumbnails waiting: 12",
             "Last thumbnail: decode 7.3 ms, hand-over 0.4 ms",
+            "Folder: 412 thumbnails in 1.84 s (decoding 9.2 s summed, 0 kept)",
+            "Sharp picture: 310 ms",
+            "Resize: 100 pictures in 12.4 s",
         ]);
+    }
+
+    #[test]
+    fn one_picture_is_not_called_pictures_and_an_empty_folder_shows_a_dash() {
+        let one = FolderTotals { shown: 1, until_last: Duration::from_millis(40), decode_sum: Duration::from_millis(30), from_store: 1 };
+        let lines = timing_lines("Metal", None, 0, None, None, Some(&one), None, Some((Duration::from_millis(900), 1)));
+        assert!(lines.contains(&"Folder: 1 thumbnail in 0.04 s (decoding 0.0 s summed, 1 kept)".to_owned()), "{lines:?}");
+        assert!(lines.contains(&"Resize: 1 picture in 0.9 s".to_owned()), "{lines:?}");
+        let none = FolderTotals { shown: 0, ..one };
+        let lines = timing_lines("Metal", None, 0, None, None, Some(&none), None, None);
+        assert!(lines.contains(&"Folder: –".to_owned()), "{lines:?}");
     }
 }

@@ -2056,6 +2056,8 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
         *state = Progress { running: true, label: "Getting ready…".into(), finished, ..Progress::default() };
     }
     ctx.request_repaint();
+    // Timed for the Show timings overlay, and only while it's showing.
+    let resize_started = (job.kind == JobKind::Resize && crate::timings::on()).then(Instant::now);
     let total = match job.kind {
         JobKind::Copy | JobKind::Move | JobKind::Duplicate => job.sources.iter().map(|s| measure(s, stop)).sum(),
         JobKind::Trash | JobKind::Delete | JobKind::Link | JobKind::Resize => job.sources.len() as u64,
@@ -2315,6 +2317,9 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
     };
     let cancelled = run.stopped();
     finished -= already_small;
+    if let Some(started) = resize_started {
+        crate::timings::note_resize(started.elapsed(), created.len() as u32);
+    }
     let mut message = format!("{verb} {finished} {}", plural(finished));
     if already_small > 0 {
         message = format!("{message}. {already_small} already small enough");

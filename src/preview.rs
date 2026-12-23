@@ -194,6 +194,12 @@ impl Loader {
         self.queue.0.lock().map_or(0, |queue| queue.jobs.len())
     }
 
+    /// Whether any picture asked for is still to come, for the development script.
+    #[cfg(debug_assertions)]
+    pub fn busy(&self) -> bool {
+        self.textures.values().any(|(_, _, done)| !done)
+    }
+
     /// Takes in finished work. Called once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
@@ -206,6 +212,10 @@ impl Loader {
                     });
                     if let (Some(started), true) = (started, texture.is_some()) {
                         crate::timings::note_handover(started.elapsed());
+                    }
+                    // System icons are asked for as pictures too, and aren't thumbnails.
+                    if key.1 == THUMBNAIL_SIZE && texture.is_some() && !key.0.to_str().is_some_and(|name| name.starts_with(SYSTEM_ICON)) {
+                        crate::timings::note_thumbnail_shown();
                     }
                     self.textures.insert(key, (texture, self.frame, true));
                 }

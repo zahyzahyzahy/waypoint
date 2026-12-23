@@ -597,6 +597,12 @@ pub(crate) struct ScreenshotRun {
     /// From Waypoint starting to its first frame being built, the renderer's start included.
     launch_to_first: Option<Duration>,
     busy: Duration,
+    /// Steps of the development script still to run.
+    #[cfg(debug_assertions)]
+    steps: std::collections::VecDeque<String>,
+    /// How many frames running nothing has been loading, for the script's `settle` step.
+    #[cfg(debug_assertions)]
+    quiet_frames: u32,
 }
 
 #[derive(Clone)]
@@ -823,6 +829,10 @@ impl App {
                 first_frame: None,
                 launch_to_first: None,
                 busy: Duration::ZERO,
+                #[cfg(debug_assertions)]
+                steps: Default::default(),
+                #[cfg(debug_assertions)]
+                quiet_frames: 0,
             }),
             #[cfg(debug_assertions)]
             test_drive: crate::testdrive::TestDrive::from_env(),
@@ -1103,6 +1113,8 @@ impl App {
         #[cfg(not(debug_assertions))]
         let driving = false;
         let loading = driving || self.panels.iter().any(|panel| panel.pane().loading);
+        #[cfg(debug_assertions)]
+        let settled = !loading && !self.sh.loader.busy() && !self.sh.worker.progress.lock().is_ok_and(|progress| progress.running);
         let (list_took, items) = (self.pane().list_took, self.pane().view.len());
         let Some(run) = &mut self.screenshot else { return };
         run.frame += 1;
@@ -1113,10 +1125,25 @@ impl App {
         }
         ctx.request_repaint();
         #[cfg(debug_assertions)]
-        let script_due = run.frame == 10;
+        let script_due = {
+            if run.frame == 10 {
+                let script = std::env::var("WAYPOINT_SCRIPT").unwrap_or_default();
+                run.steps = script.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+            }
+            run.quiet_frames = if settled { run.quiet_frames + 1 } else { 0 };
+            !run.steps.is_empty()
+        };
+        // A script that waits for slow work is bounded by the picture run's own time limit
+        // instead of a count of frames.
+        #[cfg(debug_assertions)]
+        let loading = loading || script_due;
+        #[cfg(debug_assertions)]
+        let max_wait = if script_due { u32::MAX } else { MAX_WAIT_FRAMES };
+        #[cfg(not(debug_assertions))]
+        let max_wait = MAX_WAIT_FRAMES;
 
         match run.state.load(Ordering::Relaxed) {
-            0 if run.frame >= FRAMES && (!loading || run.frame >= MAX_WAIT_FRAMES) => {
+            0 if run.frame >= FRAMES && (!loading || run.frame >= max_wait) => {
                 run.state.store(1, Ordering::Relaxed);
                 let target = run.target.clone();
                 let state = run.state.clone();
@@ -1155,16 +1182,40 @@ impl App {
     }
 
     /// Development only: drives the window through a list of steps so each state can be pictured.
+    /// `settle` holds the steps after it until nothing is loading, and `record:NAME` prints the
+    /// folder, sharp picture and resize figures, so they can be read without a person.
     #[cfg(debug_assertions)]
     fn run_test_script(&mut self, ctx: &egui::Context) {
-        let script = std::env::var("WAYPOINT_SCRIPT").unwrap_or_default();
-        for step in script.split(',').filter(|s| !s.is_empty()) {
+        /// Long enough for a new folder to be listed, drawn and its pictures asked for.
+        const QUIET_FRAMES: u32 = 30;
+        loop {
+            let Some(run) = &mut self.screenshot else { return };
+            if run.steps.front().is_some_and(|step| step == "settle") {
+                if run.quiet_frames >= QUIET_FRAMES {
+                    run.steps.pop_front();
+                    run.quiet_frames = 0;
+                }
+                return;
+            }
+            let Some(step) = run.steps.pop_front() else { return };
+            // Whatever this step starts has to be waited for afresh.
+            run.quiet_frames = 0;
+            let step = step.as_str();
             if let Some(text) = step.strip_prefix("filter:") {
                 let pane = self.pane_mut();
                 pane.filter = text.to_owned();
                 pane.filter_changed(ctx);
             } else if let Some(zoom) = step.strip_prefix("zoom:") {
                 ctx.set_pixels_per_point(zoom.parse().unwrap_or(1.0));
+            } else if let Some(label) = step.strip_prefix("record:") {
+                use crate::timings;
+                let lines = timings::timing_lines("", None, 0, None, None, timings::folder_totals().as_ref(), timings::last_sharp(), timings::last_resize());
+                eprintln!("record {label}: {}", lines[5..].join(" | "));
+            } else if let Some(name) = step.strip_prefix("resize:") {
+                match self.sh.settings.resize_presets.iter().find(|preset| preset.name == name).cloned() {
+                    Some(preset) => self.resize_selected(preset),
+                    None => eprintln!("No such size in test script: {name}"),
+                }
             } else if step == "Down" {
                 self.pane_mut().move_cursor(1, false);
             } else if step == "ExtendDown" {
@@ -1195,6 +1246,9 @@ impl App {
             self.sh.loader.waiting(),
             timings::last_decode(),
             timings::last_handover(),
+            timings::folder_totals().as_ref(),
+            timings::last_sharp(),
+            timings::last_resize(),
         );
         ui::overlays::timings_panel(ctx, &self.sh.palette, &lines);
     }
