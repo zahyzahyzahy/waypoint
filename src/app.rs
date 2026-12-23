@@ -1357,6 +1357,7 @@ impl Shared {
     /// limit. The disk is only touched on other threads.
     fn follow_thumbnail_settings(&mut self, ctx: &egui::Context) {
         let limit = self.settings.thumbnail_limit_bytes();
+        self.thumbnail_jobs.at_start(self.settings.keep_thumbnails, crate::thumbstore::folder());
         match &self.thumbnails {
             None if self.settings.keep_thumbnails => {
                 // Switched back on while the folder is still being emptied: wait, or what's newly
@@ -1374,7 +1375,11 @@ impl Shared {
             }
             Some(store) if !self.settings.keep_thumbnails => {
                 self.loader.set_store(None);
-                self.thumbnail_jobs.switch_off(store.clone());
+                let (notes, wake) = (self.notes.0.clone(), ctx.clone());
+                self.thumbnail_jobs.switch_off(store.clone(), move |freed| {
+                    let _ = notes.send((freed_text(&freed), false));
+                    wake.request_repaint();
+                });
                 self.thumbnails = None;
             }
             Some(store) if self.thumbnail_limit_told != limit => {
@@ -1410,7 +1415,7 @@ impl Shared {
     /// The first time any thumbnail is kept, says so, and where to look. Never again.
     fn say_once_thumbnails_are_kept(&mut self) {
         if self.settings.keep_thumbnails && !self.settings.thumbnails_notice_shown && self.loader.first_stored() {
-            self.say("Thumbnails are now kept between runs. Settings › Files shows where, and can remove them.", false);
+            self.toast = Some(kept_note());
             self.settings.thumbnails_notice_shown = true;
         }
     }
@@ -1432,6 +1437,12 @@ impl Shared {
         self.next_panel_id += 1;
         id
     }
+}
+
+/// The one-time note. It's long, so it stays up as long as an error does.
+fn kept_note() -> Toast {
+    let text = "Thumbnails are now kept between runs. Settings › Files and folders shows where, and can remove them.";
+    Toast { text: text.to_owned(), is_error: false, until: Instant::now() + Duration::from_secs(8) }
 }
 
 /// One panel as it's saved: its tabs, which is active, which are pinned and how each shows its
@@ -1606,6 +1617,15 @@ fn save_png(target: &Path, picture: &egui::ColorImage) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_note_about_kept_thumbnails_names_the_page_and_stays_up_as_long_as_an_error() {
+        let before = Instant::now();
+        let note = kept_note();
+        assert_eq!(note.text, "Thumbnails are now kept between runs. Settings › Files and folders shows where, and can remove them.");
+        assert!(!note.is_error);
+        assert!(note.until >= before + Duration::from_secs(8) && note.until <= Instant::now() + Duration::from_secs(8));
+    }
 
     fn leaves(node: &Node) -> Vec<u64> {
         let mut out = Vec::new();

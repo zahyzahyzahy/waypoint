@@ -1,6 +1,7 @@
 //! Trim now, Remove all and switching thumbnails off: the work on the kept thumbnails that someone
 //! asks for, on a thread of its own.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -18,6 +19,7 @@ pub struct Jobs {
     running: Option<JoinHandle<()>>,
     /// Whether it's removing everything, which is finished before Waypoint closes.
     removing: bool,
+    started: bool,
 }
 
 impl Jobs {
@@ -41,12 +43,31 @@ impl Jobs {
         true
     }
 
-    /// Empties a store that's being switched off. This is never refused: it's safe beside a trim
-    /// or a removal that's still going.
-    pub fn switch_off(&mut self, store: Arc<Store>) {
+    /// Empties a store that's being switched off, and hands `done` what that freed, if anything.
+    /// This is never refused: it's safe beside a trim or a removal that's still going.
+    pub fn switch_off(&mut self, store: Arc<Store>, done: impl FnOnce(Usage) + Send + 'static) {
         self.removing = true;
         self.running = Some(std::thread::spawn(move || {
-            store.close();
+            let freed = store.close();
+            if freed.count > 0 {
+                done(freed);
+            }
+        }));
+    }
+
+    /// Called as Waypoint starts, and does nothing after the first time. With thumbnails switched
+    /// off, any still in the folder (from a run that was killed, or another Waypoint) are removed.
+    pub fn at_start(&mut self, keep: bool, folder: Option<PathBuf>) {
+        if std::mem::replace(&mut self.started, true) || keep {
+            return;
+        }
+        let Some(folder) = folder else { return };
+        self.removing = true;
+        self.running = Some(std::thread::spawn(move || {
+            // Opening a store would make the folder, so one that isn't there is left that way.
+            if folder.is_dir() {
+                Store::open(folder, 0).close();
+            }
         }));
     }
 
@@ -120,14 +141,55 @@ mod tests {
     }
 
     #[test]
-    fn switching_off_leaves_the_folder_empty() {
+    fn switching_off_leaves_the_folder_empty_and_says_how_much_went() {
         let dir = sandbox("jobs-off");
         let store = filled(&dir.join("kept"), &[Path::new("/p/a.jpg")]);
         store.flush();
+        let (tx, rx) = mpsc::channel::<Usage>();
         let mut jobs = Jobs::default();
-        jobs.switch_off(store.clone());
+        jobs.switch_off(store.clone(), move |freed| tx.send(freed).unwrap());
         jobs.finish();
         assert_eq!(files(&dir.join("kept")), 0);
         assert!(!store.put(Path::new("/p/b.jpg"), (1, None), &image::RgbaImage::new(8, 8)));
+        assert_eq!(rx.recv().unwrap().count, 1);
+    }
+
+    #[test]
+    fn switching_off_with_nothing_kept_says_nothing() {
+        let dir = sandbox("jobs-off-empty");
+        let store = filled(&dir.join("kept"), &[]);
+        let mut jobs = Jobs::default();
+        jobs.switch_off(store, |_| panic!("nothing to say"));
+        jobs.running.take().unwrap().join().unwrap();
+    }
+
+    /// Left behind by a run that was killed, or by another Waypoint.
+    #[test]
+    fn starting_with_thumbnails_off_empties_the_folder() {
+        let dir = sandbox("jobs-start-off");
+        filled(&dir.join("kept"), &[Path::new("/p/a.jpg")]).flush();
+        let mut jobs = Jobs::default();
+        jobs.at_start(false, Some(dir.join("kept")));
+        jobs.finish();
+        assert_eq!(files(&dir.join("kept")), 0);
+        // A folder that was never made isn't made now.
+        let mut jobs = Jobs::default();
+        jobs.at_start(false, Some(dir.join("never")));
+        jobs.finish();
+        assert!(!dir.join("never").exists());
+    }
+
+    #[test]
+    fn starting_with_thumbnails_on_removes_nothing() {
+        let dir = sandbox("jobs-start-on");
+        filled(&dir.join("kept"), &[Path::new("/p/a.jpg")]).flush();
+        let before = files(&dir.join("kept"));
+        let mut jobs = Jobs::default();
+        jobs.at_start(true, Some(dir.join("kept")));
+        // Only the first call is the start: switching off later is `switch_off`'s to do.
+        jobs.at_start(false, Some(dir.join("kept")));
+        assert!(!jobs.busy());
+        jobs.finish();
+        assert_eq!(files(&dir.join("kept")), before);
     }
 }

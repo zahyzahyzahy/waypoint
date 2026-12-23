@@ -599,7 +599,7 @@ fn kept_thumbnails(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsStat
         });
         ui.horizontal(|ui| {
             let busy = app.sh.thumbnail_jobs.busy();
-            let trim = ui.add_enabled(!busy, Button::new("Trim now")).on_hover_text("Removes thumbnails of pictures that have changed or gone. Pictures on drives that aren't connected are left.");
+            let trim = ui.add_enabled(!busy, Button::new("Trim now")).on_hover_text("Removes thumbnails of pictures that have changed or been deleted. Pictures on a drive that isn't connected, or whose whole folder is gone, are left; the limit removes those in time.");
             if trim.clicked() {
                 app.sh.start_thumbnail_job(ThumbJob::Trim, ui.ctx());
             }
