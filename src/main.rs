@@ -47,6 +47,7 @@ mod system;
 #[cfg(debug_assertions)]
 mod testdrive;
 mod theme;
+mod timings;
 mod ui;
 mod update;
 mod view;

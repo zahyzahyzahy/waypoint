@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use eframe::egui;
 use image::{DynamicImage, ImageDecoder, ImageReader};
@@ -189,15 +189,25 @@ impl Loader {
         }
     }
 
+    /// How many pictures, pages and details are waiting to be read.
+    #[allow(dead_code)] // Until the overlay itself is added, in the next change.
+    pub fn waiting(&self) -> usize {
+        self.queue.0.lock().map_or(0, |queue| queue.jobs.len())
+    }
+
     /// Takes in finished work. Called once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
         while let Ok(loaded) = self.results.try_recv() {
             match loaded {
                 Loaded::Image(key, image) => {
+                    let started = crate::timings::on().then(Instant::now);
                     let texture = image.map(|image| {
                         ctx.load_texture(key.0.to_string_lossy(), image, egui::TextureOptions::LINEAR)
                     });
+                    if let (Some(started), true) = (started, texture.is_some()) {
+                        crate::timings::note_handover(started.elapsed());
+                    }
                     self.textures.insert(key, (texture, self.frame, true));
                 }
                 // Details that finished after something else was chosen are of no use.
@@ -337,7 +347,12 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
         };
         let loaded = match job {
             Job::Image(key) => {
+                // Timed only while the timings overlay is showing.
+                let started = crate::timings::on().then(Instant::now);
                 let image = load_image(&readable(&key.0), key.1);
+                if let Some(started) = started {
+                    crate::timings::note_decode(started.elapsed());
+                }
                 Loaded::Image(key, image)
             }
             Job::Details(path, stamp) => {
