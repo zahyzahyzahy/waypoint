@@ -63,6 +63,19 @@ pub fn app_created() -> bool {
     APP_CREATED.load(Ordering::Relaxed)
 }
 
+/// The graphics systems the modern renderer may use: Metal, DirectX 12 and Vulkan, and not wgpu's
+/// own OpenGL, so that a machine with none of them gets the OpenGL renderer Waypoint has always
+/// had. `asked` is what wgpu's `WGPU_BACKEND` variable names, if it's set.
+pub fn modern_backends(asked: Option<eframe::wgpu::Backends>) -> eframe::wgpu::Backends {
+    asked.unwrap_or(eframe::wgpu::Backends::PRIMARY)
+}
+
+/// Which graphics card to use where there are two: the one that saves power, since a file manager
+/// has no need to wake the other and keep it awake. `asked` is wgpu's `WGPU_POWER_PREF`, if set.
+pub fn modern_power(asked: Option<eframe::wgpu::PowerPreference>) -> eframe::wgpu::PowerPreference {
+    asked.unwrap_or(eframe::wgpu::PowerPreference::LowPower)
+}
+
 /// The plain name of a graphics system wgpu can draw with.
 pub fn backend_name(backend: eframe::wgpu::Backend) -> &'static str {
     use eframe::wgpu::Backend;
@@ -70,7 +83,7 @@ pub fn backend_name(backend: eframe::wgpu::Backend) -> &'static str {
         Backend::Metal => "Metal",
         Backend::Dx12 => "DirectX 12",
         Backend::Vulkan => "Vulkan",
-        Backend::Gl => "OpenGL",
+        Backend::Gl => "OpenGL (through wgpu)",
         _ => "wgpu",
     }
 }
@@ -101,5 +114,28 @@ mod tests {
         assert_eq!(label(Some("Metal"), false), "Metal");
         assert_eq!(label(None, false), "OpenGL");
         assert_eq!(label(None, true), "OpenGL (fallback)");
+    }
+
+    #[test]
+    fn the_modern_renderer_leaves_opengl_to_the_fallback() {
+        use eframe::wgpu::Backends;
+        let chosen = modern_backends(None);
+        assert!(chosen.contains(Backends::METAL | Backends::DX12 | Backends::VULKAN));
+        assert!(!chosen.intersects(Backends::GL));
+        // Asking for particular ones (wgpu's own WGPU_BACKEND) is still honoured.
+        assert_eq!(modern_backends(Some(Backends::GL)), Backends::GL);
+    }
+
+    #[test]
+    fn the_modern_renderer_prefers_the_graphics_card_that_saves_power() {
+        use eframe::wgpu::PowerPreference;
+        assert_eq!(modern_power(None), PowerPreference::LowPower);
+        assert_eq!(modern_power(Some(PowerPreference::HighPerformance)), PowerPreference::HighPerformance);
+    }
+
+    #[test]
+    fn opengl_inside_the_modern_renderer_is_named_apart() {
+        assert_eq!(backend_name(eframe::wgpu::Backend::Gl), "OpenGL (through wgpu)");
+        assert_eq!(backend_name(eframe::wgpu::Backend::Metal), "Metal");
     }
 }

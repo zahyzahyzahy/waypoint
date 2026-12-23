@@ -120,7 +120,7 @@ fn main() -> eframe::Result {
     match run(choice, false, viewport.clone(), options.clone(), taking_picture) {
         Err(error) if render::should_fall_back(choice, render::app_created()) => {
             // The modern renderer couldn't start (no usable Metal, DirectX or Vulkan): OpenGL, as before.
-            eprintln!("Couldn't start the modern renderer ({error}); starting with OpenGL");
+            eprintln!("Couldn't start with the modern renderer ({error}); starting with OpenGL");
             run(render::Choice::OpenGl, true, viewport, options, taking_picture)
         }
         result => result,
@@ -136,7 +136,7 @@ fn run(
     options: app::Options,
     taking_picture: bool,
 ) -> eframe::Result {
-    let native = eframe::NativeOptions {
+    let mut native = eframe::NativeOptions {
         viewport,
         persist_window: !taking_picture,
         renderer: match choice {
@@ -145,6 +145,11 @@ fn run(
         },
         ..Default::default()
     };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut native.wgpu_options.wgpu_setup {
+        use eframe::wgpu::{Backends, PowerPreference};
+        setup.instance_descriptor.backends = render::modern_backends(Backends::from_env());
+        setup.power_preference = render::modern_power(PowerPreference::from_env());
+    }
     eframe::run_native(
         "Waypoint",
         native,
