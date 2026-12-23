@@ -71,7 +71,6 @@ enum Job {
     Image(ImageKey),
     Details(PathBuf, Stamp),
     Page(PageKey),
-    Full(FullKey),
 }
 
 enum Loaded {
@@ -139,6 +138,10 @@ impl Keeping {
 
 type PageSlot = (Option<Option<(egui::TextureHandle, Option<usize>)>>, u64);
 
+/// The whole picture to read next. There's room for one, so a newer request replaces one that's
+/// still waiting.
+type FullRequest = (Mutex<Option<FullKey>>, Condvar);
+
 /// The one picture held whole, for the inspector to zoom into. It's apart from the others: it takes
 /// none of their room and never pushes them out.
 struct FullSlot {
@@ -159,8 +162,9 @@ pub struct Loader {
     /// `None` inside while a page loads; `Some(None)` if it couldn't be drawn.
     pages: HashMap<PageKey, PageSlot>,
     full: Option<FullSlot>,
-    /// Which whole picture is wanted now, so one that isn't any more is never read.
-    wanted_full: Arc<Mutex<Option<FullKey>>>,
+    /// Read by a thread of its own, so only one is ever being read, and neither it nor the rest of
+    /// the loading waits for the other.
+    next_full: Arc<FullRequest>,
     details: Option<(PathBuf, Details)>,
     /// The item details were last asked for, and how it looked then.
     details_requested: Option<(PathBuf, Stamp)>,
@@ -174,10 +178,15 @@ pub struct Loader {
 
 impl Loader {
     pub fn new(ctx: egui::Context) -> Loader {
+        Loader::reading_whole_with(ctx, load_full)
+    }
+
+    /// As [`Loader::new`], with the way a whole picture is read given, so tests can watch it.
+    fn reading_whole_with(ctx: egui::Context, read_full: impl Fn(&Path, u32) -> Option<egui::ColorImage> + Send + Sync + 'static) -> Loader {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let wanted = Arc::new(Mutex::new(None));
         let keeping = Arc::new(Keeping::default());
-        let wanted_full = Arc::new(Mutex::new(None));
+        let next_full = Arc::new(FullRequest::default());
         let (tx, results) = std::sync::mpsc::channel();
         // Decoding pictures is slow work that spreads well over the processor's cores; one is left
         // for the window.
@@ -188,8 +197,11 @@ impl Loader {
             let ctx = ctx.clone();
             let wanted = wanted.clone();
             let keeping = keeping.clone();
-            let wanted_full = wanted_full.clone();
-            std::thread::spawn(move || work(&queue, &tx, &ctx, &wanted, &wanted_full, &keeping));
+            std::thread::spawn(move || work(&queue, &tx, &ctx, &wanted, &keeping));
+        }
+        {
+            let (next_full, ctx) = (next_full.clone(), ctx.clone());
+            std::thread::spawn(move || work_full(&next_full, &tx, &ctx, read_full));
         }
         Loader {
             queue,
@@ -197,7 +209,7 @@ impl Loader {
             textures: HashMap::new(),
             pages: HashMap::new(),
             full: None,
-            wanted_full,
+            next_full,
             details: None,
             details_requested: None,
             wanted,
@@ -240,8 +252,7 @@ impl Loader {
                     self.details_requested = None;
                 }
             }
-            // Only ever replaced by the next one, which the slot already names.
-            Some(Job::Full(_)) | None => {}
+            None => {}
         }
     }
 
@@ -294,16 +305,7 @@ impl Loader {
                     });
                     self.pages.insert(key, (Some(page), self.frame));
                 }
-                // Handed to the renderer only if it's still the one wanted.
-                Loaded::Full(key, image) => {
-                    if let Some(slot) = self.full.as_mut().filter(|slot| !slot.done && slot.key == key) {
-                        slot.done = true;
-                        slot.texture = image.map(|image| ctx.load_texture(key.0.to_string_lossy(), image, egui::TextureOptions::LINEAR));
-                        if slot.texture.is_some() {
-                            crate::timings::note_sharp(slot.asked.elapsed());
-                        }
-                    }
-                }
+                Loaded::Full(key, image) => self.take_full(ctx, key, image),
             }
         }
         if self.textures.len() > MAX_TEXTURES {
@@ -325,6 +327,17 @@ impl Loader {
         let mut sizes: HashMap<PageKey, (usize, u64)> = self.pages.iter().map(|(key, (page, used))| (key.clone(), (page.as_ref().and_then(|page| page.as_ref()).map_or(0, |(texture, _)| texture_bytes(texture)), *used))).collect();
         for key in trim_to(&mut sizes, PAGE_BYTES, self.frame) {
             self.pages.remove(&key);
+        }
+    }
+
+    /// Hands a whole picture that has been read to the renderer, if it's still the one wanted.
+    fn take_full(&mut self, ctx: &egui::Context, key: FullKey, image: Option<egui::ColorImage>) {
+        if let Some(slot) = self.full.as_mut().filter(|slot| !slot.done && slot.key == key) {
+            slot.done = true;
+            slot.texture = image.map(|image| ctx.load_texture(key.0.to_string_lossy(), image, egui::TextureOptions::LINEAR));
+            if slot.texture.is_some() {
+                crate::timings::note_sharp(slot.asked.elapsed());
+            }
         }
     }
 
@@ -350,10 +363,10 @@ impl Loader {
             return slot.texture.clone();
         }
         self.full = Some(FullSlot { key: key.clone(), texture: None, done: false, used: self.frame, asked: Instant::now() });
-        if let Ok(mut wanted) = self.wanted_full.lock() {
-            *wanted = Some(key.clone());
+        if let Ok(mut next) = self.next_full.0.lock() {
+            *next = Some(key);
+            self.next_full.1.notify_one();
         }
-        self.push(Job::Full(key));
         None
     }
 
@@ -376,10 +389,9 @@ impl Loader {
 
     pub fn drop_full(&mut self) {
         self.full = None;
-        if let Ok(mut wanted) = self.wanted_full.lock() {
-            *wanted = None;
+        if let Ok(mut next) = self.next_full.0.lock() {
+            *next = None;
         }
-        self.queue.0.lock().unwrap().jobs.retain(|job| !matches!(job, Job::Full(_)));
     }
 
     /// Whether a picture has been tried and couldn't be made, as opposed to still loading.
@@ -429,21 +441,17 @@ impl Loader {
 }
 
 /// Adds a job to the queue, and returns any that had to be dropped to make room. Only the newest
-/// details and the newest whole picture are wanted, so older requests for them go. Past the limit
-/// the oldest thumbnail or preview goes, as the newest are what's on screen; details and PDF pages
-/// are few, and are kept, and so is the whole picture.
+/// details are wanted, so older requests for them go. Past the limit the oldest picture goes, as
+/// the newest are what's on screen; details and PDF pages are few, and are kept.
 fn add_job(jobs: &mut Vec<Job>, job: Job) -> Option<Job> {
     if matches!(job, Job::Details(..)) {
         jobs.retain(|queued| !matches!(queued, Job::Details(..)));
-    }
-    if matches!(job, Job::Full(..)) {
-        jobs.retain(|queued| !matches!(queued, Job::Full(..)));
     }
     jobs.push(job);
     if jobs.len() <= MAX_QUEUE {
         return None;
     }
-    let oldest = jobs.iter().position(|queued| matches!(queued, Job::Image(_))).or_else(|| jobs.iter().position(|queued| !matches!(queued, Job::Full(_)))).unwrap_or(0);
+    let oldest = jobs.iter().position(|queued| matches!(queued, Job::Image(_))).unwrap_or(0);
     Some(jobs.remove(oldest))
 }
 
@@ -484,10 +492,43 @@ fn load_or_kept(path: &Path, size: u32, keeping: &Keeping) -> Option<egui::Color
 /// The whole picture, or as much of it as the renderer can hold.
 fn load_full(path: &Path, side: u32) -> Option<egui::ColorImage> {
     let longest = (side < crate::sharp::LARGEST_SIDE).then_some(side);
+    // The decoded picture is let go as soon as the renderer's copy of it is made.
     Some(rgba_to_color_image(&crate::decode::decode(&readable(path), longest)?.image))
 }
 
-fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Context, wanted: &Mutex<Option<PathBuf>>, wanted_full: &Mutex<Option<FullKey>>, keeping: &Keeping) {
+/// Reads whole pictures, one at a time.
+fn work_full(next: &FullRequest, tx: &Sender<Loaded>, ctx: &egui::Context, read: impl Fn(&Path, u32) -> Option<egui::ColorImage>) {
+    let (lock, wake) = next;
+    loop {
+        let key = {
+            let Ok(mut next) = lock.lock() else { return };
+            loop {
+                if let Some(key) = next.take() {
+                    break key;
+                }
+                let Ok(woken) = wake.wait(next) else { return };
+                next = woken;
+            }
+        };
+        let image = read(&key.0, key.2);
+        {
+            let Ok(mut next) = lock.lock() else { return };
+            match next.as_ref() {
+                // Another has been asked for since, so this one is of no use.
+                Some(newer) if *newer != key => continue,
+                // The same one again, which this answers.
+                Some(_) => *next = None,
+                None => {}
+            }
+        }
+        if tx.send(Loaded::Full(key, image)).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Context, wanted: &Mutex<Option<PathBuf>>, keeping: &Keeping) {
     let (lock, wake) = queue;
     loop {
         let job = {
@@ -520,13 +561,6 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
             Job::Page(key) => {
                 let page = crate::system::pdf_page(&readable(&key.0), key.1, key.2).map(|page| (to_color_image(&page.image), page.pages));
                 Loaded::Page(key, page)
-            }
-            Job::Full(key) => {
-                if wanted_full.lock().is_ok_and(|wanted| wanted.as_ref() != Some(&key)) {
-                    continue;
-                }
-                let image = load_full(&key.0, key.2);
-                Loaded::Full(key, image)
             }
         };
         if tx.send(loaded).is_err() {
@@ -957,6 +991,7 @@ mod tests {
 
     #[test]
     fn one_whole_picture_is_held_apart_from_the_others() {
+        let _figures = crate::timings::test_figures();
         crate::timings::set_on(true);
         let dir = crate::decode::tests::sandbox("loader-full");
         let (a, b) = (plain_png(&dir, "a.png", 3000, 2000), plain_png(&dir, "b.png", 1600, 100));
@@ -1002,17 +1037,26 @@ mod tests {
 
     #[test]
     fn a_whole_picture_no_longer_wanted_is_never_handed_over() {
-        let dir = crate::decode::tests::sandbox("loader-full-late");
-        let path = plain_png(&dir, "a.png", 1600, 100);
         let ctx = egui::Context::default();
-        let mut loader = Loader::new(ctx.clone());
+        // Nothing is read, so what arrives, and when, is up to the test.
+        let mut loader = Loader::reading_whole_with(ctx.clone(), |_, _| loop {
+            std::thread::park();
+        });
         let none = held(&ctx);
-        loader.full_image(&path, None, 8192);
-        // Long enough for it to have been read, and not yet taken in.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        let arrived = |name: &str| ((PathBuf::from(name), None, 8192), Some(egui::ColorImage::filled([1, 1], egui::Color32::RED)));
+        loader.full_image(Path::new("a"), None, 8192);
         loader.drop_full();
-        loader.poll(&ctx);
+        let (key, image) = arrived("a");
+        loader.take_full(&ctx, key, image);
         assert_eq!(held(&ctx), none);
+        // Nor when another is wanted by now.
+        loader.full_image(Path::new("b"), None, 8192);
+        let (key, image) = arrived("a");
+        loader.take_full(&ctx, key, image);
+        assert_eq!(held(&ctx), none);
+        let (key, image) = arrived("b");
+        loader.take_full(&ctx, key, image);
+        assert_eq!(held(&ctx), none + 1);
     }
 
     /// A picture that can't be read is tried once, not every frame.
@@ -1032,24 +1076,54 @@ mod tests {
         }
         loader.poll(&ctx);
         assert!(loader.full_image(&path, None, 8192).is_none());
-        assert_eq!(loader.waiting(), 0);
+        assert!(loader.next_full.0.lock().unwrap().is_none());
     }
 
-    /// Thumbnails never push the whole picture out of a full queue, and only the newest one asked
-    /// for is read.
+    /// Stepping through pictures while zoomed asks for one after another, faster than they can be
+    /// read. Only one is ever being read, the rest of the loading carries on meanwhile, and the last
+    /// asked for is the one that ends up held.
     #[test]
-    fn a_queued_whole_picture_is_kept_and_replaced_only_by_another() {
-        let full = |name: &str| Job::Full((PathBuf::from(name), None, 8192));
-        let mut jobs = Vec::new();
-        assert!(add_job(&mut jobs, full("a.png")).is_none());
-        for n in 0..(MAX_QUEUE as u32 + 10) {
-            let dropped = add_job(&mut jobs, Job::Image((PathBuf::from(format!("{n}.png")), 64, None)));
-            assert!(matches!(dropped, None | Some(Job::Image(_))));
+    fn one_whole_picture_is_read_at_a_time() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = crate::decode::tests::sandbox("loader-full-one");
+        let thumbnail = plain_png(&dir, "t.png", 800, 400);
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (release, held_back) = std::sync::mpsc::channel::<()>();
+        let held_back = Mutex::new(held_back);
+        let ctx = egui::Context::default();
+        let (now, peak, names) = (running.clone(), most.clone(), read.clone());
+        let mut loader = Loader::reading_whole_with(ctx.clone(), move |path, _| {
+            peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            names.lock().unwrap().push(path.to_path_buf());
+            // Each waits until the test lets it go.
+            held_back.lock().map(|go| go.recv_timeout(std::time::Duration::from_secs(20))).ok();
+            now.fetch_sub(1, Ordering::SeqCst);
+            let width = if path == Path::new("e") { 5 } else { 1 };
+            Some(egui::ColorImage::filled([width, 1], egui::Color32::RED))
+        });
+        for name in ["a", "b", "c", "d", "e"] {
+            loader.poll(&ctx);
+            assert!(loader.full_image(Path::new(name), None, 8192).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        assert!(add_job(&mut jobs, full("b.png")).is_none_or(|dropped| matches!(dropped, Job::Image(_))));
-        let queued: Vec<&Path> = jobs.iter().filter_map(|job| if let Job::Full(key) = job { Some(key.0.as_path()) } else { None }).collect();
-        assert_eq!(queued, [Path::new("b.png")]);
-        assert_eq!(jobs.len(), MAX_QUEUE);
+        // A thumbnail isn't kept waiting by it.
+        let modified = fs::metadata(&thumbnail).and_then(|meta| meta.modified()).ok();
+        let started = Instant::now();
+        while loader.image(&thumbnail, THUMBNAIL_SIZE, modified).is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the thumbnail waited");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            loader.poll(&ctx);
+            loader.keep_full(Path::new("e"));
+        }
+        for _ in 0..5 {
+            release.send(()).unwrap();
+        }
+        assert_eq!(whole(&mut loader, &ctx, Path::new("e"), 8192), [5, 1]);
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        // The ones asked for in between were never read.
+        assert_eq!(*read.lock().unwrap(), [PathBuf::from("a"), PathBuf::from("e")]);
     }
 
     #[test]

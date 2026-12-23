@@ -264,6 +264,14 @@ pub(crate) fn timing_lines(
     ]
 }
 
+/// Held by a test that reads the recorded figures, or turns timing off, which clears them: there's
+/// one set for all the tests, though each has its own switch.
+#[cfg(test)]
+pub fn test_figures() -> std::sync::MutexGuard<'static, ()> {
+    static FIGURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    FIGURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +308,7 @@ mod tests {
     /// and turning it off clears them.
     #[test]
     fn times_and_folder_totals_are_kept_only_while_on() {
+        let _figures = test_figures();
         set_on(false);
         note_folder_start();
         note_decode(Duration::from_millis(7));
