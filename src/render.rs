@@ -50,7 +50,6 @@ pub fn set_in_use(label: String) {
 }
 
 /// What's drawing this run. Shown by the timings overlay and in Settings.
-#[allow(dead_code)]
 pub fn in_use() -> String {
     IN_USE.get().cloned().unwrap_or_else(|| "OpenGL".to_owned())
 }

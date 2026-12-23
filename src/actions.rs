@@ -273,6 +273,8 @@ impl App {
             }
             A::TreeOpen | A::TreeClose | A::TreeOpenAll | A::TreeCloseAll => self.tree_command(action, ctx),
 
+            // Off at every start and never saved: it's for looking into how fast things are.
+            A::ShowTimings => crate::timings::set_on(!crate::timings::on()),
             A::ToggleInspector => {
                 let panel = self.sh.active_panel;
                 let inspector = &mut self.panel_mut().inspector;

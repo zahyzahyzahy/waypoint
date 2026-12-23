@@ -1,9 +1,6 @@
 //! Figures for the Show timings overlay: how long frames take, and how long thumbnails take to
 //! decode and hand over. Nothing is measured while the overlay is off.
 
-// Until the overlay itself is added, in the next change.
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -107,6 +104,28 @@ impl Frames {
     }
 }
 
+/// What the overlay says, a line at a time. A dash stands for anything not known yet.
+pub(crate) fn timing_lines(
+    renderer: &str,
+    frames: Option<&FrameSummary>,
+    waiting: usize,
+    decode: Option<Duration>,
+    handover: Option<Duration>,
+) -> Vec<String> {
+    let ms = |took: Option<Duration>| took.map_or_else(|| "–".to_owned(), |took| format!("{:.1} ms", took.as_secs_f64() * 1000.0));
+    let (frame, last_second) = match frames {
+        Some(f) => (format!("Frame: {:.1} ms (average {:.1}, worst {:.1})", f.latest_ms, f.average_ms, f.worst_ms), f.last_second.to_string()),
+        None => ("Frame: – ms (average –, worst –)".to_owned(), "–".to_owned()),
+    };
+    vec![
+        format!("Drawing: {renderer}"),
+        frame,
+        format!("Frames in the last second: {last_second}"),
+        format!("Thumbnails waiting: {waiting}"),
+        format!("Last thumbnail: decode {}, hand-over {}", ms(decode), ms(handover)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +168,30 @@ mod tests {
         assert_eq!(last_decode(), Some(Duration::from_millis(7)));
         set_on(false);
         assert_eq!(last_decode(), None);
+    }
+
+    #[test]
+    fn lines_show_dashes_for_what_is_not_known() {
+        let lines = timing_lines("Metal", None, 0, None, None);
+        assert_eq!(lines, [
+            "Drawing: Metal",
+            "Frame: – ms (average –, worst –)",
+            "Frames in the last second: –",
+            "Thumbnails waiting: 0",
+            "Last thumbnail: decode –, hand-over –",
+        ]);
+    }
+
+    #[test]
+    fn lines_show_figures_to_one_decimal() {
+        let summary = FrameSummary { latest_ms: 6.0, average_ms: 6.67, worst_ms: 10.0, last_second: 2 };
+        let lines = timing_lines("OpenGL (fallback)", Some(&summary), 12, Some(Duration::from_micros(7300)), Some(Duration::from_micros(400)));
+        assert_eq!(lines, [
+            "Drawing: OpenGL (fallback)",
+            "Frame: 6.0 ms (average 6.7, worst 10.0)",
+            "Frames in the last second: 2",
+            "Thumbnails waiting: 12",
+            "Last thumbnail: decode 7.3 ms, hand-over 0.4 ms",
+        ]);
     }
 }

@@ -581,6 +581,8 @@ pub struct App {
     pub layout: Node,
     pub sh: Shared,
     pub(crate) screenshot: Option<ScreenshotRun>,
+    /// Recent frame times, kept only while the timings overlay is showing.
+    frames: crate::timings::Frames,
     #[cfg(debug_assertions)]
     test_drive: Option<crate::testdrive::TestDrive>,
 }
@@ -810,6 +812,7 @@ impl App {
             panels,
             layout,
             sh,
+            frames: crate::timings::Frames::new(),
             screenshot: options.screenshot.map(|target| ScreenshotRun {
                 target,
                 frame: 0,
@@ -1167,6 +1170,28 @@ impl App {
         }
     }
 
+    /// The timings overlay, while it's on. It describes the frames that are drawn anyway and
+    /// never asks for another, so an idle window stays idle.
+    fn show_timings(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use crate::timings;
+        if !timings::on() {
+            return;
+        }
+        let now = Instant::now();
+        // How long the frame before this one took, as the window library measured it.
+        if let Some(seconds) = frame.info().cpu_usage {
+            self.frames.push(now, seconds);
+        }
+        let lines = timings::timing_lines(
+            &crate::render::in_use(),
+            self.frames.summary(now).as_ref(),
+            self.sh.loader.waiting(),
+            timings::last_decode(),
+            timings::last_handover(),
+        );
+        ui::overlays::timings_panel(ctx, &self.sh.palette, &lines);
+    }
+
     /// Text copied in a text box goes to the system clipboard from here.
     fn forward_copied_text(&mut self, ctx: &egui::Context) {
         let copied: Vec<String> = ctx.output_mut(|output| {
@@ -1343,7 +1368,7 @@ impl eframe::App for App {
         if self.sh.palette.frost { [0.0; 4] } else { self.sh.palette.side.to_normalized_gamma_f32() }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
         if self.sh.settings.check_updates && self.screenshot.is_none() {
@@ -1358,6 +1383,7 @@ impl eframe::App for App {
         self.finish_rename(&ctx);
         self.apply_requests(&ctx);
         self.forward_copied_text(&ctx);
+        self.show_timings(&ctx, frame);
         self.run_screenshot(&ctx, started);
     }
 

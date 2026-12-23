@@ -190,7 +190,6 @@ impl Loader {
     }
 
     /// How many pictures, pages and details are waiting to be read.
-    #[allow(dead_code)] // Until the overlay itself is added, in the next change.
     pub fn waiting(&self) -> usize {
         self.queue.0.lock().map_or(0, |queue| queue.jobs.len())
     }

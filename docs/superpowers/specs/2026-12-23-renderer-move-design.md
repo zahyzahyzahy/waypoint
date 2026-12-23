@@ -50,8 +50,8 @@ numbers so later projects are judged by measurement rather than feel.
 - An error after the app was created (a real run that ended badly) is not retried.
 - A way to force OpenGL for testing and support: the environment variable `WAYPOINT_RENDERER=gl`.
   With it set, wgpu isn't tried.
-- The renderer in use is remembered for the run and shown in the timing overlay and in Settings › About
-  (one line, such as "Drawing: Metal" or "Drawing: OpenGL (fallback)").
+- The renderer in use is remembered for the run and shown in the timing overlay and in Settings › Appearance,
+  under Drawing (one line, such as "Drawing: Metal" or "Drawing: OpenGL (fallback)"). Waypoint has no About page.
 - No drawing code changes: nothing in `src/` calls OpenGL directly; pictures, icons and thumbnails all
   go through egui's texture calls (`ctx.load_texture`).
 
@@ -69,7 +69,8 @@ numbers so later projects are judged by measurement rather than feel.
 - A command in the command list, "Show timings", with no default key. Off at start, not saved.
 - A small panel in a corner showing: the renderer in use, frame time (latest, average and worst over the
   last two seconds), frames drawn in the last second, the number of thumbnails waiting, and the time
-  the last thumbnail took to decode and to upload.
+  the last thumbnail took to decode and to hand over to the renderer. (The copy to the graphics card happens
+  inside the renderer afterwards, where it can't be timed for one picture.)
 - When off, nothing is measured beyond what's already there. The decode and upload times are taken
   only while it's on (a shared flag read by the preview threads in `src/preview.rs`).
 - While on, it doesn't force redraws: frame figures describe frames that would have been drawn anyway.
@@ -90,4 +91,4 @@ numbers so later projects are judged by measurement rather than feel.
   way).
 - Which wgpu backends to allow on each system, and whether to trim wgpu's features to keep the size down.
 - Where the overlay's figures are kept and how the panel is laid out.
-- Wording of the About line.
+- Wording of the Drawing line.

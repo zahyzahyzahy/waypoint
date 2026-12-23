@@ -32,6 +32,18 @@ pub fn drag_ghost(app: &App, ui: &mut Ui) {
     painter.galley(rect.min + vec2(8.0, 5.0), galley, Color32::PLACEHOLDER);
 }
 
+/// The Show timings panel: a few lines in the bottom right corner, above the status bar.
+/// Clicks pass through it.
+pub(crate) fn timings_panel(ctx: &egui::Context, p: &Palette, lines: &[String]) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, gid("timings")));
+    let galley = painter.layout_no_wrap(lines.join("\n"), FontId::monospace(11.5), p.text);
+    let size = galley.size() + vec2(20.0, 14.0);
+    let corner = ctx.content_rect().max - vec2(14.0, 40.0);
+    let rect = Rect::from_min_size(corner - size, size);
+    painter.rect(rect, p.radius, p.bar, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    painter.galley(rect.min + vec2(10.0, 7.0), galley, Color32::PLACEHOLDER);
+}
+
 /// Draws whichever pop-up is open. Each one says whether it stays open.
 pub fn modal(app: &mut App, ui: &mut Ui) {
     let Some(modal) = app.sh.modal.take() else { return };

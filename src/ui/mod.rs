@@ -7,7 +7,7 @@ mod context_menu;
 mod files;
 pub mod inspector;
 mod options;
-mod overlays;
+pub(crate) mod overlays;
 mod sidebar;
 pub mod transfers;
 pub mod sync;
