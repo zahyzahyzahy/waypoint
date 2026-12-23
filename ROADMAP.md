@@ -61,6 +61,9 @@ background thread and only touches what's on screen. Roughly in the order they'd
   drive without a Recycle Bin is asked as a permanent delete; several Waypoints don't take each other's copies in
   progress for leftovers; a queued delete leaves alone what changed after it was asked; Windows paths longer than 260
   characters copy and move; folders reached through a link (a Mac's /tmp and /var) follow changes.
+- Drawing through the systems' modern graphics (Metal, DirectX 12, Vulkan), with OpenGL as the fallback where they
+  can't start, and a Show timings panel for frame and thumbnail times. Not yet tried by hand: a Windows or Linux
+  window, Wayland, a machine with no modern graphics driver, and the Glass style's look by eye on a Mac.
 
 ## Worth some thought
 

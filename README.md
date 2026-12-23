@@ -74,6 +74,11 @@ because it's signed for your own use rather than through an Apple developer acco
   unless you've chosen fonts of your own in Settings. Tiles in the icon views lift toward the pointer on a soft shadow.
   On a Mac, Glass frosts the desktop behind the window with the system's own blur. Motion can be off, gentle
   or lively (a little springy).
+- **Drawing:** the window is drawn with the system's modern graphics (Metal on a Mac, DirectX 12 or Vulkan on
+  Windows, Vulkan on Linux). Where those can't start, Waypoint starts with OpenGL instead, by itself. Settings › Appearance says
+  which is in use, and starting Waypoint with `WAYPOINT_RENDERER=gl` set chooses OpenGL. The Show timings command
+  puts a small panel in the corner with how long frames and thumbnails are taking; it's off at every start and
+  measures nothing while off.
 - **Icon packs:** the built-in icons, or the open-source Lucide, Phosphor (light, regular, bold, duotone, fill),
   Tabler, Remix or MingCute. Licenses are in `assets/ICON-PACKS-LICENSES.md`.
 - **Drives come and go:** a USB stick, SD card or disk image shows up in the sidebar within a couple of seconds

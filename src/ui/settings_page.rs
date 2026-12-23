@@ -233,6 +233,10 @@ fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsStat
         fx.restyle = true;
     }
 
+    heading(ui, "Drawing", cx.accent);
+    ui.label(format!("Drawing: {}", crate::render::in_use()))
+        .on_hover_text("What draws the window: the system's modern graphics where they start, and OpenGL where they don't.");
+
     heading(ui, "Theme", cx.accent);
     fx.restyle |= cx.toggle(ui, "Follow the system's light or dark", "Changes scheme when the system does.", &mut s.follow_system_theme);
     fx.restyle |= cx.scheme(ui, "Colour scheme", "Used when not following the system.", &mut s.scheme);

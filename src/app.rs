@@ -581,6 +581,8 @@ pub struct App {
     pub layout: Node,
     pub sh: Shared,
     pub(crate) screenshot: Option<ScreenshotRun>,
+    /// Recent frame times, kept only while the timings overlay is showing.
+    frames: crate::timings::Frames,
     #[cfg(debug_assertions)]
     test_drive: Option<crate::testdrive::TestDrive>,
 }
@@ -592,9 +594,12 @@ pub(crate) struct ScreenshotRun {
     state: Arc<AtomicU8>,
     started: Instant,
     first_frame: Option<Duration>,
+    /// From Waypoint starting to its first frame being built, the renderer's start included.
+    launch_to_first: Option<Duration>,
     busy: Duration,
 }
 
+#[derive(Clone)]
 pub struct Options {
     pub screenshot: Option<PathBuf>,
     pub start_dir: Option<PathBuf>,
@@ -809,12 +814,14 @@ impl App {
             panels,
             layout,
             sh,
+            frames: crate::timings::Frames::new(),
             screenshot: options.screenshot.map(|target| ScreenshotRun {
                 target,
                 frame: 0,
                 state: Arc::new(AtomicU8::new(0)),
                 started: Instant::now(),
                 first_frame: None,
+                launch_to_first: None,
                 busy: Duration::ZERO,
             }),
             #[cfg(debug_assertions)]
@@ -1101,6 +1108,9 @@ impl App {
         run.frame += 1;
         run.busy += frame_started.elapsed();
         run.first_frame.get_or_insert_with(|| run.started.elapsed());
+        if run.launch_to_first.is_none() {
+            run.launch_to_first = crate::timings::since_launch();
+        }
         ctx.request_repaint();
         #[cfg(debug_assertions)]
         let script_due = run.frame == 10;
@@ -1121,7 +1131,8 @@ impl App {
             2 | 3 => {
                 if let Some(path) = std::env::var_os("WAYPOINT_TIMINGS") {
                     let report = format!(
-                        "first frame: {:.1} ms\nfolder read: {:.1} ms ({} items)\naverage ui time: {:.3} ms over {} frames\n",
+                        "launch to first frame: {:.1} ms\nfirst frame: {:.1} ms\nfolder read: {:.1} ms ({} items)\naverage ui time: {:.3} ms over {} frames\n",
+                        run.launch_to_first.unwrap_or_default().as_secs_f64() * 1000.0,
                         run.first_frame.unwrap_or_default().as_secs_f64() * 1000.0,
                         list_took.as_secs_f64() * 1000.0,
                         items,
@@ -1164,6 +1175,28 @@ impl App {
                 eprintln!("Unknown step in test script: {step}");
             }
         }
+    }
+
+    /// The timings overlay, while it's on. It describes the frames that are drawn anyway and
+    /// never asks for another, so an idle window stays idle.
+    fn show_timings(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use crate::timings;
+        if !timings::on() {
+            return;
+        }
+        let now = Instant::now();
+        // How long the frame before this one took, as the window library measured it.
+        if let Some(seconds) = frame.info().cpu_usage {
+            self.frames.push(now, seconds);
+        }
+        let lines = timings::timing_lines(
+            &crate::render::in_use(),
+            self.frames.summary(now).as_ref(),
+            self.sh.loader.waiting(),
+            timings::last_decode(),
+            timings::last_handover(),
+        );
+        ui::overlays::timings_panel(ctx, &self.sh.palette, &lines);
     }
 
     /// Text copied in a text box goes to the system clipboard from here.
@@ -1342,7 +1375,7 @@ impl eframe::App for App {
         if self.sh.palette.frost { [0.0; 4] } else { self.sh.palette.side.to_normalized_gamma_f32() }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
         if self.sh.settings.check_updates && self.screenshot.is_none() {
@@ -1357,6 +1390,7 @@ impl eframe::App for App {
         self.finish_rename(&ctx);
         self.apply_requests(&ctx);
         self.forward_copied_text(&ctx);
+        self.show_timings(&ctx, frame);
         self.run_screenshot(&ctx, started);
     }
 

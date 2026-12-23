@@ -20,6 +20,10 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] Cmd+T opens a tab, Cmd+W closes it, and Cmd+Shift+S splits the window
 
 **New this time**
+- [ ] Settings › Appearance says "Drawing: Metal" under Drawing
+- [ ] The Glass style (Settings › Appearance) still frosts the desktop behind the window, and nothing looks tinted or washed out
+- [ ] All commands (Cmd+Shift+P) › Show timings puts a small panel at the bottom right; choosing it again takes it away
+- [ ] Scrolling a big folder of pictures in the icon views is as smooth as before
 - [ ] Space on a file opens the Mac's Quick Look window; Space closes it again
 - [ ] With it open, the arrow keys move to the next file and the preview follows
 - [ ] Esc also closes it

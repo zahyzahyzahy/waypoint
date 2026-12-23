@@ -36,7 +36,7 @@ pub enum Action {
     ShareFiles, NewFolderWithSelection, OpenPrivacySettings, GoHome, GoDesktop, GoDocuments, GoDownloads, GoApplications,
     Undo, CopyName, SelectSameType, ComparePanels, UiZoomIn, UiZoomOut, UiZoomReset,
     ContextMenu, ConnectShare, RemoteStorage, OpenWith, Properties, QuickLook, Compress, MakeShortcut,
-    Organize, SelectPattern, TogglePinTab, SaveSearch, SaveCollection,
+    Organize, SelectPattern, TogglePinTab, SaveSearch, SaveCollection, ShowTimings,
 }
 
 pub struct Command {
@@ -135,6 +135,7 @@ pub const COMMANDS: &[Command] = &[
     c(A::MoveToPreviousPanel, "Files", "Move to previous panel", "", &[]),
     c(A::CopyPath, "Files", "Copy path", "as text", &["Mod+Shift+C"]),
     c(A::GitHubBranch, "Go", "Choose a GitHub branch", "repository git branches switch", &[]),
+    g(A::ShowTimings, "View", "Show timings", "performance frame rate speed fps renderer drawing thumbnails overlay", &[]),
     c(A::DiskUsage, "View", "What's using space", "disk space usage analyser analyzer treemap storage big files", &[]),
     c(A::Extract, "Files", "Extract", "unzip untar unpack archive zip tar", &[]),
     c(A::CleanLeftovers, "Files", "Clean up unfinished copies", "partial leftover temporary recover stopped", &[]),
@@ -478,6 +479,13 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_timings_is_listed_with_no_default_key() {
+        let command = COMMANDS.iter().find(|c| c.action == Action::ShowTimings).expect("listed");
+        assert_eq!(command.label, "Show timings");
+        assert!(command.keys.is_empty());
+    }
 
     #[test]
     fn every_default_key_can_be_read() {
