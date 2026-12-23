@@ -295,3 +295,8 @@ Cmd on a Mac, Ctrl elsewhere. Press Cmd/Ctrl+Shift+P to see and change every key
 | Shift+F10 | Right-click menu |
 | Alt+S | Select by pattern, such as `*.jpg` |
 | Cmd/Ctrl+Alt+W | Switch workspace |
+
+## Licence
+
+Waypoint is under the [MIT licence](LICENSE). The bundled icon packs and fonts keep their own licences,
+listed in [assets/ICON-PACKS-LICENSES.md](assets/ICON-PACKS-LICENSES.md).

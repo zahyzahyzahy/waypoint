@@ -3,6 +3,7 @@ name = "waypoint"
 version = "0.2.1"
 edition = "2021"
 description = "A fast, keyboard-friendly file manager"
+license = "MIT"
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = [
