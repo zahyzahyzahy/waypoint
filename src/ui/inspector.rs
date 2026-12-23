@@ -12,6 +12,7 @@ use eframe::egui::{
 
 use super::files::draw_entry_icon;
 use super::{divider, gid, paint_centered_y, small_icon_button, text_galley, tip_for};
+use crate::animation::{self, Playback};
 use crate::app::{Action, ImageScale, Inspector, Panel, Shared};
 use crate::fsextra::{self, DirStats};
 use crate::fsops::{self, Entry, Kind};
@@ -53,6 +54,8 @@ pub struct PreviewState {
     pub page_step: i32,
     /// Play or pause was asked for from a command.
     pub toggle_play: bool,
+    /// Where an animated picture has got to, and whether a click has paused it.
+    playback: Playback,
     /// Where the JSON stops making sense has been brought into view once.
     error_shown: bool,
     /// Which reading of the file the rest is about (see [`Details::generation`]).
@@ -72,6 +75,7 @@ impl PreviewState {
             pages: self.pages,
             page_step: self.page_step,
             toggle_play: self.toggle_play,
+            playback: self.playback,
             ..PreviewState::default()
         };
     }
@@ -657,8 +661,43 @@ fn image_view(ui: &mut Ui, sh: &mut Shared, inspector: &mut Inspector, entry: &E
     };
     // The preview may be scaled down from the file; "actual size" means the file's own pixels.
     let real = details.dimensions.map_or(texture.size_vec2(), |(w, h)| vec2(w as f32, h as f32));
-    let shown = whole_if_zoomed(ui, sh, inspector, entry, area, real, texture, id);
+    // A moving picture is drawn from its own frames however far it's zoomed: the whole picture
+    // is a still one.
+    let shown = match moving_picture(ui, sh, inspector, entry, &response, id) {
+        Moving::Frame(frame) => frame,
+        Moving::Reading => texture,
+        Moving::Still => whole_if_zoomed(ui, sh, inspector, entry, area, real, texture, id),
+    };
     zoomable(ui, inspector, area, &response, &shown, real, &p);
+}
+
+enum Moving {
+    /// The frame to draw now.
+    Frame(egui::TextureHandle),
+    /// Not yet known whether it moves.
+    Reading,
+    Still,
+}
+
+/// The selected picture as it plays, if it moves. A click pauses it and another lets it go on.
+fn moving_picture(ui: &Ui, sh: &mut Shared, inspector: &mut Inspector, entry: &Entry, response: &egui::Response, id: u64) -> Moving {
+    // An inspector sliding shut asks for nothing.
+    if !sh.settings.play_animations || !inspector.open || !animation::may_animate(&entry.name.to_lowercase()) {
+        return Moving::Still;
+    }
+    // There's room for one inspector's. With two, the panel in use has it.
+    if sh.active_panel != id && !sh.loader.clip_free_for(&entry.path) {
+        return Moving::Still;
+    }
+    let Some(frames) = sh.loader.clip(&entry.path, PREVIEW_SIZE, entry.modified) else {
+        return if sh.loader.clip_pending(&entry.path, PREVIEW_SIZE) { Moving::Reading } else { Moving::Still };
+    };
+    if response.clicked() {
+        inspector.view.playback.toggle(ui.input(|i| i.time));
+    }
+    let delays: Vec<_> = frames.iter().map(|(_, delay)| *delay).collect();
+    let at = animation::showing(ui.ctx(), &mut inspector.view.playback, &delays, ui.is_rect_visible(response.rect));
+    Moving::Frame(frames[at].0.clone())
 }
 
 /// The whole picture, once the zoom would show more than the preview has and it has arrived, and

@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use image::{DynamicImage, ImageReader};
 
+use crate::animation::{self, Clip};
 use crate::highlight::{self, Lang, Span};
 use crate::media::MediaInfo;
 use crate::thumbstore::Store;
@@ -78,6 +79,7 @@ enum Loaded {
     Details(PathBuf, Stamp, Details),
     Page(PageKey, Option<(egui::ColorImage, Option<usize>)>),
     Full(FullKey, Option<egui::ColorImage>),
+    Clip(ImageKey, Option<Clip>),
 }
 
 /// Text with its colours, one list of spans per line.
@@ -154,6 +156,33 @@ struct FullSlot {
     asked: Instant,
 }
 
+/// Two clips are held at most: the inspector's and the hovered tile's. Which is which is told by
+/// the size asked for.
+fn clip_role(size: u32) -> usize {
+    usize::from(size == THUMBNAIL_SIZE)
+}
+
+/// What the thread that reads clips has been asked for, one of each role.
+#[derive(Default)]
+struct ClipRequests {
+    /// Held or on its way. A load stops once its clip is no longer here.
+    wanted: [Option<ImageKey>; 2],
+    /// Not started yet.
+    waiting: [bool; 2],
+}
+
+type ClipQueue = (Mutex<ClipRequests>, Condvar);
+
+/// A moving picture's frames. Like the whole picture, it takes none of the others' room.
+struct ClipSlot {
+    key: ImageKey,
+    /// Empty while it loads, and for a picture that doesn't move.
+    frames: Vec<(egui::TextureHandle, Duration)>,
+    done: bool,
+    /// The last frame it was asked for.
+    used: u64,
+}
+
 pub struct Loader {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     results: Receiver<Loaded>,
@@ -165,6 +194,11 @@ pub struct Loader {
     /// Read by a thread of its own, so only one is ever being read, and neither it nor the rest of
     /// the loading waits for the other.
     next_full: Arc<FullRequest>,
+    /// By [`clip_role`].
+    clips: [Option<ClipSlot>; 2],
+    /// Read by a thread of its own, so pointing at one GIF after another never has more than one
+    /// being read, and pictures aren't kept waiting behind them.
+    next_clips: Arc<ClipQueue>,
     details: Option<(PathBuf, Details)>,
     /// The item details were last asked for, and how it looked then.
     details_requested: Option<(PathBuf, Stamp)>,
@@ -178,11 +212,22 @@ pub struct Loader {
 
 impl Loader {
     pub fn new(ctx: egui::Context) -> Loader {
-        Loader::reading_whole_with(ctx, load_full)
+        Loader::reading_with(ctx, load_full, read_clip)
     }
 
     /// As [`Loader::new`], with the way a whole picture is read given, so tests can watch it.
+    #[cfg(test)]
     fn reading_whole_with(ctx: egui::Context, read_full: impl Fn(&Path, u32) -> Option<egui::ColorImage> + Send + Sync + 'static) -> Loader {
+        Loader::reading_with(ctx, read_full, read_clip)
+    }
+
+    /// As [`Loader::new`], with the ways whole pictures and clips are read given.
+    fn reading_with(
+        ctx: egui::Context,
+        read_full: impl Fn(&Path, u32) -> Option<egui::ColorImage> + Send + Sync + 'static,
+        read_clip: impl Fn(&Path, u32, &dyn Fn() -> bool) -> Option<Clip> + Send + 'static,
+    ) -> Loader {
+        let next_clips = Arc::new(ClipQueue::default());
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let wanted = Arc::new(Mutex::new(None));
         let keeping = Arc::new(Keeping::default());
@@ -200,6 +245,10 @@ impl Loader {
             std::thread::spawn(move || work(&queue, &tx, &ctx, &wanted, &keeping));
         }
         {
+            let (next_clips, tx, ctx) = (next_clips.clone(), tx.clone(), ctx.clone());
+            std::thread::spawn(move || work_clips(&next_clips, &tx, &ctx, read_clip));
+        }
+        {
             let (next_full, ctx) = (next_full.clone(), ctx.clone());
             std::thread::spawn(move || work_full(&next_full, &tx, &ctx, read_full));
         }
@@ -210,6 +259,8 @@ impl Loader {
             pages: HashMap::new(),
             full: None,
             next_full,
+            clips: [None, None],
+            next_clips,
             details: None,
             details_requested: None,
             wanted,
@@ -264,7 +315,7 @@ impl Loader {
     /// Whether any picture asked for is still to come, for the development script.
     #[cfg(debug_assertions)]
     pub fn busy(&self) -> bool {
-        self.textures.values().any(|(_, _, done)| !done) || self.full.as_ref().is_some_and(|slot| !slot.done)
+        self.textures.values().any(|(_, _, done)| !done) || self.full.as_ref().is_some_and(|slot| !slot.done) || self.clips.iter().flatten().any(|slot| !slot.done)
     }
 
     /// Takes in finished work. Called once per frame.
@@ -273,6 +324,11 @@ impl Loader {
         // Nothing showed it last frame: the inspector has been hidden, or something covers it.
         if self.full.as_ref().is_some_and(|slot| slot.used + 1 < self.frame) {
             self.drop_full();
+        }
+        for role in 0..self.clips.len() {
+            if self.clips[role].as_ref().is_some_and(|slot| slot.used + 1 < self.frame) {
+                self.drop_clip(role);
+            }
         }
         while let Ok(loaded) = self.results.try_recv() {
             match loaded {
@@ -306,6 +362,7 @@ impl Loader {
                     self.pages.insert(key, (Some(page), self.frame));
                 }
                 Loaded::Full(key, image) => self.take_full(ctx, key, image),
+                Loaded::Clip(key, clip) => self.take_clip(ctx, key, clip),
             }
         }
         if self.textures.len() > MAX_TEXTURES {
@@ -338,6 +395,58 @@ impl Loader {
             if slot.texture.is_some() {
                 crate::timings::note_sharp(slot.asked.elapsed());
             }
+        }
+    }
+
+    /// Hands a clip's frames to the renderer, if it's still one of those wanted.
+    fn take_clip(&mut self, ctx: &egui::Context, key: ImageKey, clip: Option<Clip>) {
+        let Some(slot) = self.clips[clip_role(key.1)].as_mut().filter(|slot| !slot.done && slot.key == key) else { return };
+        slot.done = true;
+        let Some(clip) = clip else { return };
+        let name = key.0.to_string_lossy();
+        slot.frames = clip
+            .frames
+            .into_iter()
+            .zip(clip.delays)
+            .enumerate()
+            .map(|(at, (frame, delay))| (ctx.load_texture(format!("{name}@{at}"), frame, egui::TextureOptions::LINEAR), delay))
+            .collect();
+    }
+
+    /// A moving picture's frames and how long each shows, scaled to fit `size`, or `None` while
+    /// they load or if it doesn't move. Asked for each frame it's shown: one not asked for is let
+    /// go. There's one for thumbnails and one for any other size.
+    pub fn clip(&mut self, path: &Path, size: u32, modified: Option<SystemTime>) -> Option<&[(egui::TextureHandle, Duration)]> {
+        let role = clip_role(size);
+        let key = (path.to_path_buf(), size, modified);
+        if self.clips[role].as_ref().is_none_or(|slot| slot.key != key) {
+            self.clips[role] = Some(ClipSlot { key: key.clone(), frames: Vec::new(), done: false, used: self.frame });
+            if let Ok(mut next) = self.next_clips.0.lock() {
+                next.wanted[role] = Some(key);
+                next.waiting[role] = true;
+                self.next_clips.1.notify_one();
+            }
+        }
+        let slot = self.clips[role].as_mut()?;
+        slot.used = self.frame;
+        (!slot.frames.is_empty()).then_some(slot.frames.as_slice())
+    }
+
+    /// Whether this file's clip is still being read, so it isn't yet known whether it moves.
+    pub fn clip_pending(&self, path: &Path, size: u32) -> bool {
+        self.clips[clip_role(size)].as_ref().is_some_and(|slot| slot.key.0 == path && !slot.done)
+    }
+
+    /// Whether the inspector's clip could be taken for this file without taking it from another.
+    pub fn clip_free_for(&self, path: &Path) -> bool {
+        self.clips[clip_role(PREVIEW_SIZE)].as_ref().is_none_or(|slot| slot.key.0 == path)
+    }
+
+    fn drop_clip(&mut self, role: usize) {
+        self.clips[role] = None;
+        if let Ok(mut next) = self.next_clips.0.lock() {
+            next.wanted[role] = None;
+            next.waiting[role] = false;
         }
     }
 
@@ -522,6 +631,48 @@ fn work_full(next: &FullRequest, tx: &Sender<Loaded>, ctx: &egui::Context, read:
             }
         }
         if tx.send(Loaded::Full(key, image)).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn read_clip(path: &Path, size: u32, wanted: &dyn Fn() -> bool) -> Option<Clip> {
+    animation::load_while(&readable(path), size, wanted)
+}
+
+/// Reads clips, one at a time, the inspector's first.
+fn work_clips(next: &ClipQueue, tx: &Sender<Loaded>, ctx: &egui::Context, read: impl Fn(&Path, u32, &dyn Fn() -> bool) -> Option<Clip>) {
+    let (lock, wake) = next;
+    loop {
+        let (role, key) = {
+            let Ok(mut next) = lock.lock() else { return };
+            loop {
+                if let Some(role) = next.waiting.iter().position(|waiting| *waiting) {
+                    next.waiting[role] = false;
+                    if let Some(key) = next.wanted[role].clone() {
+                        break (role, key);
+                    }
+                }
+                let Ok(woken) = wake.wait(next) else { return };
+                next = woken;
+            }
+        };
+        let abandoned = std::cell::Cell::new(false);
+        let clip = read(&key.0, key.1, &|| {
+            let wanted = lock.lock().is_ok_and(|next| next.wanted[role].as_ref() == Some(&key));
+            abandoned.set(abandoned.get() || !wanted);
+            wanted
+        });
+        {
+            let Ok(mut next) = lock.lock() else { return };
+            // One given up part way, then asked for again, is still waiting and is read afresh.
+            if abandoned.get() || next.wanted[role].as_ref() != Some(&key) {
+                continue;
+            }
+            next.waiting[role] = false;
+        }
+        if tx.send(Loaded::Clip(key, clip)).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -1124,6 +1275,91 @@ mod tests {
         assert_eq!(most.load(Ordering::SeqCst), 1);
         // The ones asked for in between were never read.
         assert_eq!(*read.lock().unwrap(), [PathBuf::from("a"), PathBuf::from("e")]);
+    }
+
+    /// Asks for a clip as the window does, each frame, until it's there or there's none. How
+    /// many frames it has. Those in `also` are still on screen, so are asked for too.
+    fn moving(loader: &mut Loader, ctx: &egui::Context, path: &Path, size: u32, also: &[(&Path, u32)]) -> usize {
+        let started = Instant::now();
+        loop {
+            loader.poll(ctx);
+            for (path, size) in also {
+                loader.clip(path, *size, None);
+            }
+            let frames = loader.clip(path, size, None).map_or(0, <[_]>::len);
+            if frames > 0 || !loader.clip_pending(path, size) {
+                return frames;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the clip never came");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn only_the_inspectors_clip_and_the_hovered_tiles_are_held() {
+        let dir = crate::decode::tests::sandbox("loader-clips");
+        let gif = |name: &str, frames: u8| crate::animation::tests::write_gif(&dir.join(name), frames, 50);
+        let (a, b, c, still) = (gif("a.gif", 3), gif("b.gif", 4), gif("c.gif", 5), gif("s.gif", 1));
+        let ctx = egui::Context::default();
+        let mut loader = Loader::new(ctx.clone());
+        let none = held(&ctx);
+        let inspected = [(a.as_path(), PREVIEW_SIZE)];
+        assert_eq!(moving(&mut loader, &ctx, &a, PREVIEW_SIZE, &[]), 3);
+        assert_eq!(moving(&mut loader, &ctx, &b, THUMBNAIL_SIZE, &inspected), 4);
+        assert_eq!(held(&ctx), none + 7);
+        // Another tile takes the last one's place, never the inspector's.
+        assert_eq!(moving(&mut loader, &ctx, &c, THUMBNAIL_SIZE, &inspected), 5);
+        assert_eq!(held(&ctx), none + 8);
+        assert!(loader.textures.is_empty(), "clips take none of the pictures' room");
+        assert!(loader.clip_free_for(&a) && !loader.clip_free_for(&b));
+        // What nobody shows goes.
+        loader.poll(&ctx);
+        loader.poll(&ctx);
+        assert_eq!(held(&ctx), none);
+        // A still one is tried once and then left alone.
+        assert_eq!(moving(&mut loader, &ctx, &still, PREVIEW_SIZE, &[]), 0);
+        loader.poll(&ctx);
+        assert!(loader.clip(&still, PREVIEW_SIZE, None).is_none() && !loader.clip_pending(&still, PREVIEW_SIZE));
+        assert!(!loader.next_clips.0.lock().unwrap().waiting.contains(&true));
+    }
+
+    /// Pointing at one GIF after another, faster than they can be read. One is read at a time,
+    /// those passed over are never read, and one no longer wanted is told to stop and is never
+    /// given to the renderer.
+    #[test]
+    fn one_clip_is_read_at_a_time_and_only_the_one_still_wanted_is_shown() {
+        use std::sync::atomic::AtomicUsize;
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (release, held_back) = std::sync::mpsc::channel::<()>();
+        let held_back = Mutex::new(held_back);
+        let ctx = egui::Context::default();
+        let (now, peak, names) = (running.clone(), most.clone(), read.clone());
+        let mut loader = Loader::reading_with(ctx.clone(), load_full, move |path, _, wanted| {
+            peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // Each waits until the test lets it go.
+            held_back.lock().map(|go| go.recv_timeout(std::time::Duration::from_secs(20))).ok();
+            names.lock().unwrap().push((path.to_path_buf(), wanted()));
+            now.fetch_sub(1, Ordering::SeqCst);
+            // Frames come back even when unwanted, so that it's the loader that drops them.
+            let frames = if path == Path::new("e") { 3 } else { 2 };
+            let frame = egui::ColorImage::filled([1, 1], egui::Color32::RED);
+            Some(crate::animation::Clip { frames: vec![frame; frames], delays: vec![std::time::Duration::from_millis(100); frames] })
+        });
+        let none = held(&ctx);
+        for name in ["a", "b", "c", "d", "e"] {
+            loader.poll(&ctx);
+            assert!(loader.clip(Path::new(name), THUMBNAIL_SIZE, None).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        for _ in 0..5 {
+            release.send(()).unwrap();
+        }
+        assert_eq!(moving(&mut loader, &ctx, Path::new("e"), THUMBNAIL_SIZE, &[]), 3);
+        assert_eq!(held(&ctx), none + 3);
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        assert_eq!(*read.lock().unwrap(), [(PathBuf::from("a"), false), (PathBuf::from("e"), true)]);
     }
 
     #[test]

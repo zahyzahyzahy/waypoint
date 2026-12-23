@@ -626,6 +626,7 @@ fn files_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsState, fx
     }
     kept_thumbnails(app, ui, cx, state);
     let s = &mut app.sh.settings;
+    cx.toggle(ui, "Play animated pictures", "GIFs and animated WebPs move in the inspector, and under the pointer in icon views.", &mut s.play_animations);
     if cfg!(target_os = "macos") {
         cx.toggle(ui, "System icons", "The Mac's own icons for apps and files.", &mut s.system_icons);
     }

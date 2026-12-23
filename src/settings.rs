@@ -121,6 +121,8 @@ pub struct Settings {
     pub thumbnail_limit_mb: u32,
     /// Whether it's been said once that thumbnails are kept, and where.
     pub thumbnails_notice_shown: bool,
+    /// Animated GIFs and WebPs move in the inspector and under the pointer.
+    pub play_animations: bool,
     pub store_recents: StoreRecents,
     pub highlight_recents: bool,
     pub sort_recents: bool,
@@ -316,6 +318,7 @@ impl Default for Settings {
             keep_thumbnails: true,
             thumbnail_limit_mb: 500,
             thumbnails_notice_shown: false,
+            play_animations: true,
             store_recents: StoreRecents::Always,
             highlight_recents: false,
             sort_recents: false,
@@ -520,6 +523,14 @@ mod tests {
         assert_eq!(back.default_view.unwrap().content_zoom, 0.5);
         assert!(back.folder_views[&PathBuf::from("/d")].subfolders);
         assert_eq!(back.keys["Rename"], ["F9"]);
+    }
+
+    #[test]
+    fn animated_pictures_play_unless_switched_off() {
+        let old: Settings = ron::from_str("(thumbnails: false)").unwrap();
+        assert!(old.play_animations && Settings::default().play_animations);
+        let off: Settings = ron::from_str("(play_animations: false)").unwrap();
+        assert!(!off.play_animations);
     }
 
     #[test]

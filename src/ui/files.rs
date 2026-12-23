@@ -16,6 +16,7 @@ use crate::app::{Action, Request, Shared};
 use crate::fsextra;
 use crate::fsops::{self, Entry, Kind};
 use crate::pane::{Pane, RowKind, ViewMode};
+use crate::animation::{self, Playback};
 use crate::preview::THUMBNAIL_SIZE;
 use crate::theme::{draw_icon, Icon, Palette};
 use crate::view::{self, Column, ColumnKind};
@@ -801,6 +802,21 @@ fn thumbnails_allowed(sh: &Shared, entry: &Entry) -> bool {
     sh.settings.thumbnails_network || fsextra::disk_class(&entry.path) != fsextra::DiskClass::Network
 }
 
+/// The frame to draw on the tile under the pointer, if its picture moves.
+fn playing_tile(ui: &Ui, response: &Response, entry: &Entry, sh: &mut Shared) -> Option<egui::TextureHandle> {
+    if !sh.settings.play_animations || !animation::may_animate(&entry.name.to_lowercase()) {
+        return None;
+    }
+    let frames = sh.loader.clip(&entry.path, THUMBNAIL_SIZE, entry.modified)?;
+    // Only one tile is under the pointer, so one place remembers where it has got to.
+    let place = egui::Id::unique("tile-clip");
+    let mut playback = ui.data(|data| data.get_temp::<(egui::Id, Playback)>(place)).filter(|(tile, _)| *tile == response.id).map_or_else(Playback::default, |(_, playback)| playback);
+    let delays: Vec<_> = frames.iter().map(|(_, delay)| *delay).collect();
+    let at = animation::showing(ui.ctx(), &mut playback, &delays, ui.is_rect_visible(response.rect));
+    ui.data_mut(|data| data.insert_temp(place, (response.id, playback)));
+    Some(frames[at].0.clone())
+}
+
 fn draw_cell(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx: &ItemCx, sh: &mut Shared) {
     let p = sh.palette;
     // In the new styles a tile rises a little toward the pointer, on a soft shadow.
@@ -822,9 +838,11 @@ fn draw_cell(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx: &I
     let picture_area = Rect::from_min_max(cell.min + vec2(6.0, 6.0), cell.max - vec2(6.0, name_room + 2.0));
     let side = picture_area.width().min(picture_area.height());
     let picture = Rect::from_center_size(picture_area.center(), vec2(side, side));
-    let texture = (sh.settings.thumbnails && (entry.kind == Kind::Image || entry.is_pdf()) && entry.is_file && thumbnails_allowed(sh, entry))
-        .then(|| sh.loader.image(&entry.path, THUMBNAIL_SIZE, entry.modified))
-        .flatten();
+    let pictured = sh.settings.thumbnails && (entry.kind == Kind::Image || entry.is_pdf()) && entry.is_file && thumbnails_allowed(sh, entry);
+    let mut texture = pictured.then(|| sh.loader.image(&entry.path, THUMBNAIL_SIZE, entry.modified)).flatten();
+    if pictured && response.contains_pointer() {
+        texture = playing_tile(ui, response, entry, sh).or(texture);
+    }
     if let Some(texture) = texture {
         paint_fitted(ui, picture, &texture);
     } else if !paint_system_icon(ui, picture.shrink(side * 0.08), entry, sh, cx.dimmed, GRID_ICON_PIXELS) {
