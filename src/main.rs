@@ -58,6 +58,7 @@ use std::time::Duration;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    timings::mark_launch();
     // Started by ssh to fetch a password for a remote connection: do only that.
     if let Some(variable) = std::env::var_os(remote::ASKPASS_VARIABLE) {
         std::process::exit(remote::answer_askpass(&variable.to_string_lossy()));

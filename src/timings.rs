@@ -13,6 +13,18 @@ static ON: AtomicBool = AtomicBool::new(false);
 static DECODE: AtomicU64 = AtomicU64::new(0);
 static HANDOVER: AtomicU64 = AtomicU64::new(0);
 
+static LAUNCHED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Notes when Waypoint started. Called first thing; later calls change nothing.
+pub fn mark_launch() {
+    let _ = LAUNCHED.set(Instant::now());
+}
+
+/// How long Waypoint has been running, once [`mark_launch`] has been called.
+pub fn since_launch() -> Option<Duration> {
+    LAUNCHED.get().map(Instant::elapsed)
+}
+
 /// Whether the overlay is showing. Read by the thumbnail threads, which time nothing otherwise.
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
@@ -168,6 +180,14 @@ mod tests {
         assert_eq!(last_decode(), Some(Duration::from_millis(7)));
         set_on(false);
         assert_eq!(last_decode(), None);
+    }
+
+    #[test]
+    fn time_since_launch_is_known_once_marked() {
+        mark_launch();
+        let first = since_launch().expect("marked");
+        mark_launch(); // a second mark changes nothing
+        assert!(since_launch().expect("marked") >= first);
     }
 
     #[test]

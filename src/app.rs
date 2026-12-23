@@ -594,6 +594,8 @@ pub(crate) struct ScreenshotRun {
     state: Arc<AtomicU8>,
     started: Instant,
     first_frame: Option<Duration>,
+    /// From Waypoint starting to its first frame being built, the renderer's start included.
+    launch_to_first: Option<Duration>,
     busy: Duration,
 }
 
@@ -819,6 +821,7 @@ impl App {
                 state: Arc::new(AtomicU8::new(0)),
                 started: Instant::now(),
                 first_frame: None,
+                launch_to_first: None,
                 busy: Duration::ZERO,
             }),
             #[cfg(debug_assertions)]
@@ -1105,6 +1108,9 @@ impl App {
         run.frame += 1;
         run.busy += frame_started.elapsed();
         run.first_frame.get_or_insert_with(|| run.started.elapsed());
+        if run.launch_to_first.is_none() {
+            run.launch_to_first = crate::timings::since_launch();
+        }
         ctx.request_repaint();
         #[cfg(debug_assertions)]
         let script_due = run.frame == 10;
@@ -1125,7 +1131,8 @@ impl App {
             2 | 3 => {
                 if let Some(path) = std::env::var_os("WAYPOINT_TIMINGS") {
                     let report = format!(
-                        "first frame: {:.1} ms\nfolder read: {:.1} ms ({} items)\naverage ui time: {:.3} ms over {} frames\n",
+                        "launch to first frame: {:.1} ms\nfirst frame: {:.1} ms\nfolder read: {:.1} ms ({} items)\naverage ui time: {:.3} ms over {} frames\n",
+                        run.launch_to_first.unwrap_or_default().as_secs_f64() * 1000.0,
                         run.first_frame.unwrap_or_default().as_secs_f64() * 1000.0,
                         list_took.as_secs_f64() * 1000.0,
                         items,
