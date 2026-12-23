@@ -563,21 +563,18 @@ fn load_details(path: &Path, still_wanted: &dyn Fn() -> bool) -> Details {
         let info = if complete { ours } else { merge_media(ours, crate::system::media_properties(path).unwrap_or_default()) };
         return Details { media: Some(Arc::new(info)), ..Details::default() };
     }
-    let dimensions = ImageReader::open(path)
-        .ok()
-        .and_then(|r| r.with_guessed_format().ok())
-        .filter(|r| r.format().is_some())
-        .and_then(|r| r.into_dimensions().ok())
-        // Only for what's shown as a picture: the system also finds a size in PDFs and drawings.
-        .or_else(|| {
-            let lower = name.to_ascii_lowercase();
-            let is_picture = crate::fsops::kind_of(&lower, false) == crate::fsops::Kind::Image && !lower.ends_with(".svg");
-            is_picture.then(|| crate::decode::real_size(path)).flatten()
-        });
+    let lower = name.to_ascii_lowercase();
+    // Only for what's shown as a picture: the system also finds a size in PDFs and drawings.
+    let is_picture = crate::fsops::kind_of(&lower, false) == crate::fsops::Kind::Image && !lower.ends_with(".svg");
+    // The upright size comes first, as the picture is drawn upright and in this shape.
+    let dimensions = is_picture.then(|| crate::decode::real_size(path)).flatten().or_else(|| {
+        let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        reader.format()?;
+        reader.into_dimensions().ok()
+    });
     if dimensions.is_some() {
         return Details { dimensions, ..Details::default() };
     }
-    let lower = name.to_ascii_lowercase();
     let is_table = [".csv", ".tsv", ".tab"].iter().any(|ending| lower.ends_with(ending));
     let (text, text_cut) = read_text_start(path);
     if !still_wanted() {
@@ -678,12 +675,21 @@ mod tests {
         assert_eq!(text_from_bytes(b""), None);
     }
 
+    /// The inspector draws the picture, which is upright, to the shape its details give.
+    #[test]
+    fn details_give_a_sideways_photo_its_upright_size() {
+        let dir = crate::decode::tests::sandbox("details-turned");
+        let path = crate::decode::tests::turned_jpeg(&dir, 400, 200, 6);
+        assert_eq!(load_details(&path, &|| true).dimensions, Some((200, 400)));
+        let shown = load_image(&path, PREVIEW_SIZE).unwrap();
+        assert_eq!(shown.size, [200, 400]);
+    }
+
     /// The `image` crate can't read a TIFF as it's built here, so its size comes from the system.
     #[cfg(target_os = "macos")]
     #[test]
     fn details_give_the_size_of_what_only_the_system_reads() {
-        let dir = std::env::temp_dir().join(format!("waypoint-details-size-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::decode::tests::sandbox("details-size");
         let (png, tiff) = (dir.join("p.png"), dir.join("p.tiff"));
         image::RgbaImage::from_pixel(64, 48, image::Rgba([200, 30, 30, 255])).save(&png).unwrap();
         let made = std::process::Command::new("/usr/bin/sips").args(["-s", "format", "tiff"]).arg(&png).arg("--out").arg(&tiff).output().unwrap();
@@ -694,7 +700,6 @@ mod tests {
         fs::write(&text, "just words").unwrap();
         let details = load_details(&text, &|| true);
         assert!(details.dimensions.is_none() && details.text.is_some());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

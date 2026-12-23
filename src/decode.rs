@@ -1,7 +1,8 @@
 //! The one way pictures are read: the system's own decoder first, which is quicker, reads what
 //! phones and cameras make and puts colours right, and the `image` crate wherever that can't.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
@@ -43,7 +44,66 @@ pub fn decode(path: &Path, longest_side: Option<u32>) -> Option<Picture> {
     if !meta.is_file() || meta.len() > MAX_IMAGE_FILE {
         return None;
     }
-    system::system_decode(path, longest_side).or_else(|| crate_decode(path, longest_side))
+    let by_system = if looks_whole(path) { system::system_decode(path, longest_side) } else { None };
+    // A damaged HEIC or AVIF comes back with nothing drawn at all, and no word that it failed.
+    by_system.filter(|picture| picture.image.pixels().any(|pixel| pixel[3] != 0)).or_else(|| crate_decode(path, longest_side))
+}
+
+/// Whether a file is safe to give the system's decoder. The Mac's makes a black picture of a PNG
+/// or BMP that's cut off or damaged, as if it were fine, where the `image` crate says it can't be
+/// read. So those are checked first, and left to the crate if anything is wrong. Other kinds
+/// either fail as they should or are told by what comes back.
+fn looks_whole(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else { return false };
+    let length = file.metadata().map_or(0, |meta| meta.len());
+    let mut file = BufReader::with_capacity(64 * 1024, file);
+    let Ok(start) = file.fill_buf() else { return false };
+    if start.starts_with(PNG_START) {
+        file.consume(PNG_START.len());
+        return png_is_whole(file).unwrap_or(false);
+    }
+    match start {
+        // A BMP says how long it is right after its first two letters.
+        [b'B', b'M', a, b, c, d, ..] => u64::from(u32::from_le_bytes([*a, *b, *c, *d])) <= length,
+        _ => true,
+    }
+}
+
+const PNG_START: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Reads a PNG's blocks through to its last, checking the sums of those the picture needs.
+fn png_is_whole(mut file: BufReader<File>) -> std::io::Result<bool> {
+    loop {
+        let mut head = [0; 8];
+        file.read_exact(&mut head)?;
+        let [a, b, c, d, kind @ ..] = head;
+        let mut left = u32::from_be_bytes([a, b, c, d]);
+        // A small first letter marks a block the picture can be shown without.
+        if kind[0].is_ascii_lowercase() {
+            file.seek_relative(i64::from(left) + 4)?;
+            continue;
+        }
+        let mut sum = crc32fast::Hasher::new();
+        sum.update(&kind);
+        while left > 0 {
+            let bytes = file.fill_buf()?;
+            let taken = bytes.len().min(left as usize);
+            if taken == 0 {
+                return Ok(false);
+            }
+            sum.update(&bytes[..taken]);
+            file.consume(taken);
+            left -= taken as u32;
+        }
+        let mut expected = [0; 4];
+        file.read_exact(&mut expected)?;
+        if sum.finalize() != u32::from_be_bytes(expected) {
+            return Ok(false);
+        }
+        if &kind == b"IEND" {
+            return Ok(true);
+        }
+    }
 }
 
 /// A picture's size in pixels, the right way up, from what the file says about itself.
@@ -101,20 +161,36 @@ fn crate_decode(path: &Path, longest_side: Option<u32>) -> Option<Picture> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn sandbox(name: &str) -> PathBuf {
+    /// A folder of its own for a test, removed when the test is done with it.
+    pub(crate) struct Sandbox(PathBuf);
+
+    impl std::ops::Deref for Sandbox {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn sandbox(name: &str) -> Sandbox {
         let dir = std::env::temp_dir().join(format!("waypoint-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        Sandbox(dir)
     }
 
     /// A JPEG that is red on its left half and blue on its right, with an EXIF block that holds
     /// nothing but which way up it goes.
-    fn turned_jpeg(dir: &Path, width: u32, height: u32, orientation: u8) -> PathBuf {
+    pub(crate) fn turned_jpeg(dir: &Path, width: u32, height: u32, orientation: u8) -> PathBuf {
         let picture = image::RgbImage::from_fn(width, height, |x, _| if x < width / 2 { image::Rgb([220, 20, 20]) } else { image::Rgb([20, 20, 220]) });
         let mut plain = std::io::Cursor::new(Vec::new());
         picture.write_to(&mut plain, image::ImageFormat::Jpeg).unwrap();
@@ -157,7 +233,8 @@ mod tests {
     #[test]
     fn a_turned_photo_comes_back_upright() {
         // A 40×20 JPEG whose EXIF orientation is 6 (turn right to view).
-        let path = turned_jpeg(&sandbox("decode-turned"), 40, 20, 6);
+        let dir = sandbox("decode-turned");
+        let path = turned_jpeg(&dir, 40, 20, 6);
         let picture = decode(&path, None).unwrap();
         assert_eq!(picture.real, (20, 40));
         assert_eq!((picture.image.width(), picture.image.height()), (20, 40));
@@ -207,7 +284,8 @@ mod tests {
     /// Asked for whole, a picture still has no side over 8,192 pixels, whoever decodes it.
     #[test]
     fn a_whole_picture_has_a_largest_size() {
-        let path = sandbox("decode-long").join("long.png");
+        let dir = sandbox("decode-long");
+        let path = dir.join("long.png");
         image::RgbaImage::from_pixel(9000, 100, image::Rgba([10, 20, 200, 255])).save(&path).unwrap();
         for picture in [decode(&path, None), crate_decode(&path, None)] {
             let picture = picture.unwrap();
@@ -227,9 +305,94 @@ mod tests {
         assert_eq!(real_size(&path), None);
     }
 
+    /// A picture with something different in every part of it, so it doesn't pack down to nothing.
+    fn speckled(width: u32, height: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(width, height, |x, y| {
+            let n = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(1_597_334_677)).wrapping_mul(3_266_489_917);
+            image::Rgb([100 + (n >> 25) as u8, 100 + ((n >> 17) & 127) as u8, 100 + ((n >> 9) & 127) as u8])
+        })
+    }
+
+    /// The ways a file ends up damaged: cut off, cut off but at its full length, as some copies
+    /// leave it, and changed in the middle.
+    fn damaged(whole: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let half = whole.len() / 2;
+        let mut emptied = whole.to_vec();
+        emptied[half..].fill(0);
+        let mut changed = whole.to_vec();
+        changed[half..half + 20].iter_mut().for_each(|byte| *byte ^= 0x5A);
+        vec![("start only", whole[..700].to_vec()), ("half", whole[..half].to_vec()), ("half empty", emptied), ("changed", changed)]
+    }
+
+    /// The Mac's decoder makes a black or see-through picture of a damaged PNG and says all is well.
+    #[test]
+    fn a_damaged_png_gives_nothing() {
+        let dir = sandbox("decode-damaged-png");
+        let path = dir.join("p.png");
+        speckled(1200, 800).save(&path).unwrap();
+        for longest in [Some(192), None] {
+            assert!(decode(&path, longest).is_some(), "whole {longest:?}");
+        }
+        for (how, bytes) in damaged(&std::fs::read(&path).unwrap()) {
+            std::fs::write(&path, bytes).unwrap();
+            for longest in [Some(192), None] {
+                assert!(decode(&path, longest).is_none(), "{how} {longest:?}");
+            }
+        }
+    }
+
+    /// A BMP has nothing in it to tell a changed middle by, but it does say how long it is.
+    #[test]
+    fn a_cut_off_picture_of_another_kind_gives_nothing() {
+        let dir = sandbox("decode-cut");
+        for ending in ["bmp", "gif", "webp"] {
+            let path = dir.join(format!("p.{ending}"));
+            speckled(300, 200).save(&path).unwrap();
+            let whole = std::fs::read(&path).unwrap();
+            for longest in [Some(192), None] {
+                assert!(decode(&path, longest).is_some(), "whole {ending} {longest:?}");
+            }
+            for length in [700, whole.len() / 2, whole.len() * 9 / 10] {
+                std::fs::write(&path, &whole[..length]).unwrap();
+                for longest in [Some(192), None] {
+                    assert!(decode(&path, longest).is_none(), "{ending} cut to {length} {longest:?}");
+                }
+            }
+        }
+    }
+
+    /// Seeing nothing in a picture is taken as a failure only if the fallback can't read it either.
+    #[test]
+    fn a_picture_with_nothing_in_it_is_still_a_picture() {
+        let dir = sandbox("decode-clear");
+        let path = dir.join("clear.png");
+        image::RgbaImage::new(300, 200).save(&path).unwrap();
+        for longest in [Some(192), None] {
+            assert_eq!(decode(&path, longest).unwrap().real, (300, 200));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_damaged_heic_gives_nothing() {
+        let dir = sandbox("decode-damaged-heic");
+        let (png, heic) = (dir.join("p.png"), dir.join("p.heic"));
+        speckled(1200, 800).save(&png).unwrap();
+        let made = std::process::Command::new("/usr/bin/sips").args(["-s", "format", "heic"]).arg(&png).arg("--out").arg(&heic).output().unwrap();
+        assert!(made.status.success(), "sips could not make a HEIC");
+        assert!(decode(&heic, Some(192)).is_some());
+        for (how, bytes) in damaged(&std::fs::read(&heic).unwrap()) {
+            std::fs::write(&heic, bytes).unwrap();
+            for longest in [Some(192), None] {
+                assert!(decode(&heic, longest).is_none(), "{how} {longest:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_file_over_the_limit_is_left_alone() {
-        let path = sandbox("decode-heavy").join("heavy.png");
+        let dir = sandbox("decode-heavy");
+        let path = dir.join("heavy.png");
         image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
         assert!(decode(&path, Some(192)).is_some());
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_IMAGE_FILE + 1).unwrap();
