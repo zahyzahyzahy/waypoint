@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufWriter, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, PoisonError};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -102,8 +101,16 @@ fn copy_of(path: &Path, spec: &ResizeSpec) -> String {
     format!("{stem} ({label}).{extension}")
 }
 
+/// Stands in for a bug in a decoder or an encoder, which no real file can be relied on to set off.
+#[cfg(test)]
+fn planted_fault(path: &Path, stem: &str) {
+    assert!(path.file_stem().is_none_or(|name| !name.to_string_lossy().starts_with(stem)), "planted: {stem}");
+}
+
 /// Reads a picture and shrinks it, and says what to save it as. Nothing is written yet.
 fn shrink(path: &Path, spec: &ResizeSpec) -> Result<Option<(DynamicImage, ImageFormat)>, String> {
+    #[cfg(test)]
+    planted_fault(path, "panic-reading");
     let (picture, real, format) = match format_of(path) {
         Some(format) => {
             let picture = read_as_is(path)?;
@@ -129,6 +136,15 @@ fn read_as_is(path: &Path) -> Result<DynamicImage, String> {
     Ok(picture)
 }
 
+/// The picture as it looks on white paper: what JPEG, which has no see-through parts, is given.
+fn on_white(picture: &image::RgbaImage) -> image::RgbImage {
+    image::RgbImage::from_fn(picture.width(), picture.height(), |x, y| {
+        let [red, green, blue, alpha] = picture.get_pixel(x, y).0;
+        let blend = |colour: u8| ((u32::from(colour) * u32::from(alpha) + 255 * u32::from(255 - alpha) + 127) / 255) as u8;
+        image::Rgb([blend(red), blend(green), blend(blue)])
+    })
+}
+
 /// Reads any other format, with the size it has in its file.
 fn read_through_the_system(path: &Path) -> Result<(DynamicImage, (u32, u32)), String> {
     // `decode` only says that it failed; a file that's gone or locked is better told apart. Only a
@@ -138,18 +154,37 @@ fn read_through_the_system(path: &Path) -> Result<(DynamicImage, (u32, u32)), St
         fs::File::open(path).map_err(describe)?;
     }
     let picture = crate::decode::decode(path, None).ok_or("This picture couldn't be read.")?;
-    Ok((DynamicImage::ImageRgba8(picture.image), picture.real))
+    // Flattened before it's shrunk, so the colour hidden in see-through pixels can't darken edges.
+    Ok((DynamicImage::ImageRgb8(on_white(&picture.image)), picture.real))
+}
+
+/// A copy's file while it's being made.
+struct Claim {
+    // Before the guard, so it's closed by the time the guard removes it.
+    file: fs::File,
+    unfinished: Unfinished,
+}
+
+/// Removes the file when dropped, however the making of it ends, unless it was finished.
+struct Unfinished(Option<PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Makes the copy's file, empty, under a name nothing else has. It's taken and made in one step, so
 /// two copies can't be given the same one.
-fn claim(path: &Path, spec: &ResizeSpec) -> Result<(PathBuf, fs::File), String> {
+fn claim(path: &Path, spec: &ResizeSpec) -> Result<Claim, String> {
     let folder = path.parent().ok_or("This can't be resized.")?;
     let name = copy_of(path, spec);
     loop {
         let target = crate::fsops::unique_path(folder, std::ffi::OsStr::new(&name));
         match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
-            Ok(file) => return Ok((target, file)),
+            Ok(file) => return Ok(Claim { file, unfinished: Unfinished(Some(target)) }),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(crate::fsops::describe_error(&error)),
         }
@@ -157,12 +192,22 @@ fn claim(path: &Path, spec: &ResizeSpec) -> Result<(PathBuf, fs::File), String> 
 }
 
 /// Puts the picture into the file made for it, which is removed again if that fails.
-fn fill((target, file): (PathBuf, fs::File), picture: &DynamicImage, format: ImageFormat, quality: u8) -> Result<PathBuf, String> {
-    if let Err(message) = save(picture, file, format, quality) {
-        let _ = fs::remove_file(&target);
-        return Err(message);
+fn fill(claim: Claim, picture: &DynamicImage, format: ImageFormat, quality: u8) -> Result<PathBuf, String> {
+    let Claim { file, mut unfinished } = claim;
+    // Part of the file is written first, as an encoder that gave up half way would have.
+    #[cfg(test)]
+    {
+        std::io::Write::write_all(&mut &file, b"half").unwrap();
+        planted_fault(unfinished.0.as_deref().unwrap(), "panic-writing");
+        std::io::Seek::rewind(&mut &file).unwrap();
     }
-    Ok(target)
+    save(picture, file, format, quality)?;
+    Ok(unfinished.0.take().expect("a claimed file has a name"))
+}
+
+/// Runs one step of one picture's work. A bug that panics there fails that picture and no other.
+fn contained<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).unwrap_or_else(|_| Err("This picture couldn't be read.".to_owned()))
 }
 
 /// Makes `Name (Small).jpg` next to the original. Returns nothing if the picture was already small
@@ -210,33 +255,110 @@ fn namesakes(sources: &[PathBuf], spec: &ResizeSpec) -> Vec<Option<usize>> {
     sources.iter().enumerate().map(|(at, path)| last.insert((path.parent(), copy_of(path, spec).to_lowercase()), at)).collect()
 }
 
+/// The most pixels the pictures being resized at once may have between them, to bound the memory
+/// they take.
+const PIXELS_AT_ONCE: u64 = 100_000_000;
+
+/// The room there is for pictures under way, counted in their pixels.
+struct Room {
+    limit: u64,
+    taken: Mutex<Vec<u64>>,
+    freed: Condvar,
+    /// The sizes under way each time one more was let in.
+    #[cfg(test)]
+    seen: Mutex<Vec<Vec<u64>>>,
+}
+
+impl Room {
+    fn new(limit: u64) -> Self {
+        Room {
+            limit,
+            taken: Mutex::default(),
+            freed: Condvar::new(),
+            #[cfg(test)]
+            seen: Mutex::default(),
+        }
+    }
+
+    /// The pixels a picture counts as, from what its file says about itself. One that can't say
+    /// counts as all there is room for.
+    fn pixels_of(&self, path: &Path) -> u64 {
+        let size = contained(|| Ok(crate::decode::real_size(path))).ok().flatten();
+        size.map_or(self.limit, |(width, height)| u64::from(width) * u64::from(height))
+    }
+
+    /// Waits until there's room, and takes it. A picture larger than all the room there is waits to
+    /// have it to itself.
+    fn take(&self, pixels: u64) -> Place<'_> {
+        let counted = |pixels: &u64| (*pixels).min(self.limit);
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken = self.freed.wait_while(taken, |taken| !taken.is_empty() && taken.iter().map(counted).sum::<u64>() + counted(&pixels) > self.limit).unwrap_or_else(PoisonError::into_inner);
+        taken.push(pixels);
+        #[cfg(test)]
+        self.seen.lock().unwrap().push(taken.clone());
+        Place(self, pixels)
+    }
+}
+
+/// One picture's share of the room, given back when dropped.
+struct Place<'a>(&'a Room, u64);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut taken = self.0.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = taken.iter().position(|&pixels| pixels == self.1) {
+            taken.remove(at);
+        }
+        self.0.freed.notify_all();
+    }
+}
+
 /// What became of one picture: the copy made, or none because it was already small enough.
 pub type Made = Result<Option<PathBuf>, String>;
 
-/// Resizes up to `workers` pictures at once. `done` is called on this thread, once for each
+/// Resizes up to `workers` pictures at once, fewer if they're large. `done` is called on this thread, once for each
 /// picture, in their order. After `stopped` turns true no more are started, and `done` isn't called
 /// for those; the ones under way are finished and reported.
 pub fn resize_many(sources: &[PathBuf], spec: &ResizeSpec, workers: usize, stopped: &(dyn Fn() -> bool + Sync), done: &mut dyn FnMut(&Path, Made)) {
+    resize_within(&Room::new(PIXELS_AT_ONCE), sources, spec, workers, stopped, done);
+}
+
+/// `resize_many`, with the room for pictures under way given.
+fn resize_within(room: &Room, sources: &[PathBuf], spec: &ResizeSpec, workers: usize, stopped: &(dyn Fn() -> bool + Sync), done: &mut dyn FnMut(&Path, Made)) {
     let namesakes = namesakes(sources, spec);
     let named = Named { done: Mutex::new(vec![false; sources.len()]), changed: Condvar::new() };
-    let next = AtomicUsize::new(0);
+    // Held while a picture waits for room, so they are let in one at a time and in order: a large
+    // one can't be passed over for ever by smaller ones that would fit.
+    let next = Mutex::new(0);
     let (send, results) = mpsc::channel();
     std::thread::scope(|scope| {
         for _ in 0..workers.clamp(1, sources.len().max(1)) {
             let (send, namesakes, named, next) = (send.clone(), &namesakes, &named, &next);
             scope.spawn(move || {
                 // Pictures are taken in order, so the ones started are always the first ones.
-                while !stopped() {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
+                loop {
+                    let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Also where a paused job waits.
+                    if stopped() {
+                        break;
+                    }
+                    let at = *next;
                     let Some(path) = sources.get(at) else { break };
+                    let _place = room.take(room.pixels_of(path));
+                    // Stop or Pause may have been pressed while it waited.
+                    if stopped() {
+                        break;
+                    }
+                    *next += 1;
+                    drop(next);
                     let naming = Naming(named, at);
-                    let shrunk = shrink(path, spec);
+                    let shrunk = contained(|| shrink(path, spec));
                     if let Some(before) = namesakes[at] {
                         named.wait_for(before);
                     }
-                    let claimed = shrunk.and_then(|shrunk| shrunk.map(|(picture, format)| Ok((claim(path, spec)?, picture, format))).transpose());
+                    let claimed = shrunk.and_then(|shrunk| contained(|| shrunk.map(|(picture, format)| Ok((claim(path, spec)?, picture, format))).transpose()));
                     drop(naming);
-                    let result = claimed.and_then(|claimed| claimed.map(|(file, picture, format)| fill(file, &picture, format, spec.jpeg_quality)).transpose());
+                    let result = claimed.and_then(|claimed| contained(|| claimed.map(|(claim, picture, format)| fill(claim, &picture, format, spec.jpeg_quality)).transpose()));
                     if send.send((at, result)).is_err() {
                         break;
                     }
@@ -460,10 +582,110 @@ mod tests {
     }
 
     #[test]
+    fn colours_are_blended_with_white_by_how_see_through_they_are() {
+        let glass = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba([[200, 100, 40, 128], [0, 0, 0, 0], [200, 100, 40, 255]][x as usize]));
+        let flat = on_white(&glass);
+        assert_eq!(flat.pixels().map(|pixel| pixel.0).collect::<Vec<_>>(), [[227, 177, 147], [255, 255, 255], [200, 100, 40]]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_see_through_tiff_is_laid_on_white() {
+        let dir = sandbox("see-through");
+        let (png, tiff) = (dir.join("from.png"), dir.join("glass.tiff"));
+        image::RgbaImage::from_fn(200, 100, |x, _| if x < 100 { image::Rgba([200, 100, 40, 128]) } else { image::Rgba([0, 0, 0, 0]) }).save(&png).unwrap();
+        let made = std::process::Command::new("/usr/bin/sips").args(["-s", "format", "tiff"]).arg(&png).arg("--out").arg(&tiff).output().unwrap();
+        assert!(made.status.success(), "sips could not make a TIFF");
+        let copy = image::open(resize_one(&tiff, &spec(100, 100, ResizeFit::Fit)).unwrap().unwrap()).unwrap().to_rgb8();
+        assert_eq!(copy.dimensions(), (100, 50));
+        for (x, wanted) in [(25, [227u8, 177, 147]), (75, [255, 255, 255])] {
+            let got = copy.get_pixel(x, 25);
+            assert!(got.0.iter().zip(wanted).all(|(got, wanted)| got.abs_diff(wanted) <= 4), "{x}: {got:?}");
+        }
+        // No dark fringe where the two meet.
+        assert!(copy.pixels().all(|pixel| pixel[0] > 200), "a pixel was darkened");
+    }
+
+    #[test]
     fn what_only_the_system_reads_can_be_resized_where_there_is_one() {
         for name in ["a.HEIC", "a.avif", "a.tif", "a.dng"] {
             assert_eq!(can_resize(Path::new(name)), cfg!(any(windows, target_os = "macos")), "{name}");
         }
+    }
+
+    #[test]
+    fn a_panic_on_one_picture_fails_that_one_alone() {
+        let dir = sandbox("panics");
+        let names_in = ["a.png", "panic-reading.png", "b.png", "panic-writing.png", "c.png", "d.png"];
+        let sources: Vec<PathBuf> = names_in.iter().map(|name| picture(&dir, name, 400, 300)).collect();
+        let mut seen = Vec::new();
+        resize_many(&sources, &spec(100, 100, ResizeFit::Fit), 3, &|| false, &mut |path, result| seen.push((path.to_path_buf(), result)));
+        assert_eq!(seen.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), sources);
+        for (path, result) in &seen {
+            if path.file_name().unwrap().to_string_lossy().starts_with("panic") {
+                assert_eq!(result, &Err("This picture couldn't be read.".to_owned()));
+            } else {
+                assert_eq!(size(result.as_ref().unwrap().as_ref().unwrap()), (100, 75));
+            }
+        }
+        // Six originals, four copies, and nothing empty or half written.
+        assert_eq!(names(&dir).len(), 10, "{:?}", names(&dir));
+    }
+
+    /// Resizes with room for only `limit` pixels at once, and says which pictures' sizes were
+    /// under way each time one more was started.
+    fn resize_in_room(sources: &[PathBuf], limit: u64) -> (Vec<PathBuf>, Vec<Vec<u64>>) {
+        let room = Room::new(limit);
+        let mut done = Vec::new();
+        resize_within(&room, sources, &spec(100, 100, ResizeFit::Fit), 4, &|| false, &mut |path, _| done.push(path.to_path_buf()));
+        (done, room.seen.into_inner().unwrap())
+    }
+
+    fn within(under_way: &[u64], limit: u64) -> bool {
+        under_way.len() == 1 || under_way.iter().sum::<u64>() <= limit
+    }
+
+    #[test]
+    fn pictures_under_way_stay_within_the_room_for_them() {
+        let dir = sandbox("room");
+        // Each a different size, so the order they were started in can be told. The fourth alone is
+        // more than there's room for, with smaller ones before and after it.
+        let sizes: [(u32, u32); 10] = [(400, 300), (401, 300), (402, 300), (900, 700), (403, 300), (404, 300), (405, 300), (406, 300), (407, 300), (408, 300)];
+        let sources: Vec<PathBuf> = sizes.iter().enumerate().map(|(n, &(width, height))| picture(&dir, &format!("p{n}.png"), width, height)).collect();
+        let (done, seen) = resize_in_room(&sources, 300_000);
+        assert_eq!(done, sources);
+        assert!(seen.iter().all(|under_way| within(under_way, 300_000)), "{seen:?}");
+        // Started in order, so the big one wasn't passed over for those that would have fitted.
+        let started: Vec<u64> = seen.iter().map(|under_way| *under_way.last().unwrap()).collect();
+        assert_eq!(started, sizes.map(|(width, height)| u64::from(width) * u64::from(height)));
+        assert!(seen.iter().any(|under_way| under_way.len() == 2), "two fit at once: {seen:?}");
+        assert!(seen.iter().all(|under_way| under_way.len() <= 2), "{seen:?}");
+    }
+
+    #[test]
+    fn a_picture_of_unknown_size_is_resized_alone() {
+        let dir = sandbox("room-unknown");
+        let mut sources: Vec<PathBuf> = (0..6).map(|n| picture(&dir, &format!("p{n}.png"), 400, 300)).collect();
+        sources.insert(3, dir.join("bad.png"));
+        fs::write(&sources[3], b"rubbish").unwrap();
+        let (done, seen) = resize_in_room(&sources, 1_000_000);
+        assert_eq!(done, sources);
+        assert_eq!(seen[3], [1_000_000]);
+        assert!(seen.iter().all(|under_way| within(under_way, 1_000_000)), "{seen:?}");
+    }
+
+    #[test]
+    fn stopping_does_not_start_a_picture_that_was_waiting_for_room() {
+        let dir = sandbox("room-stop");
+        let sources: Vec<PathBuf> = (0..10).map(|n| picture(&dir, &format!("p{n}.png"), 400, 300)).collect();
+        let stop = AtomicBool::new(false);
+        let mut count = 0;
+        resize_within(&Room::new(1), &sources, &spec(100, 100, ResizeFit::Fit), 4, &|| stop.load(Ordering::Relaxed), &mut |_, _| {
+            count += 1;
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(count <= 2, "{count}");
+        assert_eq!(names(&dir).len(), 10 + count);
     }
 
     #[test]

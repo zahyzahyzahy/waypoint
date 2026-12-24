@@ -3354,6 +3354,20 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_during_a_resize_job_leaves_the_other_copies_listed_and_undoable() {
+        let sandbox = Sandbox::new("resize-panic");
+        let names = ["one.png", "panic-reading.png", "two.png", "panic-writing.png", "three.png"];
+        let sources: Vec<PathBuf> = names.iter().map(|name| photo(&sandbox, name, 400, 300)).collect();
+        let shared = Mutex::new(Progress::default());
+        let result = run_job(&resize_job(sources.clone()), &shared, &AtomicBool::new(false), &AtomicBool::new(false), &egui::Context::default(), TransferOptions::default());
+        assert_eq!(result.message, "Made resized copies of 3 items. 2 failed. panic-reading.png: This picture couldn't be read.");
+        assert_eq!(result.left, [sources[1].clone(), sources[3].clone()]);
+        let copies: Vec<PathBuf> = ["one", "two", "three"].iter().map(|name| sandbox.0.join(format!("{name} (Small).png"))).collect();
+        assert!(matches!(&result.undo, Some(UndoStep::Created(made)) if *made == copies));
+        assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 8);
+    }
+
+    #[test]
     fn a_resize_job_stopped_part_way_leaves_only_whole_copies() {
         let sandbox = Sandbox::new("resize-stop");
         let sources: Vec<PathBuf> = (0..40).map(|n| photo(&sandbox, &format!("p{n:02}.png"), 800, 600)).collect();
