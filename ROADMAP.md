@@ -64,6 +64,12 @@ background thread and only touches what's on screen. Roughly in the order they'd
 - Drawing through the systems' modern graphics (Metal, DirectX 12, Vulkan), with OpenGL as the fallback where they
   can't start, and a Show timings panel for frame and thumbnail times. Not yet tried by hand: a Windows or Linux
   window, Wayland, a machine with no modern graphics driver, and the Glass style's look by eye on a Mac.
+- Pictures: faster thumbnails, kept between runs under a size limit with Trim now and Remove all; HEIC, AVIF, TIFF
+  and RAW read by the system on a Mac and Windows; sharp zoom; animated GIF and WebP; and batch resize several at a
+  time. Figures are in `test-reports/pictures-2026-12.md`. Not yet tried: real camera photos, any RAW file, Windows
+  (checked by the compiler only, never built into an app or run), Linux (not compiled on this branch), Show in
+  Finder, zooming and dragging by hand, pausing an animation with a real click, an animation when another app takes
+  over, a zoomed GIF on screen, and pausing a resize or filling the disk during one.
 
 ## Worth some thought
 

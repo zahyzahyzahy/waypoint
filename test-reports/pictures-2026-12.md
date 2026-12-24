@@ -43,3 +43,78 @@ Large icons, three runs each, with Waypoint restarted between runs:
 - **Zoom:** at 400% the picture is badly blurred, because the preview is at most 1,400 pixels a side and is
   stretched from that. There is no figure for a sharp picture yet (`Sharp picture: –`).
 - **Resize:** 100 pictures to Small (854 × 480): `Resize: 100 pictures in 39.5 s`, then 39.2 s and 39.3 s.
+
+## After
+
+Measured on 24 December 2026 at commit `b0f4c87`, on the same machine, with the same build flags, script, pictures
+and folders as "Before", one new scratch `HOME` for each first visit.
+
+One thing differed: the screen. On 23 December it drew at two pixels to a point; on the 24th the machine was on a
+4K monitor at one to one, where `zoom:1` changes nothing. The larger view therefore used `zoom:0.5`, which gives the
+same layout and the same 116 thumbnails. To see that the two days compare, the old build (`892d1ff`, the baseline)
+was run once more for each size on the 24th: 29 thumbnails in 0.83 s and 116 in 2.98 s, a little quicker than on
+the 23rd. Compare the "after" columns with those.
+
+Load: the 1-minute load average before each run was between 4.8 and 7.0 (`uptime`). The 15-minute average was
+higher (up to about 32), from builds and other work earlier.
+
+### Folders of JPEGs, large icons
+
+| | Normal size, before | Normal size, after | Larger view, before | Larger view, after |
+|---|---|---|---|---|
+| Thumbnails | 29 | 29 | 116 | 116 |
+| First visit, three runs | 1.08, 0.95, 0.95 s | 0.30, 0.28, 0.33 s | 3.51, 3.48, 3.46 s | 1.41, 1.13, 1.03 s |
+| Old build again, same day | 0.83 s | | 2.98 s | |
+| Decoding, summed over threads | 6.0, 5.2, 5.3 s | 1.5, 1.4, 1.5 s | 20.4, 20.2, 20.2 s | 8.1, 6.1, 5.7 s |
+| Second visit, same run | nothing read again | nothing read again | nothing read again | nothing read again |
+| After a restart | as a first visit | 0.09, 0.07, 0.07 s, all 29 kept | as a first visit | 0.10, 0.09, 0.05 s, all 116 kept |
+
+"After a restart" is a second start of Waypoint with the same `HOME`. The pictures themselves were still likely in
+the system's file cache.
+
+### HEIC (50 pictures)
+
+Before there were no thumbnails. After: all 50 shown. Normal size, 29 thumbnails in 1.77 s (decoding 10.1 s summed);
+larger view, 50 in 2.83 s (16.2 s summed); after a restart, 50 in 0.09 s, all kept. One run each. HEIC takes much
+longer to make than JPEG the first time.
+
+### Zoom at 400%
+
+`Sharp picture:` 143 ms, 132 ms, 162 ms (three runs, one 6000 × 4000 JPEG). The picture is sharp: its grain and
+hard edges show, where the old build, run the same day, showed a smear and gave no figure.
+
+### Resizing 100 pictures to Small
+
+Old and new builds run alternately, each on a freshly copied folder; 100 copies made every time.
+
+| Run | Before (`892d1ff`) | load | After (`b0f4c87`) | load |
+|---|---|---|---|---|
+| 1 | 31.2 s | 4.8 | 19.7 s | 5.5 |
+| 2 | 43.8 s | 5.3 | 18.5 s | 5.5 |
+| 3 | 48.2 s | 7.0 (above 6) | 18.6 s | 5.3 |
+
+- The old build does one picture at a time and its times swung with what else the machine was doing (39.2 to 39.5 s
+  on the 23rd). The gain is somewhere between 1.5 and 2.5 times; take the lower.
+- **Memory** (`/usr/bin/time -l`, the whole app): peak memory footprint before 225, 211, 223 MB, after 623, 617,
+  619 MB; largest resident size before 254, 248, 253 MB, after 653, 647, 657 MB. Four at once costs about 400 MB more.
+- **Processor time** went up: 32 to 50 s of user time before, 68 to 72 s after, for the shorter wait.
+
+### What the kept thumbnails take
+
+The view was stepped down through all of `photos` (moving the highlight 100 at a time, eleven times): 1,000
+thumbnails were kept, 15,645,129 bytes in all (about 16 KB each), with a 202 KB index; 17.4 MB on disk. The limit is
+500 MB unless changed. No time was taken for this run. Real photographs may come out at a different size.
+
+## Not tried
+
+- **Real camera photographs.** The generated pictures have no embedded camera thumbnail, so the gain on real photos
+  is understated. No **RAW** file was ever tried.
+- **Windows:** the system decoder (WIC) has only been type-checked, never linked or run; nor have its HEIC and RAW
+  extensions, or where the thumbnails are kept there.
+- **Linux:** not compiled on this branch; CI will.
+- A **network drive**, and **Trim now with a drive unplugged**.
+- **Show in Finder** was never clicked.
+- Zoom and pan by hand; a real click and drag on an animation; real focus loss; a zoomed GIF on screen.
+- **Pause** during a resize, and a **full disk** during a resize.
+- A first visit from a cold disk, and the time for a whole folder of 1,000.
+
