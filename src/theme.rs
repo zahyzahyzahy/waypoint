@@ -459,6 +459,13 @@ pub fn palette_for(settings: &Settings, ctx: &egui::Context) -> Palette {
     palette
 }
 
+static FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the look in use is Carbon's, for the few sums done where there's no palette to ask.
+pub fn scheme_in_use_is_flat() -> bool {
+    FLAT.load(Ordering::Relaxed)
+}
+
 static BLUR_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the system's blur is behind the window (only ever on a Mac, in the Glass style).
@@ -482,6 +489,8 @@ pub fn apply_settings(settings: &Settings, palette: &Palette, ctx: &egui::Contex
             set_icon_pack(&pack);
         }
     }
+    FILLED_FOLDERS.store(palette.flat, Ordering::Relaxed);
+    FLAT.store(palette.flat, Ordering::Relaxed);
     let tooltips = settings.tooltips;
     ctx.all_styles_mut(|style| {
         style.animation_time = if lively { ANIMATION_TIME_LIVELY } else if animations { ANIMATION_TIME } else { 0.0 };
@@ -723,6 +732,20 @@ pub const ICON_PACKS: &[(&str, &str)] = &[
 ];
 
 static ICON_PACK: AtomicUsize = AtomicUsize::new(0);
+/// The Carbon style draws folders solid. With the pack Waypoint starts with, they come from its
+/// filled twin; a pack someone chose is left as it is.
+static FILLED_FOLDERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const STOCK_PACK: &str = "Phosphor";
+const FILLED_PACK: &str = "Phosphor Fill";
+
+/// Which pack a picture comes from: the chosen one, except for Carbon's solid folders.
+fn pack_for(slot: &str) -> usize {
+    let chosen = ICON_PACK.load(Ordering::Relaxed);
+    if slot == "folder" && FILLED_FOLDERS.load(Ordering::Relaxed) && ICON_PACKS.get(chosen).is_some_and(|(name, _)| *name == STOCK_PACK) {
+        return ICON_PACKS.iter().position(|(name, _)| *name == FILLED_PACK).unwrap_or(chosen);
+    }
+    chosen
+}
 
 /// Chooses the pack every icon is drawn from, by its name in Settings.
 pub fn set_icon_pack(name: &str) {
@@ -740,7 +763,7 @@ fn pack_icons() -> &'static PackIcons {
 type IconCache = Mutex<HashMap<(usize, &'static str, u32), Option<egui::TextureHandle>>>;
 
 fn icon_texture(ctx: &egui::Context, slot: &'static str, pixels: u32) -> Option<egui::TextureId> {
-    let pack = ICON_PACK.load(Ordering::Relaxed);
+    let pack = pack_for(slot);
     let key = ICON_PACKS.get(pack)?.1;
     if key.is_empty() {
         return None;

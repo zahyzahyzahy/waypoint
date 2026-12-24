@@ -37,6 +37,10 @@ pub const GROUP_H: f32 = 30.0;
 /// How long a folder takes to fade in, in seconds.
 const FOLDER_FADE: f32 = 0.16;
 const STATUS_H: f32 = 28.0;
+/// Carbon's is a little shorter, with a hairline above it.
+const FLAT_STATUS_H: f32 = 26.0;
+/// How much shorter Carbon's rows are than the spacing setting alone would make them.
+const FLAT_ROW_TRIM: f32 = 3.0;
 const SPLITTER: f32 = 5.0;
 /// In the Ledger style, how far each panel sits in from the space it's given, and how far the
 /// panels together sit in from the window.
@@ -54,7 +58,10 @@ pub fn gid(salt: impl AsIdSalt) -> Id {
 /// How tall one line of the list is in this view.
 pub fn row_height(settings: &Settings, mode: ViewMode, zoom: f32) -> f32 {
     match mode {
-        ViewMode::Details | ViewMode::Tree | ViewMode::List => ROW_LINE_H + 2.0 * settings.spacing,
+        ViewMode::Details | ViewMode::Tree | ViewMode::List => {
+            let trim = if crate::theme::scheme_in_use_is_flat() { FLAT_ROW_TRIM } else { 0.0 };
+            (ROW_LINE_H + 2.0 * settings.spacing - trim).max(ROW_LINE_H)
+        }
         ViewMode::Medium | ViewMode::Large | ViewMode::Huge => {
             // Older saves can hold a zoom from outside this view's stretch of the scale.
             let zoom = if ViewMode::at_zoom(zoom) == mode { zoom } else { mode.zoom() };
@@ -83,9 +90,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let p = app.sh.palette;
 
     EguiPanel::bottom("status")
-        .exact_size(STATUS_H)
-        .show_separator_line(false)
-        .frame(Frame::NONE.fill(if p.ledger { p.ground } else { p.frosted(p.bar, false) }).inner_margin(Margin::symmetric(10, 0)))
+        .exact_size(if p.flat { FLAT_STATUS_H } else { STATUS_H })
+        .show_separator_line(p.flat)
+        .frame(Frame::NONE.fill(if p.ledger { p.ground } else if p.flat { p.side } else { p.frosted(p.bar, false) }).inner_margin(Margin::symmetric(10, 0)))
         .show(ui, |ui| bars::status_bar(app, ui));
     let mut show_sidebar = app.sh.show_sidebar;
     EguiPanel::left("sidebar")
@@ -94,6 +101,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         .show_separator_line(!p.ledger)
         .frame(if p.ledger {
             Frame::NONE.fill(p.ground).inner_margin(Margin { left: 8, right: 0, top: 8, bottom: 0 })
+        } else if p.flat {
+            // Rows run the sidebar's whole width, so it has no margin of its own.
+            Frame::NONE.fill(p.side)
         } else {
             Frame::NONE.fill(p.frosted(p.side, true)).inner_margin(Margin::symmetric(6, 8))
         })
@@ -218,8 +228,8 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
         sh.active_panel = panel.id;
     }
 
-    let tabs_rect = Rect::from_min_size(rect.min, vec2(rect.width(), bars::TAB_BAR_H));
-    let nav_rect = Rect::from_min_size(tabs_rect.left_bottom(), vec2(rect.width(), bars::NAV_BAR_H));
+    let tabs_rect = Rect::from_min_size(rect.min, vec2(rect.width(), bars::tab_bar_h(&p)));
+    let nav_rect = Rect::from_min_size(tabs_rect.left_bottom(), vec2(rect.width(), bars::nav_bar_h(&p)));
     let body = Rect::from_min_max(nav_rect.left_bottom(), rect.max);
     let (list_rect, inspector_rect) = split_for_inspector(ui, panel, sh, body);
     bars::tab_strip(ui, panel, sh, tabs_rect);
@@ -365,6 +375,7 @@ pub(crate) fn meter(ui: &Ui, bar: Rect, fraction: f32, p: &Palette, radius: f32)
     let fraction = fraction.clamp(0.0, 1.0);
     let color = if fraction > 0.9 { p.danger } else { p.accent };
     if !p.ledger {
+        let radius = if p.flat { 0.0 } else { radius };
         ui.painter().rect_filled(bar, radius, p.border);
         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height())), radius, color);
         return;

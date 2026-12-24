@@ -661,6 +661,10 @@ fn paint_item_background(ui: &Ui, area: Rect, response: &Response, entry: &Entry
     let chosen = ui.ctx().animate_bool(response.id.with("chosen"), entry.selected);
     if chosen > 0.0 {
         ui.painter().rect_filled(area, radius, p.selected.gamma_multiply(chosen));
+        if p.flat {
+            // Carbon's selection is a quiet tint, so an outline in the accent says it plainly.
+            ui.painter().rect_stroke(area, 0.0, Stroke::new(1.0, p.accent.gamma_multiply(chosen)), StrokeKind::Inside);
+        }
     }
     if cx.highlighted {
         let strength = if entry.selected { 0.9 } else { 0.55 };
@@ -684,8 +688,8 @@ fn draw_row(ui: &mut Ui, rect: Rect, response: &Response, entry: &Entry, cx: &It
     let p = sh.palette;
     let alternate = sh.settings.alternating_rows && cx.at % 2 == 1;
     // In the Ledger style the chosen row is a rounded pill, set in from the panel's edge.
-    let (inset, radius) = if p.ledger { (6.0, p.radius) } else { (4.0, p.radius.min(4.0)) };
-    paint_item_background(ui, rect.shrink2(vec2(inset, 1.0)), response, entry, cx, &p, radius, alternate);
+    let (inset, radius) = if p.ledger { (6.0, p.radius) } else if p.flat { (0.0, 0.0) } else { (4.0, p.radius.min(4.0)) };
+    paint_item_background(ui, rect.shrink2(vec2(inset, if p.flat { 0.0 } else { 1.0 })), response, entry, cx, &p, radius, alternate);
 
     for &(_, kind, left, right) in placed {
         match kind {

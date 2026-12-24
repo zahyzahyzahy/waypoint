@@ -20,6 +20,16 @@ use crate::view::{GroupKey, ViewMode};
 pub const TAB_BAR_H: f32 = 32.0;
 pub const NAV_BAR_H: f32 = 40.0;
 const NARROW_NAV: f32 = 400.0;
+
+/// How tall the strip of tabs is. Carbon's fills its height with square tabs.
+pub fn tab_bar_h(p: &crate::theme::Palette) -> f32 {
+    if p.flat { 34.0 } else { TAB_BAR_H }
+}
+
+/// How tall the bar of buttons and the path is.
+pub fn nav_bar_h(p: &crate::theme::Palette) -> f32 {
+    if p.flat { 36.0 } else { NAV_BAR_H }
+}
 /// How far one click of a mouse wheel counts for on a device that reports points, such as a trackpad.
 const WHEEL_NOTCH: f32 = 40.0;
 
@@ -35,16 +45,19 @@ const LEDGER_TAB_GAP: f32 = 5.0;
 pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let p = sh.palette;
     ui.painter().rect_filled(full, 0.0, p.frosted(p.side, true));
+    if p.flat {
+        ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, p.border));
+    }
     let count = panel.tabs.len();
     let room = full.width() - 44.0;
-    let top = full.top() + 4.0;
+    let top = if p.flat { full.top() } else { full.top() + 4.0 };
 
     let mac = crate::theme::mac_window();
     // With no sidebar to hold them, the Mac's window buttons sit at the start of the tabs.
     let gap = if mac && !sh.show_sidebar && full.left() < 1.0 && full.top() < 1.0 { crate::theme::MAC_BUTTONS_W / ui.ctx().zoom_factor() } else { 0.0 };
     let room = room - gap;
     let tab_w = (room / count as f32).clamp(70.0, 200.0);
-    let start = full.left() + 6.0 + gap;
+    let start = full.left() + if p.flat { 0.0 } else { 6.0 } + gap;
     let strip = ui.interact(full, gid(("tab-strip", panel.id)), if mac { Sense::click_and_drag() } else { Sense::click() });
     super::window_drag_area(ui, &strip);
     if strip.double_clicked() && !mac {
@@ -80,6 +93,17 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
             ui.painter().rect_filled(pill, p.radius, fill);
             if active {
                 ui.painter().rect_stroke(pill, p.radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            }
+        } else if p.flat {
+            // Square tabs the height of the strip, parted by hairlines. The one in use takes the
+            // list's colour and a line of the accent along its top.
+            let fill = if active { p.list } else { base.lerp_to_gamma(p.hover, lit) };
+            ui.painter().rect_filled(rect, 0.0, fill);
+            ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, p.border));
+            if active {
+                ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(rect.width() - 1.0, 2.0)), 0.0, p.accent);
+            } else {
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
             }
         } else {
             let fill = base.lerp_to_gamma(if active { p.frosted(p.bar, false) } else { p.hover }, lit);
@@ -182,8 +206,11 @@ fn tab_menu(ui: &mut Ui, sh: &mut Shared, panel: u64, index: usize, pinned: bool
 pub fn nav_bar(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let p = sh.palette;
     // In the Ledger style this bar belongs to the list under it, below the grey strip of tabs.
-    ui.painter().rect_filled(full, 0.0, if p.ledger { p.list } else { p.frosted(p.bar, false) });
-    let inner = full.shrink2(vec2(6.0, 6.0));
+    ui.painter().rect_filled(full, 0.0, if p.ledger || p.flat { p.list } else { p.frosted(p.bar, false) });
+    if p.flat {
+        ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, p.border));
+    }
+    let inner = full.shrink2(vec2(6.0, if p.flat { 4.0 } else { 6.0 }));
     let mut bar = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
     bar.spacing_mut().item_spacing = vec2(1.0, 0.0);
     let is_active = sh.active_panel == panel.id;

@@ -16,7 +16,7 @@ const RECENTS_SHOWN: usize = 8;
 
 pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let p = app.sh.palette;
-    ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+    ui.spacing_mut().item_spacing = vec2(0.0, if p.flat { 0.0 } else { 1.0 });
     let current = app.pane().dir.clone();
     let tabs: Vec<(u64, usize, String, PathBuf)> = app
         .panels
@@ -38,9 +38,17 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         sh.focus_sidebar_filter = false;
         ui.ctx().memory_mut(|m| m.request_focus(id));
     }
-    let width = ui.available_width();
     let tip = super::tip_for(sh, "Filter this list", Action::FilterSidebar);
-    ui.add(TextEdit::singleline(&mut sh.sidebar_filter).id(id).hint_text("Filter this list…").desired_width(width).margin(vec2(6.0, 3.0))).on_hover_text(tip);
+    // Carbon's sidebar has no margin of its own, so the box keeps a little room each side.
+    let side = if p.flat { FLAT_PAD } else { 0.0 };
+    if p.flat {
+        ui.add_space(6.0);
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(side);
+        let width = ui.available_width() - side;
+        ui.add(TextEdit::singleline(&mut sh.sidebar_filter).id(id).hint_text("Filter this list…").desired_width(width).margin(vec2(6.0, 3.0))).on_hover_text(tip);
+    });
     ui.add_space(4.0);
     let needle = sh.sidebar_filter.trim().to_lowercase();
 
@@ -53,7 +61,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             if sh.bookmarks.is_empty() && needle.is_empty() {
                 let hint = text_galley(ui, "Right-click a folder to bookmark it", 12.0, p.faint, ui.available_width() - 16.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-                paint_centered_y(ui, rect, rect.left() + 8.0, hint);
+                paint_centered_y(ui, rect, rect.left() + 8.0 + row_pad(&p), hint);
             }
             for path in sh.bookmarks.clone() {
                 let label = name_of(&path);
@@ -94,8 +102,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     super::meter(ui, bar, used, &p, 1.0);
                     ui.add_space(4.0);
                 } else {
-                    let bar = Rect::from_min_size(pos2(response.rect.left() + 30.0, response.rect.bottom() - 4.0), vec2((response.rect.width() - 38.0).max(1.0), 2.5));
-                    super::meter(ui, bar, used, &p, 1.0);
+                    super::meter(ui, bar_under(&response, &p), used, &p, 1.0);
                 }
                 let free = format!("{} free of {}", fsops::format_size(volume.info.free), fsops::format_size(volume.info.total));
                 let response = response.on_hover_text(format!("{free}\n{}", volume.info.file_system));
@@ -245,10 +252,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     if response.hovered() {
                         ui.painter().rect_filled(rect, p.radius, p.hover);
                     }
-                    let icon = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(14.0, 14.0));
+                    let icon = Rect::from_center_size(pos2(rect.left() + row_pad(&p) + 15.0, rect.center().y), vec2(14.0, 14.0));
                     draw_icon(ui.painter(), icon, Icon::Layers, p.dim);
                     let galley = text_galley(ui, title, 12.5, p.dim, rect.width() - 38.0);
-                    paint_centered_y(ui, rect, rect.left() + 30.0, galley);
+                    paint_centered_y(ui, rect, rect.left() + row_pad(&p) + 30.0, galley);
                     if response.clicked() {
                         sh.requests.push(Request::ActivateTab(*panel, *index));
                     }
@@ -323,17 +330,38 @@ fn place_menu(ui: &Ui, response: &Response, sh: &mut Shared, path: &Path, kind: 
 /// A sidebar row that does something other than opening a folder.
 fn command_row(ui: &mut Ui, sh: &Shared, salt: &str, label: &str, icon: Icon, lit: bool) -> Response {
     let p = sh.palette;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h(&p)), Sense::hover());
     let response = ui.interact(rect, gid(("command-row", salt)), Sense::click());
     let glow = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
     if glow > 0.0 {
         ui.painter().rect_filled(rect, p.radius, p.hover.gamma_multiply(glow));
     }
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(15.0, 15.0));
+    let pad = row_pad(&p);
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + pad + 15.0, rect.center().y), vec2(15.0, 15.0));
     draw_icon(ui.painter(), icon_rect, icon, if lit { p.accent } else { p.dim });
-    let galley = text_galley(ui, label, 13.0, p.text, rect.width() - 38.0);
-    paint_centered_y(ui, rect, rect.left() + 30.0, galley);
+    let galley = text_galley(ui, label, 13.0, p.text, rect.width() - pad - 38.0);
+    paint_centered_y(ui, rect, rect.left() + pad + 30.0, galley);
     response
+}
+
+/// Where the thin bar saying how full a drive or share is sits: along the bottom of its row, or
+/// in Carbon on a line of its own just under it.
+fn bar_under(response: &Response, p: &crate::theme::Palette) -> Rect {
+    let row = response.rect;
+    let left = row.left() + row_pad(p) + 30.0;
+    Rect::from_min_size(pos2(left, row.bottom() - if p.flat { 3.5 } else { 4.0 }), vec2((row.right() - 8.0 - left).max(1.0), if p.flat { 3.0 } else { 2.5 }))
+}
+
+/// How far Carbon's sidebar keeps things from its edges, since the panel itself has no margin.
+const FLAT_PAD: f32 = 8.0;
+
+fn row_h(p: &crate::theme::Palette) -> f32 {
+    if p.flat { 25.0 } else { 26.0 }
+}
+
+/// How far a row's icon and name sit in from where they do in the other looks.
+fn row_pad(p: &crate::theme::Palette) -> f32 {
+    if p.flat { FLAT_PAD + 6.0 } else { 0.0 }
 }
 
 /// A heading that opens and closes its section. Returns whether it's open.
@@ -342,14 +370,17 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
         return false;
     }
     let p = sh.palette;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if p.flat { 26.0 } else { 22.0 }), Sense::hover());
     let response = ui.interact(rect, gid(("section", title)), Sense::click()).on_hover_text("Click to show or hide this section");
     let open = !sh.collapsed_sections.contains(title);
-    let arrow = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), vec2(9.0, 9.0));
+    // Carbon's headings start at the edge, with the arrow out at the right.
+    let arrow_x = if p.flat { rect.right() - 13.0 } else { rect.left() + 8.0 };
+    let arrow = Rect::from_center_size(pos2(arrow_x, rect.center().y), vec2(9.0, 9.0));
     draw_icon(ui.painter(), arrow, if open { Icon::Collapse } else { Icon::Expand }, p.faint);
-    let color = if p.ledger { if response.hovered() { p.text } else { p.group } } else if response.hovered() { p.dim } else { p.faint };
-    let galley = super::label_galley(ui, &p, title, 11.5, color, rect.width() - 18.0);
-    paint_centered_y(ui, rect, rect.left() + 16.0, galley);
+    let color = if p.ledger { if response.hovered() { p.text } else { p.group } } else if p.flat { if response.hovered() { p.text } else { p.group } } else if response.hovered() { p.dim } else { p.faint };
+    let (size, text_left) = if p.flat { (12.0, rect.left() + FLAT_PAD) } else { (11.5, rect.left() + 16.0) };
+    let galley = super::label_galley(ui, &p, title, size, color, rect.width() - 26.0);
+    paint_centered_y(ui, rect, text_left, galley);
     if response.clicked() {
         if open {
             sh.collapsed_sections.insert(title.to_owned());
@@ -365,7 +396,8 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
 fn place_row(ui: &mut Ui, sh: &mut Shared, state: fsextra::PlaceState, section: &str, label: &str, path: &Path, icon: Option<Icon>, current: bool) -> Response {
     let away = state != fsextra::PlaceState::Here;
     let p = sh.palette;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h(&p)), Sense::hover());
+    let pad = row_pad(&p);
     // The same folder can be in several sections, and each row needs an id of its own.
     let response = ui.interact(rect, gid(("place", section, path, label)), Sense::click());
     let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
@@ -377,13 +409,13 @@ fn place_row(ui: &mut Ui, sh: &mut Shared, state: fsextra::PlaceState, section: 
     if !fsextra::is_virtual(path) {
         drop_target(ui, &response, path, sh, rect);
     }
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(15.0, 15.0));
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + pad + 15.0, rect.center().y), vec2(15.0, 15.0));
     match icon {
         Some(icon) => draw_icon(ui.painter(), icon_rect, icon, if current { p.accent } else if away { p.faint } else { p.dim }),
         None => draw_folder(ui.painter(), icon_rect, p.folder),
     }
-    let galley = text_galley(ui, label, 13.0, if away { p.faint } else { p.text }, rect.width() - 38.0);
-    paint_centered_y(ui, rect, rect.left() + 30.0, galley);
+    let galley = text_galley(ui, label, 13.0, if away { p.faint } else if current { p.on_selected } else { p.text }, rect.width() - pad - 38.0);
+    paint_centered_y(ui, rect, rect.left() + pad + 30.0, galley);
     if response.clicked() && away {
         sh.modal = Some(crate::app::Modal::ForgetPlace(path.to_path_buf(), state));
     } else if response.clicked() {
