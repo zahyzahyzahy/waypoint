@@ -32,7 +32,6 @@ pub struct Picture {
     /// The right way up.
     pub image: RgbaImage,
     /// The file's own size in pixels, the right way up, however small `image` was asked to be.
-    #[allow(dead_code)] // Only tests read it: the inspector takes a picture's size from its details.
     pub real: (u32, u32),
 }
 
@@ -134,7 +133,6 @@ pub(crate) fn fit_within(real: (u32, u32), longest: u32) -> (u32, u32) {
 
 /// Whether files with this ending can only be read by the system's decoder, never by the `image`
 /// crate as it's built here.
-#[allow(dead_code)] // Used once resizing takes these formats too.
 pub fn only_system_reads(lower_extension: &str) -> bool {
     matches!(
         lower_extension,
@@ -171,6 +169,12 @@ pub(crate) mod tests {
     impl std::ops::Deref for Sandbox {
         type Target = Path;
         fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for Sandbox {
+        fn as_ref(&self) -> &Path {
             &self.0
         }
     }

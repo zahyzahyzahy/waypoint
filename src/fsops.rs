@@ -2155,8 +2155,75 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
             }
         }
     }
+    // Pictures are resized several at once, so they have a loop of their own.
+    let in_turn: &[PathBuf] = if job.kind == JobKind::Resize { &[] } else { &job.sources };
+    if job.kind == JobKind::Resize {
+        let halted = AtomicBool::new(false);
+        // Also where a paused job waits, before it starts another picture.
+        let stopped = || {
+            while paused.load(AtomicOrdering::Relaxed) && !stop.load(AtomicOrdering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            stop.load(AtomicOrdering::Relaxed) || halted.load(AtomicOrdering::Relaxed)
+        };
+        let refusal = |source: &Path| {
+            if crate::remote::is_remote(source) {
+                Some("That can't be done on a server. Copy it here first.")
+            } else {
+                crate::archive::inside(source).then_some("Archives are read only here. Copy things out of them first.")
+            }
+        };
+        let mut at = 0;
+        let mut settle = |source: &Path, made: crate::resize::Made| match made {
+            Ok(made) => {
+                run.advance(1, source.file_name().unwrap_or_default());
+                match made {
+                    Some(target) => created.push(target),
+                    None => already_small += 1,
+                }
+                finished += 1;
+            }
+            // Stopped part way: not a failure, but still to do.
+            Err(_) if stop.load(AtomicOrdering::Relaxed) => {
+                left.push(source.to_path_buf());
+                tried.push(source.to_path_buf());
+            }
+            Err(message) => {
+                errors += 1;
+                run.errors += 1;
+                left.push(source.to_path_buf());
+                tried.push(source.to_path_buf());
+                let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
+                let line = format!("{name}: {message}");
+                if failures.len() < MOST_FAILURES {
+                    failures.push(line.clone());
+                }
+                first_error.get_or_insert(line);
+                if ends_the_job(&message) {
+                    halted.store(true, AtomicOrdering::Relaxed);
+                }
+            }
+        };
+        while at < job.sources.len() && !stopped() {
+            if let Some(why) = refusal(&job.sources[at]) {
+                settle(&job.sources[at], Err(why.to_owned()));
+                at += 1;
+                continue;
+            }
+            let together = job.sources[at..].iter().take_while(|source| refusal(source).is_none()).count();
+            let pictures = &job.sources[at..at + together];
+            match &job.resize {
+                Some(spec) => crate::resize::resize_many(pictures, spec, crate::resize::workers(), &stopped, &mut |source, made| {
+                    settle(source, made);
+                    at += 1;
+                }),
+                None => at += together,
+            }
+        }
+        left.extend(job.sources[at..].iter().cloned());
+    }
     let wanted = job.wanted_names();
-    for (at, source) in job.sources.iter().enumerate() {
+    for (at, source) in in_turn.iter().enumerate() {
         if !left_steps.is_empty() && ends_the_job(first_error.as_deref().unwrap_or_default()) {
             left.extend(job.sources[at..].iter().cloned());
             break;
@@ -2219,7 +2286,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                 None => Err("This can't be duplicated.".to_owned()),
             },
             (JobKind::Trash, _) if crate::remote::is_remote(source) => Err("Servers have no trash. Use Delete permanently.".to_owned()),
-            (JobKind::Link | JobKind::Resize | JobKind::Extract, _) if crate::remote::is_remote(source) => Err("That can't be done on a server. Copy it here first.".to_owned()),
+            (JobKind::Link | JobKind::Extract, _) if crate::remote::is_remote(source) => Err("That can't be done on a server. Copy it here first.".to_owned()),
             // Out of an archive: what's copied is extracted.
             (JobKind::Copy, Some(dest)) if crate::archive::inside(source) => match crate::archive::split(source) {
                 Some((archive, inner)) => crate::archive::extract(&archive, &inner, dest, run.stop, &mut |bytes| { run.advance(bytes, &label); !run.stopped() }).map(|target| created.push(target)),
@@ -2258,17 +2325,7 @@ fn run_job(job: &Job, shared: &Mutex<Progress>, stop: &AtomicBool, paused: &Atom
                     crate::fsextra::make_link(source, &target).map(|()| created.push(target))
                 }
             }
-            (JobKind::Restore | JobKind::Purge | JobKind::Sync | JobKind::Rename | JobKind::Undo, _) => Ok(()),
-            (JobKind::Resize, _) => match &job.resize {
-                Some(spec) => crate::resize::resize_one(source, spec).map(|made| {
-                    run.advance(1, source.file_name().unwrap_or_default());
-                    match made {
-                        Some(target) => created.push(target),
-                        None => already_small += 1,
-                    }
-                }),
-                None => Ok(()),
-            },
+            (JobKind::Restore | JobKind::Purge | JobKind::Sync | JobKind::Rename | JobKind::Undo | JobKind::Resize, _) => Ok(()),
         };
         match outcome {
             Ok(()) => finished += 1,
@@ -3260,6 +3317,64 @@ mod tests {
         assert_eq!(wait_until(&worker, second, &[TransferState::Stopped]), TransferState::Stopped);
         assert!(!dest.join("small.txt").exists(), "a job stopped while waiting never runs");
         assert!(worker.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.id == second && t.retry.is_some()), "and can still be run later");
+    }
+
+    fn resize_job(sources: Vec<PathBuf>) -> Job {
+        let preset = crate::resize::ResizePreset { name: "Small".to_owned(), width: 100, height: 100 };
+        let resize = Some(crate::resize::ResizeSpec { preset, fit: crate::resize::ResizeFit::Fit, shrink_only: true, jpeg_quality: 85 });
+        Job { resize, ..Job::new(JobKind::Resize, sources, None) }
+    }
+
+    fn photo(sandbox: &Sandbox, name: &str, width: u32, height: u32) -> PathBuf {
+        let path = sandbox.0.join(name);
+        image::DynamicImage::new_rgb8(width, height).save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_resize_job_counts_reports_and_can_be_undone_as_before() {
+        let sandbox = Sandbox::new("resize-job");
+        let first = photo(&sandbox, "one.png", 400, 300);
+        let bad = sandbox.file("bad.png", "rubbish");
+        let small = photo(&sandbox, "small.png", 50, 50);
+        let inside = sandbox.file("pack.zip", "").join("in.png");
+        let last = photo(&sandbox, "two.png", 400, 300);
+        let shared = Mutex::new(Progress::default());
+        let job = resize_job(vec![first, bad.clone(), small, inside.clone(), last]);
+        let result = run_job(&job, &shared, &AtomicBool::new(false), &AtomicBool::new(false), &egui::Context::default(), TransferOptions::default());
+        assert!(result.message.starts_with("Made resized copies of 2 items. 1 already small enough. 2 failed. bad.png: "), "{}", result.message);
+        assert_eq!(result.errors, 2);
+        assert!(result.failures[0].starts_with("bad.png:") && result.failures[1].starts_with("in.png:"), "{:?}", result.failures);
+        assert_eq!(result.left, [bad.clone(), inside.clone()]);
+        assert_eq!(result.tried, [bad, inside]);
+        assert!(!result.stopped);
+        let copies = vec![sandbox.0.join("one (Small).png"), sandbox.0.join("two (Small).png")];
+        assert!(copies.iter().all(|copy| copy.exists()));
+        assert!(matches!(&result.undo, Some(UndoStep::Created(made)) if *made == copies));
+    }
+
+    #[test]
+    fn a_resize_job_stopped_part_way_leaves_only_whole_copies() {
+        let sandbox = Sandbox::new("resize-stop");
+        let sources: Vec<PathBuf> = (0..40).map(|n| photo(&sandbox, &format!("p{n:02}.png"), 800, 600)).collect();
+        let (shared, stop, paused) = (Mutex::new(Progress::default()), AtomicBool::new(false), AtomicBool::new(false));
+        let job = resize_job(sources.clone());
+        let first = sandbox.0.join("p00 (Small).png");
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for(&first);
+                stop.store(true, AtomicOrdering::Relaxed);
+            });
+            run_job(&job, &shared, &stop, &paused, &egui::Context::default(), TransferOptions::default())
+        });
+        assert!(result.stopped && result.message.starts_with("Stopped. Made resized copies of "), "{}", result.message);
+        assert_eq!(result.errors, 0);
+        let Some(UndoStep::Created(made)) = &result.undo else { panic!("nothing to undo") };
+        // The pictures not copied are exactly the ones still to do, in order.
+        assert_eq!(result.left, sources[made.len()..]);
+        assert!(!result.left.is_empty());
+        assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 40 + made.len());
+        assert!(made.iter().all(|copy| image::open(copy).is_ok()));
     }
 
     #[test]
