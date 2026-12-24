@@ -122,6 +122,14 @@ pub(crate) fn upright((width, height): (u32, u32), sideways: bool) -> (u32, u32)
     if sideways { (height, width) } else { (width, height) }
 }
 
+/// Which way a picture still has to be turned on Windows, as EXIF numbers it, given what its file
+/// says. For a HEIF (HEIC, and AVIF, which Windows reads the same way) that's ignored, because the
+/// decoder applies it: the pixels and their size are upright already, though it's still reported.
+#[cfg(any(windows, test))]
+pub(crate) fn orientation_to_apply(container_is_heif: bool, exif: u16) -> u16 {
+    if container_is_heif { 1 } else { exif }
+}
+
 /// The size that fits `longest` on the longer side in the same shape. Never larger than the
 /// picture, and never without a pixel each way.
 pub(crate) fn fit_within(real: (u32, u32), longest: u32) -> (u32, u32) {
@@ -401,6 +409,15 @@ pub(crate) mod tests {
         assert!(decode(&path, Some(192)).is_some());
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_IMAGE_FILE + 1).unwrap();
         assert!(decode(&path, Some(192)).is_none());
+    }
+
+    /// Windows has already turned a HEIC or AVIF by the time it hands over its pixels.
+    #[test]
+    fn a_heif_is_not_turned_a_second_time() {
+        for exif in 0..=9 {
+            assert_eq!(orientation_to_apply(true, exif), 1, "{exif}");
+            assert_eq!(orientation_to_apply(false, exif), exif);
+        }
     }
 
     #[test]
