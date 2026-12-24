@@ -581,18 +581,27 @@ pub(crate) fn readable(path: &Path) -> std::borrow::Cow<'_, Path> {
     std::borrow::Cow::Borrowed(path)
 }
 
-/// Loads a picture, or for a thumbnail takes the one kept from before. A new one is kept.
-fn load_or_kept(path: &Path, size: u32, keeping: &Keeping) -> Option<egui::ColorImage> {
+/// Runs one read on a loader's thread. A bug that panics there gives what a failed read does, and
+/// the thread carries on with the next.
+fn contained<T: Default>(read: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_default()
+}
+
+/// Loads a picture, or for a thumbnail takes the one kept from before, and says whether it did.
+/// A new one is kept.
+fn load_or_kept(path: &Path, size: u32, keeping: &Keeping) -> (Option<egui::ColorImage>, bool) {
+    #[cfg(test)]
+    crate::resize::planted_fault(path, "panic-reading");
     let store = keeping.store().filter(|_| size == THUMBNAIL_SIZE && crate::thumbstore::storable(path));
     let look = || fs::metadata(path).ok().filter(fs::Metadata::is_file).map(|meta| (meta.len(), meta.modified().ok()));
     let Some((store, stamp)) = store.and_then(|store| Some((store, look()?))) else {
-        return load_image(&readable(path), size);
+        return (load_image(&readable(path), size), false);
     };
     if let Some(kept) = store.get(path, stamp) {
         crate::timings::note_from_store();
-        return Some(egui::ColorImage::from_rgba_unmultiplied([kept.width() as usize, kept.height() as usize], kept.as_raw()));
+        return (Some(rgba_to_color_image(&kept)), true);
     }
-    let image = load_image(path, size)?;
+    let Some(image) = load_image(path, size) else { return (None, false) };
     // Not if the file changed while it was read, as it may be the new picture under the old
     // stamp, nor if thumbnails stopped being kept meanwhile.
     if look() == Some(stamp) && keeping.store().is_some_and(|now| Arc::ptr_eq(&now, &store)) {
@@ -602,7 +611,7 @@ fn load_or_kept(path: &Path, size: u32, keeping: &Keeping) -> Option<egui::Color
             keeping.stored.store(true, Ordering::Relaxed);
         }
     }
-    Some(image)
+    (Some(image), false)
 }
 
 /// The whole picture, or as much of it as the renderer can hold.
@@ -626,7 +635,7 @@ fn work_full(next: &FullRequest, tx: &Sender<Loaded>, ctx: &egui::Context, read:
                 next = woken;
             }
         };
-        let image = read(&key.0, key.2);
+        let image = contained(|| read(&key.0, key.2));
         {
             let Ok(mut next) = lock.lock() else { return };
             match next.as_ref() {
@@ -666,11 +675,12 @@ fn work_clips(next: &ClipQueue, tx: &Sender<Loaded>, ctx: &egui::Context, read: 
             }
         };
         let abandoned = std::cell::Cell::new(false);
-        let clip = read(&key.0, key.1, &|| {
+        let still_wanted = || {
             let wanted = lock.lock().is_ok_and(|next| next.wanted[role].as_ref() == Some(&key));
             abandoned.set(abandoned.get() || !wanted);
             wanted
-        });
+        };
+        let clip = contained(|| read(&key.0, key.1, &still_wanted));
         {
             let Ok(mut next) = lock.lock() else { return };
             // One given up part way, then asked for again, is still waiting and is read afresh.
@@ -702,8 +712,9 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
             Job::Image(key) => {
                 // Timed only while the timings overlay is showing.
                 let started = crate::timings::on().then(Instant::now);
-                let image = load_or_kept(&key.0, key.1, keeping);
-                if let Some(started) = started {
+                let (image, was_kept) = contained(|| load_or_kept(&key.0, key.1, keeping));
+                // One that was kept is counted on its own, and nothing was decoded for it.
+                if let Some(started) = started.filter(|_| !was_kept) {
                     crate::timings::note_decode(started.elapsed());
                 }
                 Loaded::Image(key, image)
@@ -713,11 +724,11 @@ fn work(queue: &(Mutex<Queue>, Condvar), tx: &Sender<Loaded>, ctx: &egui::Contex
                 if !still_wanted() {
                     continue;
                 }
-                let details = load_details(&readable(&path), &still_wanted);
+                let details = contained(|| load_details(&readable(&path), &still_wanted));
                 Loaded::Details(path, stamp, details)
             }
             Job::Page(key) => {
-                let page = crate::system::pdf_page(&readable(&key.0), key.1, key.2).map(|page| (to_color_image(&page.image), page.pages));
+                let page = contained(|| crate::system::pdf_page(&readable(&key.0), key.1, key.2).map(|page| (to_color_image(&page.image), page.pages)));
                 Loaded::Page(key, page)
             }
         };
@@ -1369,6 +1380,72 @@ mod tests {
         assert_eq!(held(&ctx), none + 3);
         assert_eq!(most.load(Ordering::SeqCst), 1);
         assert_eq!(*read.lock().unwrap(), [(PathBuf::from("a"), false), (PathBuf::from("e"), true)]);
+    }
+
+    /// More of them than there are threads, so if one ended its thread none would be left.
+    #[test]
+    fn a_panic_in_reading_a_picture_leaves_its_thread_going() {
+        let dir = crate::decode::tests::sandbox("loader-panic");
+        let mut loader = Loader::new(egui::Context::default());
+        for n in 0..8 {
+            let bad = plain_png(&dir, &format!("panic-reading-{n}.png"), 40, 20);
+            assert_eq!(shown(&mut loader, &bad, THUMBNAIL_SIZE), None);
+        }
+        assert_eq!(shown(&mut loader, &plain_png(&dir, "a.png", 40, 20), THUMBNAIL_SIZE), Some([40, 20]));
+    }
+
+    #[test]
+    fn a_panic_in_reading_a_whole_picture_leaves_its_thread_going() {
+        let ctx = egui::Context::default();
+        let mut loader = Loader::reading_whole_with(ctx.clone(), |path, _| {
+            assert!(path != Path::new("bad"), "planted");
+            Some(egui::ColorImage::filled([5, 1], egui::Color32::RED))
+        });
+        let started = Instant::now();
+        while !matches!(loader.full, Some(FullSlot { done: true, .. })) {
+            loader.poll(&ctx);
+            assert!(loader.full_image(Path::new("bad"), None, 8192).is_none());
+            assert!(started.elapsed() < Duration::from_secs(20), "no answer came");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(whole(&mut loader, &ctx, Path::new("good"), 8192), [5, 1]);
+    }
+
+    #[test]
+    fn a_panic_in_reading_a_clip_leaves_its_thread_going() {
+        let ctx = egui::Context::default();
+        let mut loader = Loader::reading_with(ctx.clone(), load_full, |path, _, _| {
+            assert!(path != Path::new("bad"), "planted");
+            let frame = egui::ColorImage::filled([1, 1], egui::Color32::RED);
+            Some(Clip { frames: vec![frame; 2], delays: vec![Duration::from_millis(100); 2], plays: None })
+        });
+        assert_eq!(moving(&mut loader, &ctx, Path::new("bad"), PREVIEW_SIZE, &[]), 0);
+        assert_eq!(moving(&mut loader, &ctx, Path::new("good"), PREVIEW_SIZE, &[]), 2);
+    }
+
+    /// Does one picture's work on this thread, as timing is switched on for each thread in tests.
+    fn work_once(path: &Path, keeping: &Keeping) {
+        let queue = (Mutex::new(Queue { jobs: vec![Job::Image((path.to_path_buf(), THUMBNAIL_SIZE, None))] }), Condvar::new());
+        // Nobody takes the answer, which ends the work after it.
+        let (tx, _) = std::sync::mpsc::channel();
+        work(&queue, &tx, &egui::Context::default(), &Mutex::new(None), keeping);
+    }
+
+    #[test]
+    fn a_thumbnail_that_was_kept_is_not_counted_as_decoded() {
+        let _figures = crate::timings::test_figures();
+        let dir = crate::decode::tests::sandbox("loader-timed");
+        let path = plain_png(&dir, "a.png", 800, 400);
+        let keeping = Keeping { store: Mutex::new(Some(Arc::new(Store::open(dir.join("kept"), 10 << 20)))), stored: AtomicBool::new(false) };
+        crate::timings::set_on(true);
+        crate::timings::note_folder_start();
+        work_once(&path, &keeping);
+        let made = crate::timings::folder_totals().unwrap();
+        assert!(made.decode_sum > Duration::ZERO && made.from_store == 0);
+        work_once(&path, &keeping);
+        let kept = crate::timings::folder_totals().unwrap();
+        crate::timings::set_on(false);
+        assert_eq!((kept.decode_sum, kept.from_store), (made.decode_sum, 1));
     }
 
     #[test]
