@@ -211,7 +211,7 @@ fn download_tree(provider: &dyn Provider, path: &str, is_dir: bool, size: u64, t
 /// A new, empty folder of this person's own for passing files through: in their own cache folder (not the
 /// temporary folder others can write in), and made fresh, never one that was already there.
 pub fn private_folder(purpose: &str) -> Result<PathBuf, String> {
-    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("Waypoint").join(purpose);
+    let base = crate::own::cache().unwrap_or_else(|| std::env::temp_dir().join("Waypoint")).join(purpose);
     fs::create_dir_all(&base).map_err(|e| fsops::describe_error(&e))?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let folder = base.join(format!("{}-{stamp}", std::process::id()));

@@ -39,6 +39,7 @@ mod menu;
 mod motion;
 mod network;
 mod organize;
+mod own;
 mod player;
 mod pane;
 mod preview;
@@ -152,6 +153,7 @@ fn run(
     let mut native = eframe::NativeOptions {
         viewport,
         persist_window: !taking_picture,
+        persistence_path: own::settings_file(),
         renderer: match choice {
             render::Choice::Modern => eframe::Renderer::Wgpu,
             render::Choice::OpenGl => eframe::Renderer::Glow,

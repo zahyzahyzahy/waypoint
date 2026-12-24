@@ -40,7 +40,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Where the history is kept, beside the search index.
 pub fn default_file() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|dir| dir.join("Waypoint").join("history.json.gz"))
+    crate::own::data().map(|dir| dir.join("history.json.gz"))
 }
 
 /// Milliseconds since 1970.

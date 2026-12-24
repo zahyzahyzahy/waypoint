@@ -36,7 +36,7 @@ const MOST_WAITING_CHANGES: usize = 200_000;
 
 /// Where the index is kept between runs.
 pub fn default_file() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|dir| dir.join("Waypoint").join("index").join("names.wpi"))
+    crate::own::data().map(|dir| dir.join("index").join("names.wpi"))
 }
 
 /// What to index, from the settings. The index's own folder is always left out.

@@ -44,7 +44,7 @@ const LEFTOVER_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Where thumbnails are kept: the system's folder for things that can be made again.
 pub fn folder() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("Waypoint").join("thumbnails"))
+    Some(crate::own::cache()?.join("thumbnails"))
 }
 
 /// Whether a picture's thumbnail may be kept: only for real files, not what's inside an archive,
