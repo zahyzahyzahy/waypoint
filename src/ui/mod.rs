@@ -35,8 +35,6 @@ use crate::view::ViewMode;
 /// The height of a line of text in a row, before spacing.
 pub const ROW_LINE_H: f32 = 20.0;
 pub const GROUP_H: f32 = 30.0;
-/// How long a folder takes to fade in, in seconds.
-const FOLDER_FADE: f32 = 0.16;
 const STATUS_H: f32 = 28.0;
 /// Carbon's is a little shorter, with a hairline above it.
 const FLAT_STATUS_H: f32 = 26.0;
@@ -99,7 +97,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         .frame(Frame::NONE.fill(if p.ledger { p.ground } else if p.flat { p.side } else { p.frosted(p.bar, false) }).inner_margin(Margin::symmetric(10, 0)))
         .show(ui, |ui| bars::status_bar(app, ui));
     let mut show_sidebar = app.sh.show_sidebar;
-    EguiPanel::left("sidebar")
+    let side_panel = EguiPanel::left("sidebar")
         .default_size(210.0)
         .size_range(140.0..=420.0)
         .show_separator_line(!p.ledger)
@@ -110,8 +108,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             Frame::NONE.fill(p.side)
         } else {
             Frame::NONE.fill(p.frosted(p.side, true)).inner_margin(Margin::symmetric(6, 8))
-        })
-        .show_collapsible(ui, &mut show_sidebar, |ui| {
+        });
+    let contents = |ui: &mut Ui| {
             if p.ledger {
                 // The sidebar is a panel of its own, floating on the ground.
                 Frame::NONE
@@ -123,7 +121,13 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             } else {
                 sidebar::sidebar(app, ui);
             }
-        });
+    };
+    // The sidebar slides in and out, unless things aren't to move: then it's there or it isn't.
+    if crate::motion::moves() {
+        side_panel.show_collapsible(ui, &mut show_sidebar, contents);
+    } else if show_sidebar {
+        side_panel.show(ui, contents);
+    }
     app.sh.show_sidebar = show_sidebar;
     CentralPanel::no_frame().show(ui, |ui| {
         let mut rect = ui.max_rect();
@@ -241,9 +245,9 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
     let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect).id_salt(("pane", panel.pane().uid)).layout(Layout::top_down(eframe::egui::Align::LEFT)));
     list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
     // A folder eases in when you arrive, rather than snapping into place.
-    let fade_time = ui.style().animation_time;
+    let fade_time = crate::motion::arrive();
     if fade_time > 0.0 {
-        let arrived = panel.pane().shown_at.elapsed().as_secs_f32() / FOLDER_FADE;
+        let arrived = panel.pane().shown_at.elapsed().as_secs_f32() / fade_time;
         if arrived < 1.0 {
             list_ui.set_opacity(crate::theme::ease(arrived).min(1.0));
             ui.ctx().request_repaint();

@@ -36,6 +36,7 @@ mod keys;
 mod macmenu;
 mod media;
 mod menu;
+mod motion;
 mod network;
 mod organize;
 mod player;

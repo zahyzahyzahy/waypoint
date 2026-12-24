@@ -672,7 +672,13 @@ impl App {
         } else {
             cc.storage.and_then(|s| eframe::get_value(s, SAVE_KEY)).unwrap_or_default()
         };
+        // A first run follows the system where it has been asked to move things less. Picture
+        // runs don't, so they come out the same on every computer.
+        let first_run = saved.settings.is_none() && options.screenshot.is_none();
         let mut settings = saved.settings.unwrap_or_default();
+        if first_run && crate::system::prefers_reduced_motion() {
+            settings.set_motion(crate::settings::Motion::Reduced);
+        }
         // Development only: pictures of the search index, kept in memory so nothing is saved.
         #[cfg(debug_assertions)]
         if let Some(root) = std::env::var_os("WAYPOINT_INDEX") {

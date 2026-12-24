@@ -264,11 +264,6 @@ pub fn own_title_bar() -> bool {
 pub const MAC_BUTTONS_W: f32 = 78.0;
 pub const MAC_TITLE_H: f32 = 28.0;
 
-/// How long things take to ease between states, in seconds.
-pub const ANIMATION_TIME: f32 = 0.14;
-/// The same with lively motion, which leaves room for a small overshoot.
-pub const ANIMATION_TIME_LIVELY: f32 = 0.22;
-
 static LIVELY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Eases a movement that's `t` of the way through (0 to 1): a smooth stop, or with lively motion
@@ -489,9 +484,9 @@ pub fn set_blur_active(on: bool) {
 
 pub fn apply_settings(settings: &Settings, palette: &Palette, ctx: &egui::Context) {
     ctx.set_zoom_factor(settings.ui_scale());
-    let animations = settings.animations;
-    let lively = animations && settings.lively_motion;
-    LIVELY.store(lively, Ordering::Relaxed);
+    let motion = settings.motion_level();
+    crate::motion::set(motion);
+    LIVELY.store(motion == crate::settings::Motion::Lively, Ordering::Relaxed);
     set_icon_pack(&settings.icon_pack);
     // Lets an icon pack be looked at while developing, without changing saved settings.
     if cfg!(debug_assertions) {
@@ -503,8 +498,9 @@ pub fn apply_settings(settings: &Settings, palette: &Palette, ctx: &egui::Contex
     FLAT.store(palette.flat, Ordering::Relaxed);
     let tooltips = settings.tooltips;
     ctx.all_styles_mut(|style| {
-        style.animation_time = if lively { ANIMATION_TIME_LIVELY } else if animations { ANIMATION_TIME } else { 0.0 };
-        style.scroll_animation = if animations { egui::style::ScrollAnimation::new(1500.0, egui::Rangef::new(0.1, 0.25)) } else { egui::style::ScrollAnimation::none() };
+        style.animation_time = crate::motion::fade();
+        // Scrolling to a place is a movement, so it's left out when things don't move.
+        style.scroll_animation = if crate::motion::moves() { egui::style::ScrollAnimation::new(1500.0, egui::Rangef::new(0.1, 0.25)) } else { egui::style::ScrollAnimation::none() };
         style.interaction.selectable_labels = false;
         style.spacing.button_padding = vec2(8.0, 4.0);
         style.spacing.menu_margin = egui::Margin::same(5);

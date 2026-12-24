@@ -560,3 +560,27 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
+
+/// Whether the system has been asked to move things less: "Reduce motion" on a Mac, "Animation
+/// effects" switched off on Windows. Waypoint starts out on reduced motion where it has.
+pub fn prefers_reduced_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2_app_kit::NSWorkspace;
+        let workspace = NSWorkspace::sharedWorkspace();
+        let reduce: bool = unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] };
+        reduce
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+        let mut animated = windows::core::BOOL(1);
+        let asked = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(std::ptr::from_mut(&mut animated).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+        asked.is_ok() && !animated.as_bool()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}

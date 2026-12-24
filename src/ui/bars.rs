@@ -62,6 +62,7 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let room = room - gap - buttons;
     let tab_w = (room / count as f32).clamp(70.0, 200.0);
     let start = full.left() + if p.flat { 0.0 } else { 6.0 } + gap;
+    let (lefts, widths, tabs_end) = tab_places(ui, panel, start, tab_w);
     // The bare part of the strip moves the window wherever it stands in for the title bar.
     let moves_window = mac || own_bar;
     let strip = ui.interact(full, gid(("tab-strip", panel.id)), if moves_window { Sense::click_and_drag() } else { Sense::click() });
@@ -81,7 +82,7 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         // In Ledger a tab is a card with the same room above and below, so what's in it sits in
         // the middle of the strip. The panel's edge takes a little off the top, hence the half.
         let (tab_top, tab_bottom) = if p.ledger { (full.top() + LEDGER_TAB_GAP + 0.5, full.bottom() - LEDGER_TAB_GAP + 0.5) } else { (top, full.bottom()) };
-        let rect = Rect::from_min_max(pos2(start + index as f32 * tab_w, tab_top), pos2(start + (index + 1) as f32 * tab_w, tab_bottom));
+        let rect = Rect::from_min_max(pos2(lefts[index], tab_top), pos2(lefts[index] + widths[index], tab_bottom));
         let response = ui.interact(rect, gid(("tab", panel.id, index)), Sense::click_and_drag());
         response.dnd_set_drag_payload(TabDrag { panel: panel.id, index });
         let active = index == panel.active;
@@ -116,6 +117,10 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
             ui.painter().rect_filled(rect.shrink2(vec2(1.0, 0.0)), CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }, fill);
         }
 
+        // A tab that's still growing in has no room yet for what goes in it.
+        if widths[index] < tab_w * 0.6 {
+            continue;
+        }
         let label = panel.tabs[index].title();
         let color = if active { p.text } else { p.dim };
         let icon = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(13.0, 13.0));
@@ -169,7 +174,7 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     }
 
     let plus_y = if p.ledger { full.center().y + 0.5 } else { (top + full.bottom()) / 2.0 };
-    let plus = Rect::from_center_size(pos2(start + count as f32 * tab_w + 16.0, plus_y), vec2(22.0, 22.0));
+    let plus = Rect::from_center_size(pos2(tabs_end + 16.0, plus_y), vec2(22.0, 22.0));
     let plus_tip = tip_for(sh, "New tab", Action::NewTab);
     let plus_response = ui.interact(plus, gid(("tab-new", panel.id)), Sense::click()).on_hover_text(plus_tip);
     if plus_response.hovered() {
@@ -183,6 +188,72 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     if buttons > 0.0 {
         super::chrome::window_buttons(ui, &p, full);
     }
+}
+
+/// Where each tab starts and how wide it is, and where the row of them ends. `grown` is how far
+/// each has grown in (0 to 1); `gaps` are tabs just closed, as the place they were at and how
+/// much of their width is still closing up.
+fn lay_out_tabs(start: f32, tab_w: f32, grown: &[f32], gaps: &[(usize, f32)]) -> (Vec<f32>, Vec<f32>, f32) {
+    let gap_before = |place: usize| gaps.iter().filter(|(at, _)| *at == place).map(|(_, left)| left.clamp(0.0, 1.0) * tab_w).sum::<f32>();
+    let mut x = start;
+    let (mut lefts, mut widths) = (Vec::with_capacity(grown.len()), Vec::with_capacity(grown.len()));
+    for (index, part) in grown.iter().enumerate() {
+        x += gap_before(index);
+        let width = tab_w * part.clamp(0.0, 1.0);
+        lefts.push(x);
+        widths.push(width);
+        x += width;
+    }
+    // Tabs closed from the end, and any whose place is past the end by now.
+    x += gaps.iter().filter(|(at, _)| *at >= grown.len()).map(|(_, left)| left.clamp(0.0, 1.0) * tab_w).sum::<f32>();
+    (lefts, widths, x)
+}
+
+/// A tab that was here a moment ago: where it was, and which it was.
+#[derive(Clone)]
+struct ClosedTab {
+    place: usize,
+    uid: u64,
+}
+
+/// Lays the tabs out, growing new ones in and closing up the room that closed ones leave, so
+/// the rest slide over rather than jump. With motion off or reduced, tabs are simply in place.
+fn tab_places(ui: &Ui, panel: &Panel, start: f32, tab_w: f32) -> (Vec<f32>, Vec<f32>, f32) {
+    let ctx = ui.ctx().clone();
+    let memory = gid(("tab-places", panel.id));
+    let now: Vec<u64> = panel.tabs.iter().map(|tab| tab.uid).collect();
+    // The tabs there when the window opens are just there; only later ones grow in.
+    let before: Option<Vec<u64>> = ctx.data(|data| data.get_temp(memory));
+    let grown: Vec<f32> = now
+        .iter()
+        .map(|uid| {
+            let id = gid(("tab-grown", panel.id, *uid));
+            if before.is_some() { crate::motion::grow(&ctx, id, 0.0, 1.0) } else { crate::motion::toward(&ctx, id, 1.0) }
+        })
+        .collect();
+    let mut closed: Vec<ClosedTab> = ctx.data(|data| data.get_temp(memory.with("closed"))).unwrap_or_default();
+    if crate::motion::moves() {
+        for (place, uid) in before.iter().flatten().enumerate() {
+            if !now.contains(uid) && !closed.iter().any(|tab| tab.uid == *uid) {
+                // Its place among the tabs still here.
+                let place = before.iter().flatten().take(place).filter(|other| now.contains(other)).count();
+                closed.push(ClosedTab { place, uid: *uid });
+            }
+        }
+    } else {
+        closed.clear();
+    }
+    let mut gaps = Vec::new();
+    closed.retain(|tab| {
+        let left = crate::motion::grow(&ctx, gid(("tab-closing", panel.id, tab.uid)), 1.0, 0.0);
+        gaps.push((tab.place, left));
+        left > 0.001
+    });
+    ctx.data_mut(|data| {
+        data.insert_temp(memory, now);
+        data.insert_temp(memory.with("closed"), closed);
+    });
+    lay_out_tabs(start, tab_w, &grown, &gaps)
 }
 
 fn tab_menu(ui: &mut Ui, sh: &mut Shared, panel: u64, index: usize, pinned: bool) {
@@ -1160,4 +1231,29 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_sit_side_by_side_and_make_room_for_ones_growing_and_closing() {
+        // Three settled tabs.
+        let (lefts, widths, end) = lay_out_tabs(10.0, 100.0, &[1.0, 1.0, 1.0], &[]);
+        assert_eq!(lefts, vec![10.0, 110.0, 210.0]);
+        assert_eq!(widths, vec![100.0, 100.0, 100.0]);
+        assert_eq!(end, 310.0);
+        // The middle one half grown: the last starts where it ends.
+        let (lefts, widths, end) = lay_out_tabs(10.0, 100.0, &[1.0, 0.5, 1.0], &[]);
+        assert_eq!((lefts[2], widths[1], end), (160.0, 50.0, 260.0));
+        // One just closed between the two left, a quarter of it still to close up.
+        let (lefts, _, end) = lay_out_tabs(0.0, 100.0, &[1.0, 1.0], &[(1, 0.25)]);
+        assert_eq!((lefts[1], end), (125.0, 225.0));
+        // The last tab closed: the row's end, where the new-tab button sits, eases back.
+        let (_, _, end) = lay_out_tabs(0.0, 100.0, &[1.0], &[(1, 0.5)]);
+        assert_eq!(end, 150.0);
+        // Nothing open at all is no trouble.
+        assert_eq!(lay_out_tabs(5.0, 100.0, &[], &[]).2, 5.0);
+    }
 }

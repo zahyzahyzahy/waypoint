@@ -77,7 +77,7 @@ pub fn draw_pane(ui: &mut Ui, pane: &mut Pane, sh: &mut Shared, is_active: bool)
     };
 
     // Icons ease to their new size when zooming.
-    let zoom_time = (ui.style().animation_time * 1.4).max(0.001);
+    let zoom_time = crate::motion::slide().max(0.001);
     let shown_zoom = ui.ctx().animate_value_with_time(gid(("content-zoom", pane.uid)), pane.view_settings.content_zoom, zoom_time);
     let row_h = row_height(&sh.settings, mode, shown_zoom);
     let columns = match mode {
@@ -826,7 +826,7 @@ fn draw_cell(ui: &mut Ui, cell: Rect, response: &Response, entry: &Entry, cx: &I
     let p = sh.palette;
     // In the new styles a tile rises a little toward the pointer, on a soft shadow.
     let cell = if p.lift > 0.0 {
-        let rise = ui.ctx().animate_bool_with_time_and_easing(response.id.with("rise"), response.hovered(), ui.style().animation_time * 1.6, crate::theme::ease);
+        let rise = ui.ctx().animate_bool_with_time_and_easing(response.id.with("rise"), response.hovered(), crate::motion::slide(), crate::theme::ease);
         if rise > 0.0 {
             let raised = cell.translate(vec2(0.0, -3.0 * rise));
             p.paint_shadow(ui.painter(), raised, p.radius + 1.0, rise);

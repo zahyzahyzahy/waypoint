@@ -52,7 +52,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             needle.is_empty() || fsops::fuzzy_score(&needle, &label.to_lowercase()).is_some() || keywords.contains(&needle)
         };
 
-        if section(ui, sh, "Bookmarks") {
+        section(ui, sh, "Bookmarks", |ui, sh| {
             if sh.bookmarks.is_empty() && needle.is_empty() {
                 let hint = text_galley(ui, "Right-click a folder to bookmark it", 12.0, p.faint, ui.available_width() - 16.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
@@ -67,12 +67,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 let response = place_row(ui, sh, state, "Bookmarks", &label, &path, Some(Icon::Star), path == current);
                 place_menu(ui, &response, sh, &path, PlaceKind::Bookmark);
             }
-        }
+        });
 
         saved_searches(ui, sh, &matches, &active_collection);
 
         ui.add_space(6.0);
-        if section(ui, sh, "Storage") {
+        section(ui, sh, "Storage", |ui, sh| {
             let computer = PathBuf::from(fsextra::COMPUTER);
             if matches("Computer", "root drives this pc") {
                 let response = place_row(ui, sh, fsextra::PlaceState::Here, "Storage", "Computer", &computer, Some(Icon::Computer), computer == current);
@@ -115,10 +115,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     }
                 }
             }
-        }
+        });
 
         ui.add_space(6.0);
-        if section(ui, sh, "Network") {
+        section(ui, sh, "Network", |ui, sh| {
             for share in sh.shares.clone() {
                 let key = share.address.to_lowercase();
                 let label = network::parse_address(&share.address).map_or_else(|_| share.address.clone(), |address| address.label());
@@ -168,10 +168,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     sh.pending.push(Action::ConnectShare);
                 }
             }
-        }
+        });
 
         ui.add_space(6.0);
-        if section(ui, sh, "Remote") {
+        section(ui, sh, "Remote", |ui, sh| {
             for profile in sh.settings.remotes.clone() {
                 if !matches(&profile.name, "remote server sftp ftp webdav s3 cloud") {
                     continue;
@@ -199,19 +199,19 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     sh.pending.push(Action::RemoteStorage);
                 }
             }
-        }
+        });
 
         ui.add_space(6.0);
-        if section(ui, sh, "GitHub") {
+        section(ui, sh, "GitHub", |ui, sh| {
             let repositories = PathBuf::from(crate::github::ROOT);
             if matches("My repositories", "github git repo code") {
                 let response = place_row(ui, sh, fsextra::PlaceState::Here, "GitHub", "My repositories", &repositories, Some(Icon::Repo), current == repositories);
                 place_menu(ui, &response, sh, &repositories, PlaceKind::Plain);
             }
-        }
+        });
 
         ui.add_space(6.0);
-        if section(ui, sh, "Places") {
+        section(ui, sh, "Places", |ui, sh| {
             for place in sh.places.clone() {
                 if !matches(&place.label, "") {
                     continue;
@@ -230,10 +230,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     menu_item(ui, sh, "Empty the trash…", Action::EmptyTrash);
                 });
             }
-        }
+        });
 
         ui.add_space(6.0);
-        if section(ui, sh, "Recent") {
+        section(ui, sh, "Recent", |ui, sh| {
             let limit = if needle.is_empty() { RECENTS_SHOWN } else { usize::MAX };
             let recents: Vec<PathBuf> = sh.recents.iter().filter(|path| matches(&name_of(path), "")).take(limit).cloned().collect();
             for path in recents {
@@ -241,11 +241,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 let response = place_row(ui, sh, fsextra::PlaceState::Here, "Recent", &label, &path, Some(Icon::Clock), path == current);
                 place_menu(ui, &response, sh, &path, PlaceKind::Recent);
             }
-        }
+        });
 
         if tabs.len() > 1 || many_panels {
             ui.add_space(6.0);
-            if section(ui, sh, "Open tabs") {
+            section(ui, sh, "Open tabs", |ui, sh| {
                 for (panel, index, title, _) in &tabs {
                     if !matches(title, "") {
                         continue;
@@ -263,7 +263,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                         sh.requests.push(Request::ActivateTab(*panel, *index));
                     }
                 }
-            }
+            });
         }
     });
 }
@@ -278,9 +278,7 @@ fn saved_searches(ui: &mut Ui, sh: &mut Shared, matches: &dyn Fn(&str, &str) -> 
             continue;
         }
         ui.add_space(6.0);
-        if !section(ui, sh, title) {
-            continue;
-        }
+        section(ui, sh, title, |ui, sh| {
         if collections && sh.index.is_none() {
             let tip = "Collections come from the search index. Click to turn it on";
             let response = command_row(ui, sh, "index-off", "The search index is off", Icon::Hidden, false).on_hover_text(tip);
@@ -316,6 +314,7 @@ fn saved_searches(ui: &mut Ui, sh: &mut Shared, matches: &dyn Fn(&str, &str) -> 
                 }
             });
         }
+        });
     }
 }
 
@@ -390,6 +389,8 @@ fn storage_bar(ui: &mut Ui, response: &Response, p: &crate::theme::Palette, used
     } else {
         Rect::from_min_size(pos2(left, row.bottom() - 4.0), vec2(width, 2.5))
     };
+    // A bar fills from empty when it first shows, and eases over when the figure changes.
+    let used = crate::motion::grow(ui.ctx(), response.id.with("fill"), 0.0, used);
     super::meter(ui, bar, used, p, 1.0);
 }
 
@@ -433,9 +434,9 @@ fn row_pad(p: &crate::theme::Palette) -> f32 {
 }
 
 /// A heading that opens and closes its section. Returns whether it's open.
-fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
+fn section(ui: &mut Ui, sh: &mut Shared, title: &str, body: impl FnOnce(&mut Ui, &mut Shared)) {
     if sh.settings.hidden_sections.iter().any(|name| name == title) {
-        return false;
+        return;
     }
     let p = sh.palette;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if p.flat { 26.0 } else { 22.0 }), Sense::hover());
@@ -445,7 +446,7 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
     let arrow_x = if p.flat { rect.right() - 13.0 } else { rect.left() + 8.0 };
     let arrow = Rect::from_center_size(pos2(arrow_x, rect.center().y), vec2(9.0, 9.0));
     draw_icon(ui.painter(), arrow, if open { Icon::Collapse } else { Icon::Expand }, p.faint);
-    let color = if p.ledger { if response.hovered() { p.text } else { p.group } } else if p.flat { if response.hovered() { p.text } else { p.group } } else if response.hovered() { p.dim } else { p.faint };
+    let color = if p.ledger || p.flat { if response.hovered() { p.text } else { p.group } } else if response.hovered() { p.dim } else { p.faint };
     let (size, text_left) = if p.flat { (12.0, rect.left() + FLAT_PAD) } else { (11.5, rect.left() + 16.0) };
     let galley = super::label_galley(ui, &p, title, size, color, rect.width() - 26.0);
     paint_centered_y(ui, rect, text_left, galley);
@@ -456,7 +457,32 @@ fn section(ui: &mut Ui, sh: &mut Shared, title: &str) -> bool {
             sh.collapsed_sections.remove(title);
         }
     }
-    open
+
+    // The rows slide open and closed under the heading. While they do, they're drawn whole and
+    // shown through a window as tall as the part that's open so far.
+    let id = response.id.with("open");
+    let openness = crate::motion::toward(ui.ctx(), id, if open { 1.0 } else { 0.0 });
+    if openness <= 0.0 {
+        return;
+    }
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    if openness >= 1.0 {
+        body(ui, sh);
+        let height = ui.cursor().top() - top.y;
+        ui.data_mut(|data| data.insert_temp(id, height));
+        return;
+    }
+    let whole: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.0);
+    let shown = Rect::from_min_size(top, vec2(width, whole * openness.min(1.0)));
+    let room = Rect::from_min_size(top, vec2(width, whole.max(1.0) + 2000.0));
+    let mut child = ui.new_child(eframe::egui::UiBuilder::new().max_rect(room).layout(eframe::egui::Layout::top_down(eframe::egui::Align::LEFT)));
+    child.set_clip_rect(shown.intersect(ui.clip_rect()));
+    child.set_opacity(openness.clamp(0.0, 1.0));
+    body(&mut child, sh);
+    let height = child.cursor().top() - top.y;
+    ui.data_mut(|data| data.insert_temp(id, height));
+    ui.allocate_rect(shown, Sense::hover());
 }
 
 /// One sidebar row. With no icon given, it shows a folder.

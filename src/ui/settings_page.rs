@@ -231,10 +231,11 @@ fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsStat
     heading(ui, "Style", cx.accent);
     fx.restyle |= style_picker(ui, cx, s);
     fx.restyle |= icon_pack_picker(ui, cx, s);
-    let mut motion = if !s.animations { 0 } else if s.lively_motion { 2 } else { 1 };
-    if cx.choice(ui, "Motion", "How things move as they open, change and settle.", &mut motion, &[(0, "Off"), (1, "Gentle"), (2, "Lively, a little springy")]) {
-        s.animations = motion > 0;
-        s.lively_motion = motion == 2;
+    use crate::settings::Motion;
+    let mut motion = s.motion_level();
+    let choices = [(Motion::Off, "Off"), (Motion::Reduced, "Reduced: fades only"), (Motion::Fast, "Fast"), (Motion::Lively, "Lively, a little springy")];
+    if cx.choice(ui, "Motion", "How things move as they open, change and settle. Reduced keeps the quick fades and stops everything sliding, growing and shrinking.", &mut motion, &choices) {
+        s.set_motion(motion);
         fx.restyle = true;
     }
 

@@ -94,9 +94,12 @@ pub struct Settings {
     pub mono_font: String,
     /// Added above and below each row, 1 to 10.
     pub spacing: f32,
+    /// The two settings Motion was before it had four choices. Still read from older saves, and
+    /// still written, so an older Waypoint reading these settings moves as much as it can.
     pub animations: bool,
-    /// Springier, slightly slower movement when animations are on.
     pub lively_motion: bool,
+    /// How much moves. Nothing here means a save from before this was a setting.
+    pub motion: Option<Motion>,
     /// The icon pack's name, from theme::ICON_PACKS.
     pub icon_pack: String,
     pub round_corners: bool,
@@ -226,6 +229,18 @@ impl IndexSettings {
     }
 }
 
+/// How much moves as things open, change and settle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Motion {
+    Off,
+    /// Fades only: nothing slides, grows or shrinks.
+    Reduced,
+    #[default]
+    Fast,
+    /// Springy, and a little slower so the spring can be seen.
+    Lively,
+}
+
 const IS_MAC: bool = cfg!(target_os = "macos");
 /// A Mac's text looks right a little larger: its usual interface size is 13 pixels, not 12.
 pub const DEFAULT_FONT_SIZE: f32 = if IS_MAC { 10.0 } else { 9.0 };
@@ -257,6 +272,24 @@ impl Settings {
     /// How many bytes the thumbnails kept between runs may take.
     pub fn thumbnail_limit_bytes(&self) -> u64 {
         u64::from(self.thumbnail_limit_mb.clamp(*THUMBNAIL_LIMIT_RANGE.start(), *THUMBNAIL_LIMIT_RANGE.end())) << 20
+    }
+
+    /// How much moves: what was chosen, or for an older save what its two settings come to.
+    /// Gentle, as it was called, is Fast now.
+    pub fn motion_level(&self) -> Motion {
+        self.motion.unwrap_or(if !self.animations {
+            Motion::Off
+        } else if self.lively_motion {
+            Motion::Lively
+        } else {
+            Motion::Fast
+        })
+    }
+
+    pub fn set_motion(&mut self, level: Motion) {
+        self.motion = Some(level);
+        self.animations = level != Motion::Off;
+        self.lively_motion = level == Motion::Lively;
     }
 
     /// Gives settings saved by an older version the look newer ones start with.
@@ -309,6 +342,7 @@ impl Default for Settings {
             spacing: DEFAULT_SPACING,
             animations: true,
             lively_motion: false,
+            motion: None,
             icon_pack: "Phosphor".to_owned(),
             round_corners: true,
             follow_system_theme: IS_MAC,
@@ -606,6 +640,24 @@ mod tests {
         let settings = Settings { font_size: 9.0, ui_zoom: 200.0, ..Settings::default() };
         let plain = Settings { font_size: 9.0, ui_zoom: 100.0, ..Settings::default() };
         assert!((settings.ui_scale() - plain.ui_scale() * 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn motion_follows_what_was_chosen_and_older_saves_keep_their_meaning() {
+        let old = |animations, lively_motion| Settings { animations, lively_motion, motion: None, ..Settings::default() }.motion_level();
+        assert_eq!(old(false, false), Motion::Off);
+        assert_eq!(old(false, true), Motion::Off);
+        assert_eq!(old(true, true), Motion::Lively);
+        assert_eq!(old(true, false), Motion::Fast, "Gentle became Fast");
+        assert_eq!(Settings::default().motion_level(), Motion::Fast);
+        let mut settings = Settings::default();
+        settings.set_motion(Motion::Reduced);
+        assert_eq!(settings.motion_level(), Motion::Reduced);
+        assert!(settings.animations && !settings.lively_motion);
+        let saved = ron::to_string(&settings).unwrap();
+        assert_eq!(ron::from_str::<Settings>(&saved).unwrap().motion_level(), Motion::Reduced);
+        let before: Settings = ron::from_str("(animations: false)").unwrap();
+        assert_eq!(before.motion_level(), Motion::Off);
     }
 
     #[test]
