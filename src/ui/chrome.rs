@@ -26,10 +26,6 @@ pub fn at_top_right(ui: &Ui, rect: Rect) -> bool {
     rect.right() >= window.right() - SLACK && rect.top() <= window.top() + SLACK
 }
 
-fn maximized(ui: &Ui) -> bool {
-    ui.input(|i| i.viewport().maximized.unwrap_or(false))
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Button {
     Minimize,
@@ -37,30 +33,40 @@ enum Button {
     Close,
 }
 
-/// Minimise, maximise or restore, and close, at the right end of `strip`.
-pub fn window_buttons(ui: &mut Ui, p: &Palette, strip: Rect) {
-    let zoomed = maximized(ui);
-    let buttons = [(Button::Minimize, "Minimise"), (Button::Maximize, if zoomed { "Restore" } else { "Maximise" }), (Button::Close, "Close")];
-    for (at, (button, tip)) in buttons.into_iter().enumerate() {
-        let left = strip.right() - BUTTON_W * (3 - at) as f32;
-        let rect = Rect::from_min_size(pos2(left, strip.top()), vec2(BUTTON_W, strip.height()));
-        let response = ui.interact(rect, gid(("window-button", at)), Sense::click()).on_hover_text(tip);
-        let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
-        let closing = button == Button::Close;
-        if lit > 0.0 {
-            let fill = if closing { CLOSE_RED } else { p.hover };
-            ui.painter().rect_filled(rect, 0.0, fill.gamma_multiply(lit));
+/// Minimise, maximise or restore, and close, at the right end of `strip`. They sit above
+/// everything else in the window, dialogs included, as the system's own buttons would: the window
+/// can always be closed or put away, and nothing shows through from under them.
+pub fn window_buttons(ctx: &egui::Context, p: &Palette, strip: Rect) {
+    let zoomed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let size = vec2(3.0 * BUTTON_W, strip.height());
+    let corner = pos2(strip.right() - size.x, strip.top());
+    egui::Area::new(gid("window-buttons")).order(egui::Order::Debug).fixed_pos(corner).constrain(false).fade_in(false).show(ctx, |ui| {
+        let (all, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().rect_filled(all, 0.0, p.side);
+        if p.flat {
+            ui.painter().hline(all.x_range(), all.bottom() - 0.5, Stroke::new(1.0, p.border));
         }
-        let color = if closing && response.hovered() { Color32::WHITE } else if response.hovered() { p.text } else { p.dim };
-        paint_glyph(ui, rect.center(), button, zoomed, color);
-        if response.clicked() {
-            ui.ctx().send_viewport_cmd(match button {
-                Button::Minimize => ViewportCommand::Minimized(true),
-                Button::Maximize => ViewportCommand::Maximized(!zoomed),
-                Button::Close => ViewportCommand::Close,
-            });
+        let buttons = [(Button::Minimize, "Minimise"), (Button::Maximize, if zoomed { "Restore" } else { "Maximise" }), (Button::Close, "Close")];
+        for (at, (button, tip)) in buttons.into_iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(all.left() + BUTTON_W * at as f32, all.top()), vec2(BUTTON_W, all.height()));
+            let response = ui.interact(rect, gid(("window-button", at)), Sense::click()).on_hover_text(tip);
+            let lit = ui.ctx().animate_bool(response.id.with("lit"), response.hovered());
+            let closing = button == Button::Close;
+            if lit > 0.0 {
+                let fill = if closing { CLOSE_RED } else { p.hover };
+                ui.painter().rect_filled(rect, 0.0, fill.gamma_multiply(lit));
+            }
+            let color = if closing && response.hovered() { Color32::WHITE } else if response.hovered() { p.text } else { p.dim };
+            paint_glyph(ui, rect.center(), button, zoomed, color);
+            if response.clicked() {
+                ui.ctx().send_viewport_cmd(match button {
+                    Button::Minimize => ViewportCommand::Minimized(true),
+                    Button::Maximize => ViewportCommand::Maximized(!zoomed),
+                    Button::Close => ViewportCommand::Close,
+                });
+            }
         }
-    }
+    });
 }
 
 /// The marks on the buttons, ten points across and one thin line, as Windows draws them.
@@ -94,60 +100,53 @@ fn paint_glyph(ui: &Ui, center: egui::Pos2, button: Button, zoomed: bool, color:
     }
 }
 
+/// The strips along a window's edges, and the squares at its corners, that resize it, each with
+/// the way it pulls. Corners come first: they lie over the ends of the edges.
+fn bands(window: Rect) -> [(Rect, ResizeDirection); 8] {
+    let (left, right, top, bottom) = (window.left(), window.right(), window.top(), window.bottom());
+    let square = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(CORNER, CORNER));
+    [
+        (square(left, top), ResizeDirection::NorthWest),
+        (square(right - CORNER, top), ResizeDirection::NorthEast),
+        (square(left, bottom - CORNER), ResizeDirection::SouthWest),
+        (square(right - CORNER, bottom - CORNER), ResizeDirection::SouthEast),
+        (Rect::from_min_max(pos2(left + CORNER, top), pos2(right - CORNER, top + EDGE)), ResizeDirection::North),
+        (Rect::from_min_max(pos2(left + CORNER, bottom - EDGE), pos2(right - CORNER, bottom)), ResizeDirection::South),
+        (Rect::from_min_max(pos2(left, top + CORNER), pos2(left + EDGE, bottom - CORNER)), ResizeDirection::West),
+        (Rect::from_min_max(pos2(right - EDGE, top + CORNER), pos2(right, bottom - CORNER)), ResizeDirection::East),
+    ]
+}
+
 /// Which way a press at `pointer` resizes a window filling `window`, if it's on an edge or corner.
-pub fn resize_direction(window: Rect, pointer: egui::Pos2) -> Option<ResizeDirection> {
-    if !window.contains(pointer) {
-        return None;
-    }
-    let near = |distance: f32, reach: f32| distance < reach;
-    let (left, right) = (pointer.x - window.left(), window.right() - pointer.x);
-    let (top, bottom) = (pointer.y - window.top(), window.bottom() - pointer.y);
-    // A corner reaches further along each edge than the edge reaches in.
-    let corner = |a: f32, b: f32| (near(a, EDGE) && near(b, CORNER)) || (near(a, CORNER) && near(b, EDGE));
-    Some(if corner(top, left) {
-        ResizeDirection::NorthWest
-    } else if corner(top, right) {
-        ResizeDirection::NorthEast
-    } else if corner(bottom, left) {
-        ResizeDirection::SouthWest
-    } else if corner(bottom, right) {
-        ResizeDirection::SouthEast
-    } else if near(top, EDGE) {
-        ResizeDirection::North
-    } else if near(bottom, EDGE) {
-        ResizeDirection::South
-    } else if near(left, EDGE) {
-        ResizeDirection::West
-    } else if near(right, EDGE) {
-        ResizeDirection::East
-    } else {
-        return None;
-    })
+#[cfg(test)]
+fn resize_direction(window: Rect, pointer: egui::Pos2) -> Option<ResizeDirection> {
+    bands(window).into_iter().find(|(band, _)| band.contains(pointer)).map(|(_, direction)| direction)
 }
 
 /// Lets the window's edges and corners resize it, as the frame the system would have drawn does.
-/// A maximised or full-screen window has no edges to pull. Call before anything else is drawn, so
-/// nothing under an edge also takes the press.
-pub fn resize_bands(ui: &Ui) {
-    let fixed = ui.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false));
+/// Each is a strip of its own above everything else in the window, so a press on one goes to it
+/// alone and never also to a button or row that reaches the edge beneath it. A maximised or
+/// full-screen window has no edges to pull.
+pub fn resize_bands(ctx: &egui::Context) {
+    let fixed = ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false));
     if fixed {
         return;
     }
-    let window = ui.ctx().content_rect();
-    let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) else { return };
-    let Some(direction) = resize_direction(window, pointer) else { return };
-    // Don't take over while something is already being dragged across the edge.
-    if ui.input(|i| i.pointer.any_down() && !i.pointer.any_pressed()) {
-        return;
-    }
-    ui.ctx().set_cursor_icon(match direction {
-        ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
-        ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
-        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
-        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
-    });
-    if ui.input(|i| i.pointer.primary_pressed()) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(direction));
+    for (at, (band, direction)) in bands(ctx.content_rect()).into_iter().enumerate() {
+        egui::Area::new(gid(("resize-band", at))).order(egui::Order::Debug).fixed_pos(band.min).constrain(false).fade_in(false).show(ctx, |ui| {
+            let (_, response) = ui.allocate_exact_size(band.size(), Sense::click_and_drag());
+            if response.hovered() || response.is_pointer_button_down_on() {
+                ui.ctx().set_cursor_icon(match direction {
+                    ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+                    ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
+                    ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+                    ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
+                });
+            }
+            if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(direction));
+            }
+        });
     }
 }
 
@@ -164,11 +163,17 @@ mod tests {
         assert!(matches!(at(400.0, 1.0), Some(ResizeDirection::North)));
         assert!(matches!(at(400.0, 598.0), Some(ResizeDirection::South)));
         assert!(matches!(at(2.0, 8.0), Some(ResizeDirection::NorthWest)));
+        assert!(matches!(at(8.0, 2.0), Some(ResizeDirection::NorthWest)));
         assert!(matches!(at(792.0, 2.0), Some(ResizeDirection::NorthEast)));
         assert!(matches!(at(3.0, 597.0), Some(ResizeDirection::SouthWest)));
         assert!(matches!(at(797.0, 592.0), Some(ResizeDirection::SouthEast)));
         assert!(at(400.0, 300.0).is_none());
         assert!(at(400.0, 8.0).is_none(), "just inside the top edge is the tab strip's");
         assert!(at(-5.0, 300.0).is_none());
+        // No two of them overlap, so a press belongs to one alone.
+        let all = bands(window);
+        for (index, (band, _)) in all.iter().enumerate() {
+            assert!(all.iter().skip(index + 1).all(|(other, _)| !band.intersects(*other) || band.intersect(*other).area() == 0.0));
+        }
     }
 }

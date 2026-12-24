@@ -87,9 +87,6 @@ pub fn subfolders_of(dir: &Path) -> Vec<String> {
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
     let p = app.sh.palette;
-    if crate::theme::own_title_bar() {
-        chrome::resize_bands(ui);
-    }
 
     EguiPanel::bottom("status")
         .exact_size(if p.flat { FLAT_STATUS_H } else { STATUS_H })
@@ -151,6 +148,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     remote::window(app, &ui.ctx().clone());
     apps::window(app, &ui.ctx().clone());
     overlays::modal(app, ui);
+    if crate::theme::own_title_bar() {
+        chrome::resize_bands(ui.ctx());
+    }
 }
 
 fn draw_node(ui: &mut Ui, node: &mut Node, panels: &mut [Panel], sh: &mut Shared, rect: Rect) {
@@ -275,7 +275,14 @@ fn draw_panel(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, rect: Rect) {
 /// Divides the panel's body between the list and the inspector, which can be dragged to resize.
 fn split_for_inspector(ui: &mut Ui, panel: &mut Panel, sh: &Shared, body: Rect) -> (Rect, Option<Rect>) {
     // It slides in and out rather than appearing all at once.
-    let opened = ui.ctx().animate_bool(gid(("inspector-open", panel.id)), panel.inspector.open);
+    // Where things aren't to move, it's simply open or shut.
+    let opened = if crate::motion::moves() {
+        ui.ctx().animate_bool_with_time(gid(("inspector-open", panel.id)), panel.inspector.open, crate::motion::slide())
+    } else if panel.inspector.open {
+        1.0
+    } else {
+        0.0
+    };
     if opened <= 0.0 {
         return (body, None);
     }
@@ -382,6 +389,13 @@ pub(crate) fn label_galley(ui: &Ui, p: &Palette, text: &str, size: f32, color: C
 pub(crate) fn meter(ui: &Ui, bar: Rect, fraction: f32, p: &Palette, radius: f32) {
     let fraction = fraction.clamp(0.0, 1.0);
     let color = if fraction > 0.9 { p.danger } else { p.accent };
+    meter_in(ui, bar, fraction, color, p, radius);
+}
+
+/// As `meter`, in a colour chosen by the caller: a bar that's still filling says how full the
+/// thing is, not how far the bar has got.
+pub(crate) fn meter_in(ui: &Ui, bar: Rect, fraction: f32, color: Color32, p: &Palette, radius: f32) {
+    let fraction = fraction.clamp(0.0, 1.0);
     if !p.ledger {
         let radius = if p.flat { 0.0 } else { radius };
         ui.painter().rect_filled(bar, radius, p.border);

@@ -820,7 +820,8 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, mut state: Box<MenuState>) -> Op
         ctx.request_repaint();
     }
     let eased = egui::emath::easing::cubic_out(appeared);
-    let position = position + vec2(0.0, (1.0 - eased) * -6.0);
+    // The menu fades in, and drops into place only where things move.
+    let position = if crate::motion::moves() { position + vec2(0.0, (1.0 - eased) * -6.0) } else { position };
 
     let mut close = false;
     let mut activate: Option<Vec<usize>> = None;

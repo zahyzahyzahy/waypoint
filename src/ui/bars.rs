@@ -39,6 +39,11 @@ struct TabDrag {
     index: usize,
 }
 
+/// Beside the window's buttons: how narrow tabs may get, and the bare strip always left for
+/// moving the window.
+const NARROWEST_TAB: f32 = 30.0;
+const DRAG_ROOM: f32 = 36.0;
+
 /// The room above and below a tab in the Ledger style.
 const LEDGER_TAB_GAP: f32 = 5.0;
 
@@ -59,8 +64,11 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     // corner end with its buttons.
     let own_bar = crate::theme::own_title_bar();
     let buttons = if own_bar && super::chrome::at_top_right(ui, full) { super::chrome::buttons_width() } else { 0.0 };
-    let room = room - gap - buttons;
-    let tab_w = (room / count as f32).clamp(70.0, 200.0);
+    // Beside the buttons the tabs narrow as far as they must to stay clear of them, and leave a
+    // bare stretch to move the window by.
+    let room = room - gap - buttons - if buttons > 0.0 { DRAG_ROOM } else { 0.0 };
+    let narrowest = if buttons > 0.0 { NARROWEST_TAB } else { 70.0 };
+    let tab_w = (room / count as f32).min(200.0).max(narrowest);
     let start = full.left() + if p.flat { 0.0 } else { 6.0 } + gap;
     let (lefts, widths, tabs_end) = tab_places(ui, panel, start, tab_w);
     // The bare part of the strip moves the window wherever it stands in for the title bar.
@@ -186,7 +194,7 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
         sh.pending.push(Action::NewTab);
     }
     if buttons > 0.0 {
-        super::chrome::window_buttons(ui, &p, full);
+        super::chrome::window_buttons(ui.ctx(), &p, full);
     }
 }
 

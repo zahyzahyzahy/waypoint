@@ -390,8 +390,9 @@ fn storage_bar(ui: &mut Ui, response: &Response, p: &crate::theme::Palette, used
         Rect::from_min_size(pos2(left, row.bottom() - 4.0), vec2(width, 2.5))
     };
     // A bar fills from empty when it first shows, and eases over when the figure changes.
-    let used = crate::motion::grow(ui.ctx(), response.id.with("fill"), 0.0, used);
-    super::meter(ui, bar, used, p, 1.0);
+    let color = if used > 0.9 { p.danger } else { p.accent };
+    let shown = crate::motion::grow(ui.ctx(), response.id.with("fill"), 0.0, used);
+    super::meter_in(ui, bar, shown, color, p, 1.0);
 }
 
 /// What a drive or share says about itself when pointed at: its name and where it is, then what
