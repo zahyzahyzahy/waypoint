@@ -229,7 +229,7 @@ impl IndexSettings {
 const IS_MAC: bool = cfg!(target_os = "macos");
 /// A Mac's text looks right a little larger: its usual interface size is 13 pixels, not 12.
 pub const DEFAULT_FONT_SIZE: f32 = if IS_MAC { 10.0 } else { 9.0 };
-const CURRENT_DEFAULTS: u32 = 4;
+const CURRENT_DEFAULTS: u32 = 5;
 pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 50.0..=250.0;
 pub const SIDEBAR_SECTIONS: &[&str] = &["Bookmarks", "Saved searches", "Collections", "Storage", "Network", "GitHub", "Places", "Recent", "Open tabs"];
 pub const DEFAULT_SPACING: f32 = 4.0;
@@ -280,6 +280,16 @@ impl Settings {
                 }
             }
         }
+        // Carbon became the default after Ledger: anyone still on Ledger, which nobody had to
+        // choose, moves to it. Every other look was chosen, so it stays.
+        if self.defaults_version < 5 {
+            let was_default = |scheme: &str| scheme.starts_with("Ledger ");
+            if was_default(&self.light_scheme) && was_default(&self.dark_scheme) && was_default(&self.scheme) {
+                if let Some(carbon) = crate::theme::STYLES.iter().find(|style| style.name == "Carbon") {
+                    carbon.choose(self);
+                }
+            }
+        }
         self.defaults_version = CURRENT_DEFAULTS;
     }
 
@@ -302,9 +312,9 @@ impl Default for Settings {
             icon_pack: "Phosphor".to_owned(),
             round_corners: true,
             follow_system_theme: IS_MAC,
-            scheme: "Ledger Dark".to_owned(),
-            light_scheme: "Ledger Light".to_owned(),
-            dark_scheme: "Ledger Dark".to_owned(),
+            scheme: "Carbon Dark".to_owned(),
+            light_scheme: "Carbon Light".to_owned(),
+            dark_scheme: "Carbon Dark".to_owned(),
             custom_colors: HashMap::new(),
             alternating_rows: true,
             inactive_opacity: 60.0,
@@ -615,10 +625,25 @@ mod tests {
             settings.bring_up_to_date();
             (settings.light_scheme, settings.dark_scheme)
         };
-        assert_eq!(on("Mist Light", "Mist Dark"), ("Ledger Light".to_owned(), "Ledger Dark".to_owned()));
+        // Mist goes to Ledger, the default after it, and on from there to Carbon, today's.
+        assert_eq!(on("Mist Light", "Mist Dark"), ("Carbon Light".to_owned(), "Carbon Dark".to_owned()));
         assert_eq!(on("Sage Light", "Sage Dark"), ("Sage Light".to_owned(), "Sage Dark".to_owned()));
         assert_eq!(on("Mist Light", "Dusk Dark"), ("Mist Light".to_owned(), "Dusk Dark".to_owned()));
-        assert_eq!(Settings::default().light_scheme, "Ledger Light");
+        assert_eq!(Settings::default().light_scheme, "Carbon Light");
+    }
+
+    #[test]
+    fn ledger_as_the_old_default_moves_to_carbon_but_a_chosen_look_stays() {
+        let on = |light: &str, dark: &str| {
+            let mut settings = Settings { defaults_version: 4, scheme: dark.to_owned(), light_scheme: light.to_owned(), dark_scheme: dark.to_owned(), ..Settings::default() };
+            settings.bring_up_to_date();
+            assert_eq!(settings.defaults_version, 5);
+            (settings.light_scheme, settings.dark_scheme)
+        };
+        assert_eq!(on("Ledger Light", "Ledger Dark"), ("Carbon Light".to_owned(), "Carbon Dark".to_owned()));
+        assert_eq!(on("Dusk Light", "Dusk Dark"), ("Dusk Light".to_owned(), "Dusk Dark".to_owned()));
+        assert_eq!(on("Ledger Light", "Glass Dark"), ("Ledger Light".to_owned(), "Glass Dark".to_owned()));
+        assert_eq!(Settings::default().dark_scheme, "Carbon Dark");
     }
 
     #[test]

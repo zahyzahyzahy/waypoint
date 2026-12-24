@@ -42,6 +42,8 @@ pub struct Palette {
     /// The Ledger style: panels float on `ground`, labels are small capitals in the fixed-width
     /// font, and bars are drawn as rows of cells.
     pub ledger: bool,
+    /// The Carbon style: square panels that meet edge to edge at hairlines, with tight rows.
+    pub flat: bool,
     /// What shows between and around floating panels.
     pub ground: Color32,
     /// Cards that sit on a panel, such as a drive and how full it is.
@@ -77,6 +79,7 @@ impl Palette {
             glass: false,
             frost: false,
             ledger: false,
+            flat: false,
             ground: rgb(0x1F2223),
             card: rgb(0x191B1C),
         }
@@ -106,6 +109,7 @@ impl Palette {
             glass: false,
             frost: false,
             ledger: false,
+            flat: false,
             ground: rgb(0xF8F8F8),
             card: rgb(0xFFFFFF),
         }
@@ -113,7 +117,7 @@ impl Palette {
 
     /// How round a floating panel's corners are.
     pub fn panel_radius(&self) -> f32 {
-        if self.radius > 0.0 { 14.0 } else { 0.0 }
+        if self.radius > 0.0 && !self.flat { 14.0 } else { 0.0 }
     }
 
     /// A big surface's colour: see-through over the blur when there is one. `backdrop` surfaces
@@ -188,7 +192,7 @@ impl Palette {
 
 /// Colour schemes to choose from.
 pub const SCHEMES: &[&str] = &[
-    "Mist Light", "Mist Dark", "Dusk Light", "Dusk Dark", "Sage Light", "Sage Dark", "Glass Light", "Glass Dark", "Ledger Light", "Ledger Dark",
+    "Carbon Light", "Carbon Dark", "Mist Light", "Mist Dark", "Dusk Light", "Dusk Dark", "Sage Light", "Sage Dark", "Glass Light", "Glass Dark", "Ledger Light", "Ledger Dark",
     "Mac Dark", "Mac Light", "Harbor", "Slate", "Lagoon", "Midnight", "Paper", "Sand",
 ];
 
@@ -201,6 +205,7 @@ pub struct Style {
 }
 
 pub const STYLES: &[Style] = &[
+    Style { name: "Carbon", light: "Carbon Light", dark: "Carbon Dark", about: "Flat and dense: square panels edge to edge, with nothing wasted." },
     Style { name: "Mist", light: "Mist Light", dark: "Mist Dark", about: "Cool and airy, with panels floating on soft shadows." },
     Style { name: "Dusk", light: "Dusk Light", dark: "Dusk Dark", about: "Warm and low-glare, made for long evenings." },
     Style { name: "Sage", light: "Sage Light", dark: "Sage Dark", about: "Calm green-greys, big round corners, lots of room." },
@@ -281,6 +286,18 @@ pub fn scheme_named(name: &str) -> Palette {
     let dark = Palette::dark();
     let light = Palette::light();
     match name {
+        "Carbon Dark" => Palette {
+            list: rgb(0x17191A), side: rgb(0x1D1F20), bar: rgb(0x232627), field: rgb(0x151617), border: rgb(0x2E3233),
+            text: rgb(0xDCDEE0), dim: rgb(0x8B9096), faint: rgb(0x5F6468), accent: rgb(0x2F9FE0), selected: rgb(0x12384F),
+            hover: rgb(0x272B2C), folder: rgb(0xE8B93F), danger: rgb(0xE5645F), alt_row: rgb(0x17191A), on_selected: rgb(0xDCDEE0),
+            group: rgb(0x8B9096), radius: 2.0, flat: true, ground: rgb(0x1D1F20), card: rgb(0x17191A), ..dark
+        },
+        "Carbon Light" => Palette {
+            list: rgb(0xFFFFFF), side: rgb(0xF3F4F5), bar: rgb(0xEBEDEE), field: rgb(0xFFFFFF), border: rgb(0xD9DCDF),
+            text: rgb(0x1F2224), dim: rgb(0x62686D), faint: rgb(0x9AA0A5), accent: rgb(0x0F7FC4), selected: rgb(0xD8ECF9),
+            hover: rgb(0xE9EBED), folder: rgb(0xE0A920), danger: rgb(0xD6453F), alt_row: rgb(0xFFFFFF), on_selected: rgb(0x1F2224),
+            group: rgb(0x62686D), radius: 2.0, flat: true, ground: rgb(0xF3F4F5), card: rgb(0xFFFFFF), ..light
+        },
         "Mac Dark" => Palette {
             list: rgb(0x1E1E1E), side: rgb(0x2A2A2C), bar: rgb(0x2C2C2E), field: rgb(0x1C1C1E), border: rgb(0x3A3A3C),
             text: rgb(0xEDEDF0), dim: rgb(0x98989D), faint: rgb(0x636366), accent: rgb(0x0A84FF), selected: rgb(0x0A5FD6),
@@ -1157,6 +1174,17 @@ mod tests {
         for name in SCHEMES.iter().filter(|name| **name != "Harbor") {
             assert_ne!(scheme_named(name).list, fallback, "{name}");
         }
+    }
+
+    #[test]
+    fn carbon_is_flat_and_square_in_both_schemes() {
+        let (dark, light) = (scheme_named("Carbon Dark"), scheme_named("Carbon Light"));
+        assert!(dark.flat && dark.dark && light.flat && !light.dark);
+        for palette in [dark, light] {
+            assert!(palette.radius <= 2.0 && palette.lift == 0.0 && palette.panel_radius() == 0.0);
+        }
+        assert!(!scheme_named("Ledger Dark").flat);
+        assert_eq!(STYLES[0].name, "Carbon");
     }
 
     #[test]

@@ -12,3 +12,6 @@
 /Waypoint-*.dmg
 /Waypoint-*.exe
 /Waypoint-*.tar.gz
+
+# Mockups and working notes from design sessions.
+/.superpowers
