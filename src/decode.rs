@@ -49,9 +49,10 @@ pub fn decode(path: &Path, longest_side: Option<u32>) -> Option<Picture> {
 }
 
 /// Whether a file is safe to give the system's decoder. The Mac's makes a black picture of a PNG
-/// or BMP that's cut off or damaged, as if it were fine, where the `image` crate says it can't be
-/// read. So those are checked first, and left to the crate if anything is wrong. Other kinds
-/// either fail as they should or are told by what comes back.
+/// or BMP that's cut off or damaged, as if it were fine, and Windows shows as much of a cut-off
+/// GIF as it got, where the `image` crate says it can't be read. So those are checked first, and
+/// left to the crate if anything is wrong. Other kinds either fail as they should or are told by
+/// what comes back.
 fn looks_whole(path: &Path) -> bool {
     let Ok(file) = File::open(path) else { return false };
     let length = file.metadata().map_or(0, |meta| meta.len());
@@ -60,6 +61,9 @@ fn looks_whole(path: &Path) -> bool {
     if start.starts_with(PNG_START) {
         file.consume(PNG_START.len());
         return png_is_whole(file).unwrap_or(false);
+    }
+    if start.starts_with(b"GIF8") {
+        return gif_picture_is_whole(file).unwrap_or(false);
     }
     match start {
         // A BMP says how long it is right after its first two letters.
@@ -100,6 +104,46 @@ fn png_is_whole(mut file: BufReader<File>) -> std::io::Result<bool> {
             return Ok(false);
         }
         if &kind == b"IEND" {
+            return Ok(true);
+        }
+    }
+}
+
+/// Steps through a GIF to the end of its first picture, which is all a still needs. Nothing is
+/// decoded: a GIF is a run of blocks that each say how long they are.
+fn gif_picture_is_whole(mut file: BufReader<File>) -> std::io::Result<bool> {
+    // What a colour table takes, from the byte that says whether there is one and how big.
+    let table = |packed: u8| if packed & 0x80 == 0 { 0 } else { 3 * (2_i64 << (packed & 7)) };
+    let mut screen = [0; 13];
+    file.read_exact(&mut screen)?;
+    file.seek_relative(table(screen[10]))?;
+    loop {
+        let mut kind = [0; 1];
+        file.read_exact(&mut kind)?;
+        match kind[0] {
+            // An extension: one byte saying which, then its data.
+            0x21 => file.seek_relative(1)?,
+            // A picture: where it goes, its own colours if it has them, and a byte for how it's packed.
+            0x2C => {
+                let mut place = [0; 9];
+                file.read_exact(&mut place)?;
+                file.seek_relative(table(place[8]) + 1)?;
+            }
+            // The end before any picture, or something that isn't a GIF block.
+            _ => return Ok(false),
+        }
+        // Data comes in pieces of up to 255 bytes, each led by its length, ending with a zero.
+        loop {
+            let mut length = [0; 1];
+            file.read_exact(&mut length)?;
+            if length[0] == 0 {
+                break;
+            }
+            // Read, not skipped, so that running off the end of the file is noticed.
+            let mut piece = [0; 255];
+            file.read_exact(&mut piece[..usize::from(length[0])])?;
+        }
+        if kind[0] == 0x2C {
             return Ok(true);
         }
     }
@@ -371,6 +415,24 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Windows shows as much of a cut-off GIF as it got, as if it were fine, so those are told
+    /// apart before it's asked.
+    #[test]
+    fn a_cut_off_gif_is_seen_not_to_be_whole() {
+        let dir = sandbox("decode-gif-whole");
+        let path = dir.join("p.gif");
+        speckled(300, 200).save(&path).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        assert!(looks_whole(&path));
+        for length in [5, 12, 700, whole.len() / 2, whole.len() * 9 / 10, whole.len() - 2] {
+            std::fs::write(&path, &whole[..length]).unwrap();
+            assert!(!looks_whole(&path), "cut to {length}");
+        }
+        // Without its last byte, which only marks the end, the picture is all there.
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        assert!(looks_whole(&path));
     }
 
     /// Seeing nothing in a picture is taken as a failure only if the fallback can't read it either.
