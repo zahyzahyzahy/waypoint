@@ -99,7 +99,7 @@ mod tests {
     }
 
     fn files(folder: &Path) -> usize {
-        std::fs::read_dir(folder).map(|all| all.count()).unwrap_or(0)
+        std::fs::read_dir(folder).map(|all| all.flatten().filter(|file| file.file_name() != thumbstore::OFF).count()).unwrap_or(0)
     }
 
     #[test]
@@ -172,6 +172,8 @@ mod tests {
         jobs.at_start(false, Some(dir.join("kept")));
         jobs.finish();
         assert_eq!(files(&dir.join("kept")), 0);
+        // Another Waypoint that's still open is told too.
+        assert!(dir.join("kept").join(thumbstore::OFF).exists());
         // A folder that was never made isn't made now.
         let mut jobs = Jobs::default();
         jobs.at_start(false, Some(dir.join("never")));

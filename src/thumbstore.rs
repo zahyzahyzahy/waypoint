@@ -3,11 +3,14 @@
 //!
 //! Each thumbnail is a file of its own, named by a hash of the picture's path, size and modified
 //! time, so a picture that changes is looked for under another name and never shown as it was. An
-//! index beside them says which picture each belongs to and when it was last used. The index can
-//! always be done without: a thumbnail it doesn't know is still found by its name, and joins it.
+//! index beside them says which picture each belongs to and when it was last used. A thumbnail it
+//! doesn't know is still found by its name when its picture is shown, and joins it. But when the
+//! folder is read in, those it doesn't know that are over ten minutes old are deleted as leftovers.
+//! So losing the index loses nearly all that was kept, and it's made again as it's needed.
 //!
 //! Several Waypoints may share the folder. Every file is written whole under a name of its own
 //! and then renamed into place, and saving the index takes in what the others have added.
+//! When thumbnails are switched off in one, a marker file left in the folder stops the others.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -15,7 +18,7 @@ use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::{DynamicImage, ImageFormat, RgbaImage};
 
@@ -24,6 +27,11 @@ pub type Stamp = (u64, Option<SystemTime>);
 
 const INDEX: &str = "index.json";
 const INDEX_VERSION: u32 = 1;
+/// An empty file left in the folder while thumbnails are switched off. It tells every other open
+/// Waypoint to stop keeping them, and is removed when one is told to keep them again.
+pub(crate) const OFF: &str = "switched-off";
+/// How often the folder is looked at for [`OFF`] while thumbnails are being kept.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
 /// What a thumbnail's file starts with. A sum of the rest follows, then a JPEG or a PNG.
 const MAGIC: &[u8; 4] = b"WPT1";
 const ENDING: &str = ".thumb";
@@ -145,11 +153,14 @@ pub struct Store {
     saving: Mutex<()>,
     /// Turned off: nothing more is read or kept.
     closed: AtomicBool,
+    /// When the folder was last looked at for [`OFF`].
+    looked: Mutex<Option<Instant>>,
+    look_every: Duration,
 }
 
 impl Store {
     pub fn open(root: PathBuf, limit_bytes: u64) -> Store {
-        Store { root, limit: AtomicU64::new(limit_bytes), kept: OnceLock::new(), bytes: AtomicU64::new(0), count: AtomicU64::new(0), saving: Mutex::new(()), closed: AtomicBool::new(false) }
+        Store { root, limit: AtomicU64::new(limit_bytes), kept: OnceLock::new(), bytes: AtomicU64::new(0), count: AtomicU64::new(0), saving: Mutex::new(()), closed: AtomicBool::new(false), looked: Mutex::new(None), look_every: LOOK_EVERY }
     }
 
     /// Reads the index in now, and from then on saves it once a minute while it changes, on a
@@ -170,6 +181,11 @@ impl Store {
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
         let kept = self.kept.get_or_init(|| {
+            // This store is here to keep thumbnails, so they've been switched on again. One that's
+            // closed before it was used is only here to empty the folder.
+            if !self.closed.load(Ordering::SeqCst) {
+                let _ = fs::remove_file(self.root.join(OFF));
+            }
             let mut kept = load(&self.root);
             self.make_room(&mut kept);
             self.note_usage(&kept);
@@ -242,7 +258,7 @@ impl Store {
     pub fn put(&self, path: &Path, stamp: Stamp, thumbnail: &RgbaImage) -> bool {
         // The index is text, so a name that isn't can't go in it.
         let Some(text) = path.to_str() else { return false };
-        if self.limit.load(Ordering::Relaxed) == 0 {
+        if self.limit.load(Ordering::Relaxed) == 0 || self.closed.load(Ordering::SeqCst) {
             return false;
         }
         let Some(packed) = pack(thumbnail) else { return false };
@@ -253,6 +269,9 @@ impl Store {
         let name = name_of(text, stamp);
         // Before anything is written, so what's read in never holds this one half made.
         drop(self.kept());
+        if self.switched_off(self.look_every) {
+            return false;
+        }
         let Ok(temporary) = self.write_beside(&name, &packed, false) else { return false };
         // Put in place and noted in one go, or it could be removed for room in between.
         let mut kept = self.kept();
@@ -349,16 +368,48 @@ impl Store {
     }
 
     /// Removes every thumbnail for good, as when they're turned off: whatever is still under way
-    /// on other threads puts nothing back.
+    /// on other threads puts nothing back, and other Waypoints stop once they see [`OFF`].
     pub fn close(&self) -> Usage {
         self.closed.store(true, Ordering::SeqCst);
+        // Read in first, as another thread may be part way through that and about to remove the
+        // marker. It also makes the folder.
+        drop(self.kept());
+        let _ = fs::write(self.root.join(OFF), b"");
         self.clear()
+    }
+
+    /// Whether thumbnails have been switched off, here or in another Waypoint. The folder is looked
+    /// at only if it hasn't been for `every`. Once it's found to be so this store is closed for
+    /// good, even if they're switched on again elsewhere, and what it kept since is removed.
+    ///
+    /// Only asked after the index has been read in, and with neither lock held.
+    fn switched_off(&self, every: Duration) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        {
+            let mut looked = self.looked.lock().unwrap_or_else(PoisonError::into_inner);
+            if looked.is_some_and(|at| at.elapsed() < every) {
+                return false;
+            }
+            *looked = Some(Instant::now());
+        }
+        if !self.root.join(OFF).exists() {
+            return false;
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        self.clear();
+        true
     }
 
     /// Saves the index if it has changed.
     pub fn flush(&self) {
         // Nothing has been read in, so nothing has changed.
         if self.kept.get().is_none() {
+            return;
+        }
+        // Once a minute at most, so the folder is always looked at.
+        if self.switched_off(Duration::ZERO) {
             return;
         }
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
@@ -723,7 +774,91 @@ mod tests {
         assert!(!store.put(Path::new("/p/b.jpg"), stamp(2), &thumb(2)));
         assert!(store.get(Path::new("/p/a.jpg"), stamp(1)).is_none());
         store.flush();
-        assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0);
+        assert_eq!(names(&root), [OFF]);
+    }
+
+    fn names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    /// Two windows are two Waypoints with one folder. Switched off in the first, the second stops
+    /// too, whether it's a new thumbnail or saving the index that would have written next.
+    #[test]
+    fn switching_off_in_one_window_stops_the_others() {
+        for saves_first in [false, true] {
+            let root = sandbox(if saves_first { "store-off-save" } else { "store-off-put" });
+            let (one, mut two) = (Store::open(root.to_path_buf(), 10 << 20), Store::open(root.to_path_buf(), 10 << 20));
+            two.look_every = Duration::ZERO;
+            assert!(one.put(Path::new("/p/1.jpg"), stamp(1), &thumb(1)));
+            assert!(two.put(Path::new("/p/2.jpg"), stamp(2), &thumb(2)));
+            two.flush();
+            assert!(two.put(Path::new("/p/3.jpg"), stamp(3), &thumb(3)));
+            assert_eq!(one.close().count, 3);
+            assert_eq!(names(&root), [OFF]);
+            if saves_first {
+                two.flush();
+            }
+            assert!(!two.put(Path::new("/p/4.jpg"), stamp(4), &thumb(4)));
+            two.flush();
+            assert_eq!(names(&root), [OFF]);
+            assert_eq!(two.usage(), Usage::default());
+            // Emptying it again, here or as another starts switched off, leaves the word there.
+            two.clear();
+            Store::open(root.to_path_buf(), 0).close();
+            assert_eq!(names(&root), [OFF]);
+        }
+    }
+
+    /// The folder isn't looked at for every picture, so a few more may be kept before the other
+    /// window notices. It takes those away again when it does.
+    #[test]
+    fn what_slips_in_before_a_window_notices_is_removed() {
+        let root = sandbox("store-off-late");
+        let (one, mut two) = (Store::open(root.to_path_buf(), 10 << 20), Store::open(root.to_path_buf(), 10 << 20));
+        two.look_every = Duration::from_secs(3600);
+        assert!(two.put(Path::new("/p/1.jpg"), stamp(1), &thumb(1)));
+        one.close();
+        assert!(two.put(Path::new("/p/2.jpg"), stamp(2), &thumb(2)), "it hasn't looked again yet");
+        two.look_every = Duration::ZERO;
+        assert!(!two.put(Path::new("/p/3.jpg"), stamp(3), &thumb(3)));
+        assert_eq!(names(&root), [OFF]);
+    }
+
+    /// Saving the index is rare, so it always looks first.
+    #[test]
+    fn the_index_is_not_saved_once_switched_off_elsewhere() {
+        let root = sandbox("store-off-index");
+        let (one, mut two) = (Store::open(root.to_path_buf(), 10 << 20), Store::open(root.to_path_buf(), 10 << 20));
+        two.look_every = Duration::from_secs(3600);
+        assert!(two.put(Path::new("/p/1.jpg"), stamp(1), &thumb(1)));
+        one.close();
+        two.flush();
+        assert_eq!(names(&root), [OFF]);
+    }
+
+    #[test]
+    fn switching_on_again_keeps_thumbnails_again() {
+        let root = sandbox("store-off-on");
+        let (one, mut two) = (Store::open(root.to_path_buf(), 10 << 20), Store::open(root.to_path_buf(), 10 << 20));
+        two.look_every = Duration::ZERO;
+        assert!(two.put(Path::new("/p/1.jpg"), stamp(1), &thumb(1)));
+        one.close();
+        assert!(!two.put(Path::new("/p/2.jpg"), stamp(2), &thumb(2)));
+        let mut again = Store::open(root.to_path_buf(), 10 << 20);
+        again.look_every = Duration::ZERO;
+        drop(again.kept());
+        assert!(names(&root).is_empty());
+        assert_eq!(again.usage(), Usage::default());
+        assert!(again.put(Path::new("/p/3.jpg"), stamp(3), &thumb(3)));
+        again.flush();
+        assert_eq!(again.usage().count, 1);
+        // The window that stopped stays stopped, and leaves alone what's kept now.
+        assert!(!two.put(Path::new("/p/4.jpg"), stamp(4), &thumb(4)));
+        two.flush();
+        assert!(again.get(Path::new("/p/3.jpg"), stamp(3)).is_some());
+        assert_eq!(names(&root).len(), 2);
     }
 
     /// The name must be the same in every run and every build, or nothing kept would be found.
