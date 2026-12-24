@@ -97,10 +97,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     super::meter(ui, bar, used, &p, 1.0);
                     ui.add_space(4.0);
                 } else {
-                    super::meter(ui, bar_under(&response, &p), used, &p, 1.0);
+                    storage_bar(ui, &response, &p, used);
                 }
-                let free = format!("{} free of {}", fsops::format_size(volume.info.free), fsops::format_size(volume.info.total));
-                let response = response.on_hover_text(format!("{free}\n{}", volume.info.file_system));
+                let response = storage_tip(response, &p, &volume.place.label, &path.to_string_lossy(), &volume.info);
                 place_menu(ui, &response, sh, &path, PlaceKind::Plain);
                 if volume.info.ejectable {
                     let spot = Rect::from_center_size(pos2(response.rect.right() - 13.0, response.rect.center().y - 1.0), vec2(18.0, 18.0));
@@ -127,7 +126,16 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let mounted = sh.mounted.get(&key).cloned();
-                let response = command_row(ui, sh, &key, &label, Icon::Network, mounted.is_some()).on_hover_text(if mounted.is_some() { "Connected" } else { "Click to connect" });
+                let response = command_row(ui, sh, &key, &label, Icon::Network, mounted.is_some());
+                // A connected share shows how full it is, once that has been read.
+                let space = mounted.as_ref().and_then(|_| sh.share_space.lock().ok()?.get(&key).cloned());
+                let response = match &space {
+                    Some(info) => {
+                        storage_bar(ui, &response, &p, info.percent_full() as f32 / 100.0);
+                        storage_tip(response, &p, &label, &share.address, info)
+                    }
+                    None => response.on_hover_text(if mounted.is_some() { "Connected" } else { "Click to connect" }),
+                };
                 if response.clicked() {
                     sh.requests.push(match &mounted {
                         Some(path) => Request::Open(path.clone()),
@@ -370,12 +378,46 @@ fn corner(ui: &mut Ui, sh: &mut Shared) {
     }
 }
 
-/// Where the thin bar saying how full a drive or share is sits: along the bottom of its row, or
-/// in Carbon on a line of its own just under it.
-fn bar_under(response: &Response, p: &crate::theme::Palette) -> Rect {
+/// The thin bar saying how full a drive or share is: along the bottom of its row, or in Carbon,
+/// whose rows are tighter, on a sliver of its own just under it.
+fn storage_bar(ui: &mut Ui, response: &Response, p: &crate::theme::Palette, used: f32) {
     let row = response.rect;
     let left = row.left() + row_pad(p) + 30.0;
-    Rect::from_min_size(pos2(left, row.bottom() - if p.flat { 3.5 } else { 4.0 }), vec2((row.right() - 8.0 - left).max(1.0), if p.flat { 3.0 } else { 2.5 }))
+    let width = (row.right() - if p.flat { 12.0 } else { 8.0 } - left).max(1.0);
+    let bar = if p.flat {
+        let (below, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+        Rect::from_min_size(pos2(left, below.top() - 1.0), vec2(width, 3.0))
+    } else {
+        Rect::from_min_size(pos2(left, row.bottom() - 4.0), vec2(width, 2.5))
+    };
+    super::meter(ui, bar, used, p, 1.0);
+}
+
+/// What a drive or share says about itself when pointed at: its name and where it is, then what
+/// it's formatted as, how much is free and how big it is.
+fn storage_tip(response: Response, p: &crate::theme::Palette, name: &str, address: &str, info: &fsextra::DriveInfo) -> Response {
+    response.on_hover_ui(|ui| {
+        ui.spacing_mut().item_spacing = vec2(14.0, 3.0);
+        ui.horizontal(|ui| {
+            ui.label(name);
+            if address != name {
+                ui.label(eframe::egui::RichText::new(address).color(p.faint).small());
+            }
+        });
+        ui.add_space(2.0);
+        eframe::egui::Grid::new("storage-tip").num_columns(2).spacing(vec2(14.0, 3.0)).show(ui, |ui| {
+            let mut line = |what: &str, value: String| {
+                ui.label(eframe::egui::RichText::new(what).color(p.dim));
+                ui.label(value);
+                ui.end_row();
+            };
+            if !info.file_system.is_empty() {
+                line("File system", info.file_system.clone());
+            }
+            line("Free space", fsops::format_size(info.free));
+            line("Size", fsops::format_size(info.total));
+        });
+    })
 }
 
 /// How far Carbon's sidebar keeps things from its edges, since the panel itself has no margin.

@@ -137,12 +137,19 @@ fn read_as_is(path: &Path) -> Result<DynamicImage, String> {
 }
 
 /// The picture as it looks on white paper: what JPEG, which has no see-through parts, is given.
-fn on_white(picture: &image::RgbaImage) -> image::RgbImage {
-    image::RgbImage::from_fn(picture.width(), picture.height(), |x, y| {
-        let [red, green, blue, alpha] = picture.get_pixel(x, y).0;
+/// It's done within the picture's own memory, as a second copy of a large one is a lot to hold.
+fn on_white(picture: image::RgbaImage) -> image::RgbImage {
+    let (width, height) = picture.dimensions();
+    let mut bytes = picture.into_raw();
+    let pixels = width as usize * height as usize;
+    // Three bytes are written for every four read, so nothing is written over before it's read.
+    for at in 0..pixels {
+        let [red, green, blue, alpha]: [u8; 4] = std::array::from_fn(|channel| bytes[at * 4 + channel]);
         let blend = |colour: u8| ((u32::from(colour) * u32::from(alpha) + 255 * u32::from(255 - alpha) + 127) / 255) as u8;
-        image::Rgb([blend(red), blend(green), blend(blue)])
-    })
+        bytes[at * 3..at * 3 + 3].copy_from_slice(&[blend(red), blend(green), blend(blue)]);
+    }
+    bytes.truncate(pixels * 3);
+    image::RgbImage::from_raw(width, height, bytes).expect("three bytes for every pixel")
 }
 
 /// Reads any other format, with the size it has in its file.
@@ -155,7 +162,7 @@ fn read_through_the_system(path: &Path) -> Result<(DynamicImage, (u32, u32)), St
     }
     let picture = crate::decode::decode(path, None).ok_or("This picture couldn't be read.")?;
     // Flattened before it's shrunk, so the colour hidden in see-through pixels can't darken edges.
-    Ok((DynamicImage::ImageRgb8(on_white(&picture.image)), picture.real))
+    Ok((DynamicImage::ImageRgb8(on_white(picture.image)), picture.real))
 }
 
 /// A copy's file while it's being made.
@@ -584,7 +591,7 @@ mod tests {
     #[test]
     fn colours_are_blended_with_white_by_how_see_through_they_are() {
         let glass = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba([[200, 100, 40, 128], [0, 0, 0, 0], [200, 100, 40, 255]][x as usize]));
-        let flat = on_white(&glass);
+        let flat = on_white(glass);
         assert_eq!(flat.pixels().map(|pixel| pixel.0).collect::<Vec<_>>(), [[227, 177, 147], [255, 255, 255], [200, 100, 40]]);
     }
 

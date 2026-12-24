@@ -273,6 +273,48 @@ impl DriveInfo {
     }
 }
 
+/// How much room there is wherever `path` is kept, for places the list of drives leaves out, such
+/// as a shared folder. `None` if it can't be read. A share that has gone away can take seconds to
+/// say so, so call this on a background thread.
+#[cfg(unix)]
+pub fn space_of(path: &Path) -> Option<DriveInfo> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(name.as_ptr(), &mut stats) } != 0 {
+        return None;
+    }
+    let block = stats.f_bsize as u64;
+    let (total, free) = (stats.f_blocks as u64 * block, stats.f_bavail as u64 * block);
+    #[cfg(target_os = "macos")]
+    let file_system = unsafe { std::ffi::CStr::from_ptr(stats.f_fstypename.as_ptr()) }.to_string_lossy().to_uppercase();
+    #[cfg(not(target_os = "macos"))]
+    let file_system = String::new();
+    // The Mac calls every kind of Windows share this.
+    let file_system = if file_system == "SMBFS" { "SMB".to_owned() } else { file_system };
+    (total > 0).then_some(DriveInfo { file_system, total, free: free.min(total), removable: false, ejectable: false })
+}
+
+#[cfg(windows)]
+pub fn space_of(path: &Path) -> Option<DriveInfo> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
+    // Both calls want the folder to end with a backslash.
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if name.last() != Some(&(b'\\' as u16)) {
+        name.push(b'\\' as u16);
+    }
+    name.push(0);
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(name.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    let mut kind = [0u16; 64];
+    let named = unsafe { GetVolumeInformationW(PCWSTR(name.as_ptr()), None, None, None, None, Some(&mut kind)) }.is_ok();
+    let length = kind.iter().position(|unit| *unit == 0).unwrap_or(0);
+    let file_system = if named { String::from_utf16_lossy(&kind[..length]).to_uppercase() } else { String::new() };
+    (total > 0).then_some(DriveInfo { file_system, total, free: free.min(total), removable: false, ejectable: false })
+}
+
 #[derive(Clone)]
 pub struct Volume {
     pub place: Place,
@@ -1141,6 +1183,14 @@ mod tests {
     fn paths_are_quoted_only_when_needed() {
         assert_eq!(quote_if_needed("C:\\a\\b"), "C:\\a\\b");
         assert_eq!(quote_if_needed("/a b/c"), "\"/a b/c\"");
+    }
+
+    #[test]
+    fn room_is_read_for_a_real_folder_and_not_for_one_that_is_not_there() {
+        let here = space_of(&std::env::temp_dir()).expect("the temporary folder is on a drive");
+        assert!(here.total > 0 && here.free <= here.total);
+        assert!(here.percent_full() <= 100);
+        assert!(space_of(Path::new("/no/such/place/at/all")).is_none());
     }
 
     #[test]

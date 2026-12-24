@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Rect, Vec2};
@@ -439,6 +439,9 @@ pub struct Shared {
     pub shares: Vec<SavedShare>,
     /// Where each share connected this time, by its address in lower case.
     pub mounted: HashMap<String, PathBuf>,
+    /// How full each connected share is, by the same key as `mounted`. Read on another thread,
+    /// since a share that has gone quiet can take seconds to answer.
+    pub share_space: Arc<Mutex<HashMap<String, fsextra::DriveInfo>>>,
     /// Messages from work done on other threads.
     pub notes: Notes,
     pub window_size: Option<[f32; 2]>,
@@ -546,6 +549,25 @@ impl Shared {
             wake.request_repaint();
         });
         self.volumes_rx = Some(rx);
+        self.scan_share_space(ctx);
+    }
+
+    /// Reads how full each connected share is, off the thread that draws.
+    pub fn scan_share_space(&mut self, ctx: &egui::Context) {
+        let mounted: Vec<(String, PathBuf)> = self.mounted.iter().map(|(key, path)| (key.clone(), path.clone())).collect();
+        let (space, wake) = (self.share_space.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut found = HashMap::new();
+            for (key, path) in mounted {
+                if let Some(info) = fsextra::space_of(&path) {
+                    found.insert(key, info);
+                }
+            }
+            if let Ok(mut space) = space.lock() {
+                *space = found;
+            }
+            wake.request_repaint();
+        });
     }
 
     pub fn say(&mut self, text: impl Into<String>, is_error: bool) {
@@ -745,6 +767,7 @@ impl App {
             mac_menu: None,
             shares: saved.shares,
             mounted: HashMap::new(),
+            share_space: Arc::default(),
             notes: std::sync::mpsc::channel(),
             window_size: None,
             style_dirty: false,
