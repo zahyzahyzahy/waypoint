@@ -20,10 +20,11 @@ fn folder() -> Option<PathBuf> {
     if cfg!(test) {
         return Some(std::env::temp_dir().join(format!("waypoint-instances-test-{}", std::process::id())));
     }
-    dirs::data_local_dir().map(|dir| dir.join("Waypoint").join("running"))
+    crate::own::data().map(|dir| dir.join("running"))
 }
 
 struct Me {
+    id: String,
     /// Held open and locked while Waypoint runs.
     _lock: fs::File,
     folders: PathBuf,
@@ -37,7 +38,7 @@ fn me() -> Option<&'static Me> {
         let id = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() % 1_000_000_000));
         let lock = fs::OpenOptions::new().create(true).truncate(true).write(true).open(dir.join(format!("{id}.lock"))).ok()?;
         lock.try_lock().ok()?;
-        Some(Me { _lock: lock, folders: dir.join(format!("{id}.folders")) })
+        Some(Me { _lock: lock, folders: dir.join(format!("{id}.folders")), id })
     })
     .as_ref()
 }
@@ -132,6 +133,27 @@ pub fn another_is_writing_beside(path: &Path) -> bool {
     others_writing().iter().any(|folder| crate::history::same_place(folder, parent))
 }
 
+/// This Waypoint's own id, the name of its lock. Nothing if it couldn't be made.
+pub fn id() -> Option<&'static str> {
+    me().map(|me| me.id.as_str())
+}
+
+/// Whether the Waypoint with this id is still running.
+pub fn is_running(id: &str) -> bool {
+    let Some(dir) = folder() else { return false };
+    let Ok(lock) = fs::OpenOptions::new().write(true).open(dir.join(format!("{id}.lock"))) else { return false };
+    lock.try_lock().is_err()
+}
+
+/// Whether any other Waypoint is running.
+pub fn others_are_running() -> bool {
+    let Some(read) = folder().and_then(|dir| fs::read_dir(dir).ok()) else { return false };
+    read.flatten().any(|item| {
+        let name = item.file_name().to_string_lossy().into_owned();
+        name.strip_suffix(".lock").is_some_and(|other| Some(other) != id() && is_running(other))
+    })
+}
+
 /// Starts this Waypoint's entry, so others know it's running. Called once at start.
 pub fn announce() {
     let _ = me();
@@ -170,7 +192,13 @@ mod tests {
         done_in(&crashed);
         assert!(!fs::read_to_string(&me().unwrap().folders).unwrap().contains("crashed-here"));
 
+        // Which Waypoints are running is told from the same locks.
+        assert!(is_running("other") && others_are_running());
+        assert!(is_running(id().unwrap()));
+        assert!(!is_running("gone") && !is_running("never-was"));
+
         drop(other);
+        assert!(!is_running("other") && !others_are_running());
         let _ = fs::remove_dir_all(&dir);
     }
 }

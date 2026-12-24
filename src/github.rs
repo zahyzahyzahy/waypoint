@@ -275,15 +275,45 @@ fn request(url: &str, accept: &str, save_to: Option<&Path>) -> Result<(u16, Stri
     request_as(url, accept, save_to, true)
 }
 
-/// The name of the newest published release of a repository, such as `v0.2.0`, or nothing when
-/// it has none that anyone can see. Asked without signing in, so it says nothing about who asks.
-pub fn latest_release(repo: &str) -> Result<Option<String>, String> {
+/// A published release: its tag, such as `v0.2.0`, and the files that come with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub tag: String,
+    pub files: Vec<ReleaseFile>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReleaseFile {
+    pub name: String,
+    pub address: String,
+    /// What GitHub worked out from the file's contents, such as `sha256:9f86d0...`.
+    pub digest: Option<String>,
+    pub size: u64,
+}
+
+/// The newest published release of a repository, or nothing when it has none that anyone can
+/// see. Asked without signing in, so it says nothing about who asks.
+pub fn latest_release(repo: &str) -> Result<Option<Release>, String> {
     let (status, body) = request_as(&format!("{API}/repos/{repo}/releases/latest"), "application/vnd.github+json", None, false)?;
     if status != 200 {
         return Ok(None);
     }
-    let answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| "GitHub's answer couldn't be read.".to_owned())?;
-    Ok(answer.get("tag_name").and_then(|tag| tag.as_str()).map(str::to_owned))
+    read_release(&body)
+}
+
+/// A release from GitHub's answer. A file without a name or an address is left out.
+pub fn read_release(body: &str) -> Result<Option<Release>, String> {
+    let answer: serde_json::Value = serde_json::from_str(body).map_err(|_| "GitHub's answer couldn't be read.".to_owned())?;
+    let text = |value: &serde_json::Value, name: &str| value.get(name).and_then(|found| found.as_str()).map(str::to_owned);
+    let files = answer.get("assets").and_then(|files| files.as_array()).into_iter().flatten().filter_map(|file| {
+        Some(ReleaseFile {
+            name: text(file, "name")?,
+            address: text(file, "browser_download_url")?,
+            digest: text(file, "digest"),
+            size: file.get("size").and_then(|size| size.as_u64()).unwrap_or(0),
+        })
+    });
+    Ok(text(&answer, "tag_name").map(|tag| Release { tag, files: files.collect() }))
 }
 
 fn request_as(url: &str, accept: &str, save_to: Option<&Path>, signed_in: bool) -> Result<(u16, String), String> {
@@ -492,6 +522,25 @@ mod tests {
 
     fn path(text: &str) -> PathBuf {
         PathBuf::from(text)
+    }
+
+    #[test]
+    fn a_release_is_read_with_its_files() {
+        let body = r#"{"tag_name":"v0.4.0","assets":[
+            {"name":"a.exe","browser_download_url":"https://github.com/a.exe","digest":"sha256:ab","size":12},
+            {"name":"b.dmg","browser_download_url":"https://github.com/b.dmg","digest":null},
+            {"name":"no address"}]}"#;
+        let release = read_release(body).unwrap().unwrap();
+        assert_eq!(release.tag, "v0.4.0");
+        assert_eq!(
+            release.files,
+            [
+                ReleaseFile { name: "a.exe".into(), address: "https://github.com/a.exe".into(), digest: Some("sha256:ab".into()), size: 12 },
+                ReleaseFile { name: "b.dmg".into(), address: "https://github.com/b.dmg".into(), digest: None, size: 0 },
+            ]
+        );
+        assert_eq!(read_release("{}"), Ok(None));
+        assert!(read_release("<html>").is_err());
     }
 
     #[test]

@@ -1,6 +1,12 @@
 //! Finds out whether a newer Waypoint is out, by asking GitHub for the newest release once each
 //! time the app starts. It only tells you: the download is left to you.
 
+mod fetch;
+mod place;
+mod release;
+mod stage;
+mod swap;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -41,7 +47,7 @@ pub fn check(ctx: &egui::Context) {
     }
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let Ok(Some(latest)) = crate::github::latest_release(REPO) else { return };
+        let Ok(Some(latest)) = crate::github::latest_release(REPO).map(|found| found.map(|release| release.tag)) else { return };
         if is_newer(&latest, env!("CARGO_PKG_VERSION")) {
             let shown = latest.trim_start_matches(['v', 'V']).to_owned();
             *NEWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shown);
