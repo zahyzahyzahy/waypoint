@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -156,6 +157,9 @@ struct FullSlot {
     asked: Instant,
 }
 
+/// A clip ready to play: each frame with how long it shows, and how many times it plays.
+pub type ClipFrames<'a> = (&'a [(egui::TextureHandle, Duration)], Option<NonZeroU32>);
+
 /// Two clips are held at most: the inspector's and the hovered tile's. Which is which is told by
 /// the size asked for.
 fn clip_role(size: u32) -> usize {
@@ -178,6 +182,8 @@ struct ClipSlot {
     key: ImageKey,
     /// Empty while it loads, and for a picture that doesn't move.
     frames: Vec<(egui::TextureHandle, Duration)>,
+    /// How many times it plays; `None` is for ever.
+    plays: Option<NonZeroU32>,
     done: bool,
     /// The last frame it was asked for.
     used: u64,
@@ -403,6 +409,7 @@ impl Loader {
         let Some(slot) = self.clips[clip_role(key.1)].as_mut().filter(|slot| !slot.done && slot.key == key) else { return };
         slot.done = true;
         let Some(clip) = clip else { return };
+        slot.plays = clip.plays;
         let name = key.0.to_string_lossy();
         slot.frames = clip
             .frames
@@ -413,14 +420,14 @@ impl Loader {
             .collect();
     }
 
-    /// A moving picture's frames and how long each shows, scaled to fit `size`, or `None` while
-    /// they load or if it doesn't move. Asked for each frame it's shown: one not asked for is let
+    /// A moving picture's frames and how long each shows, scaled to fit `size` or smaller, and
+    /// how many times it plays (`None` is for ever). `None` while they load or if it doesn't move. Asked for each frame it's shown: one not asked for is let
     /// go. There's one for thumbnails and one for any other size.
-    pub fn clip(&mut self, path: &Path, size: u32, modified: Option<SystemTime>) -> Option<&[(egui::TextureHandle, Duration)]> {
+    pub fn clip(&mut self, path: &Path, size: u32, modified: Option<SystemTime>) -> Option<ClipFrames<'_>> {
         let role = clip_role(size);
         let key = (path.to_path_buf(), size, modified);
         if self.clips[role].as_ref().is_none_or(|slot| slot.key != key) {
-            self.clips[role] = Some(ClipSlot { key: key.clone(), frames: Vec::new(), done: false, used: self.frame });
+            self.clips[role] = Some(ClipSlot { key: key.clone(), frames: Vec::new(), plays: None, done: false, used: self.frame });
             if let Ok(mut next) = self.next_clips.0.lock() {
                 next.wanted[role] = Some(key);
                 next.waiting[role] = true;
@@ -429,7 +436,7 @@ impl Loader {
         }
         let slot = self.clips[role].as_mut()?;
         slot.used = self.frame;
-        (!slot.frames.is_empty()).then_some(slot.frames.as_slice())
+        (!slot.frames.is_empty()).then_some((slot.frames.as_slice(), slot.plays))
     }
 
     /// Whether this file's clip is still being read, so it isn't yet known whether it moves.
@@ -1286,7 +1293,7 @@ mod tests {
             for (path, size) in also {
                 loader.clip(path, *size, None);
             }
-            let frames = loader.clip(path, size, None).map_or(0, <[_]>::len);
+            let frames = loader.clip(path, size, None).map_or(0, |(frames, _)| frames.len());
             if frames > 0 || !loader.clip_pending(path, size) {
                 return frames;
             }
@@ -1305,6 +1312,8 @@ mod tests {
         let none = held(&ctx);
         let inspected = [(a.as_path(), PREVIEW_SIZE)];
         assert_eq!(moving(&mut loader, &ctx, &a, PREVIEW_SIZE, &[]), 3);
+        // The file says nothing about repeating, so it plays once.
+        assert_eq!(loader.clip(&a, PREVIEW_SIZE, None).map(|(_, plays)| plays), Some(NonZeroU32::new(1)));
         assert_eq!(moving(&mut loader, &ctx, &b, THUMBNAIL_SIZE, &inspected), 4);
         assert_eq!(held(&ctx), none + 7);
         // Another tile takes the last one's place, never the inspector's.
@@ -1345,7 +1354,7 @@ mod tests {
             // Frames come back even when unwanted, so that it's the loader that drops them.
             let frames = if path == Path::new("e") { 3 } else { 2 };
             let frame = egui::ColorImage::filled([1, 1], egui::Color32::RED);
-            Some(crate::animation::Clip { frames: vec![frame; frames], delays: vec![std::time::Duration::from_millis(100); frames] })
+            Some(crate::animation::Clip { frames: vec![frame; frames], delays: vec![std::time::Duration::from_millis(100); frames], plays: None })
         });
         let none = held(&ctx);
         for name in ["a", "b", "c", "d", "e"] {

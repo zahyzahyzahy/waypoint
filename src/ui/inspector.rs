@@ -679,7 +679,8 @@ enum Moving {
     Still,
 }
 
-/// The selected picture as it plays, if it moves. A click pauses it and another lets it go on.
+/// The selected picture as it plays, if it moves. A click pauses it and another lets it go on,
+/// or plays it again once it has finished.
 fn moving_picture(ui: &Ui, sh: &mut Shared, inspector: &mut Inspector, entry: &Entry, response: &egui::Response, id: u64) -> Moving {
     // An inspector sliding shut asks for nothing.
     if !sh.settings.play_animations || !inspector.open || !animation::may_animate(&entry.name.to_lowercase()) {
@@ -689,14 +690,14 @@ fn moving_picture(ui: &Ui, sh: &mut Shared, inspector: &mut Inspector, entry: &E
     if sh.active_panel != id && !sh.loader.clip_free_for(&entry.path) {
         return Moving::Still;
     }
-    let Some(frames) = sh.loader.clip(&entry.path, PREVIEW_SIZE, entry.modified) else {
+    let Some((frames, plays)) = sh.loader.clip(&entry.path, PREVIEW_SIZE, entry.modified) else {
         return if sh.loader.clip_pending(&entry.path, PREVIEW_SIZE) { Moving::Reading } else { Moving::Still };
     };
-    if response.clicked() {
-        inspector.view.playback.toggle(ui.input(|i| i.time));
-    }
     let delays: Vec<_> = frames.iter().map(|(_, delay)| *delay).collect();
-    let at = animation::showing(ui.ctx(), &mut inspector.view.playback, &delays, ui.is_rect_visible(response.rect));
+    if response.clicked() {
+        inspector.view.playback.click(ui.input(|i| i.time), animation::run_length(&delays, plays));
+    }
+    let at = animation::showing(ui.ctx(), &mut inspector.view.playback, &delays, plays, ui.is_rect_visible(response.rect));
     Moving::Frame(frames[at].0.clone())
 }
 

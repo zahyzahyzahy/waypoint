@@ -16,6 +16,9 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# The two `image` reads GIFs and WebPs with, asked directly how many frames a file has.
+gif = "0.14"
+image-webp = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 notify = "8"
 trash = "5"

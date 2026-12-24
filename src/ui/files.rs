@@ -16,7 +16,7 @@ use crate::app::{Action, Request, Shared};
 use crate::fsextra;
 use crate::fsops::{self, Entry, Kind};
 use crate::pane::{Pane, RowKind, ViewMode};
-use crate::animation::{self, Playback};
+use crate::animation;
 use crate::preview::THUMBNAIL_SIZE;
 use crate::theme::{draw_icon, Icon, Palette};
 use crate::view::{self, Column, ColumnKind};
@@ -807,13 +807,14 @@ fn playing_tile(ui: &Ui, response: &Response, entry: &Entry, sh: &mut Shared) ->
     if !sh.settings.play_animations || !animation::may_animate(&entry.name.to_lowercase()) {
         return None;
     }
-    let frames = sh.loader.clip(&entry.path, THUMBNAIL_SIZE, entry.modified)?;
+    let (frames, plays) = sh.loader.clip(&entry.path, THUMBNAIL_SIZE, entry.modified)?;
     // Only one tile is under the pointer, so one place remembers where it has got to.
     let place = egui::Id::unique("tile-clip");
-    let mut playback = ui.data(|data| data.get_temp::<(egui::Id, Playback)>(place)).filter(|(tile, _)| *tile == response.id).map_or_else(Playback::default, |(_, playback)| playback);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut playback = animation::resumed(ui.data(|data| data.get_temp(place)), response.id, frame);
     let delays: Vec<_> = frames.iter().map(|(_, delay)| *delay).collect();
-    let at = animation::showing(ui.ctx(), &mut playback, &delays, ui.is_rect_visible(response.rect));
-    ui.data_mut(|data| data.insert_temp(place, (response.id, playback)));
+    let at = animation::showing(ui.ctx(), &mut playback, &delays, plays, ui.is_rect_visible(response.rect));
+    ui.data_mut(|data| data.insert_temp(place, (response.id, frame, playback)));
     Some(frames[at].0.clone())
 }
 
