@@ -442,6 +442,10 @@ pub struct Shared {
     /// How full each connected share is, by the same key as `mounted`. Read on another thread,
     /// since a share that has gone quiet can take seconds to answer.
     pub share_space: Arc<Mutex<HashMap<String, fsextra::DriveInfo>>>,
+    /// Counts the times that's been read, so an answer that comes late from an older reading
+    /// doesn't replace a newer one.
+    pub share_scan: Arc<std::sync::atomic::AtomicU64>,
+    pub share_scanned: Instant,
     /// Messages from work done on other threads.
     pub notes: Notes,
     pub window_size: Option<[f32; 2]>,
@@ -552,22 +556,30 @@ impl Shared {
         self.scan_share_space(ctx);
     }
 
-    /// Reads how full each connected share is, off the thread that draws.
+    /// Reads how full each connected share is, off the thread that draws. Each share is asked on
+    /// a thread of its own, so one that has gone quiet holds up nobody else's answer.
     pub fn scan_share_space(&mut self, ctx: &egui::Context) {
-        let mounted: Vec<(String, PathBuf)> = self.mounted.iter().map(|(key, path)| (key.clone(), path.clone())).collect();
-        let (space, wake) = (self.share_space.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let mut found = HashMap::new();
-            for (key, path) in mounted {
-                if let Some(info) = fsextra::space_of(&path) {
-                    found.insert(key, info);
+        self.share_scanned = Instant::now();
+        let reading = self.share_scan.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut space) = self.share_space.lock() {
+            space.retain(|key, _| self.mounted.contains_key(key));
+        }
+        for (key, path) in self.mounted.clone() {
+            let (space, latest, wake) = (self.share_space.clone(), self.share_scan.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let found = fsextra::space_of(&path);
+                if latest.load(Ordering::Relaxed) != reading {
+                    return;
                 }
-            }
-            if let Ok(mut space) = space.lock() {
-                *space = found;
-            }
-            wake.request_repaint();
-        });
+                if let Ok(mut space) = space.lock() {
+                    match found {
+                        Some(info) => space.insert(key, info),
+                        None => space.remove(&key),
+                    };
+                }
+                wake.request_repaint();
+            });
+        }
     }
 
     pub fn say(&mut self, text: impl Into<String>, is_error: bool) {
@@ -659,6 +671,9 @@ fn history_file(picture_run: bool) -> Option<PathBuf> {
     }
     None
 }
+
+/// How often the room on connected shares is read again.
+const SHARE_SPACE_EVERY: Duration = Duration::from_secs(30);
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> App {
@@ -774,6 +789,8 @@ impl App {
             shares: saved.shares,
             mounted: HashMap::new(),
             share_space: Arc::default(),
+            share_scan: Arc::default(),
+            share_scanned: Instant::now(),
             notes: std::sync::mpsc::channel(),
             window_size: None,
             style_dirty: false,
@@ -1059,6 +1076,10 @@ impl App {
         self.sh.follow_transfer_settings();
         self.sh.follow_thumbnail_settings(ctx);
         self.sh.say_once_thumbnails_are_kept();
+        // Room on a share changes as files come and go, here or from another computer.
+        if !self.sh.mounted.is_empty() && self.sh.share_scanned.elapsed() > SHARE_SPACE_EVERY {
+            self.sh.scan_share_space(ctx);
+        }
         if self.sh.mounts_changed.swap(false, Ordering::Relaxed) {
             // A drive came or went: the sidebar and any Computer tab show the new list.
             self.sh.scan_volumes(ctx);

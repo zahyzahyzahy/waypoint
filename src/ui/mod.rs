@@ -106,7 +106,18 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         } else {
             Frame::NONE.fill(p.frosted(p.side, true)).inner_margin(Margin::symmetric(6, 8))
         });
+    // Where things aren't to move, the sidebar opens and shuts at once: the panel is told there's
+    // no time to take, and what's inside it gets its fades back.
+    let fade = ui.style().animation_time;
+    let still = !crate::motion::moves() && fade > 0.0;
+    if still {
+        ui.ctx().all_styles_mut(|style| style.animation_time = 0.0);
+    }
     let contents = |ui: &mut Ui| {
+            if still {
+                ui.ctx().all_styles_mut(|style| style.animation_time = fade);
+                ui.style_mut().animation_time = fade;
+            }
             if p.ledger {
                 // The sidebar is a panel of its own, floating on the ground.
                 Frame::NONE
@@ -119,11 +130,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 sidebar::sidebar(app, ui);
             }
     };
-    // The sidebar slides in and out, unless things aren't to move: then it's there or it isn't.
-    if crate::motion::moves() {
-        side_panel.show_collapsible(ui, &mut show_sidebar, contents);
-    } else if show_sidebar {
-        side_panel.show(ui, contents);
+    side_panel.show_collapsible(ui, &mut show_sidebar, contents);
+    if still {
+        // A hidden sidebar draws nothing, so nothing inside it put the time back.
+        ui.ctx().all_styles_mut(|style| style.animation_time = fade);
     }
     app.sh.show_sidebar = show_sidebar;
     CentralPanel::no_frame().show(ui, |ui| {

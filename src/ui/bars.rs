@@ -42,6 +42,8 @@ struct TabDrag {
 /// Beside the window's buttons: how narrow tabs may get, and the bare strip always left for
 /// moving the window.
 const NARROWEST_TAB: f32 = 30.0;
+/// The room the button that brings the sidebar back takes at the start of the tabs.
+const REOPEN_W: f32 = 30.0;
 const DRAG_ROOM: f32 = 36.0;
 
 /// The room above and below a tab in the Ledger style.
@@ -62,14 +64,17 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let gap = if mac && !sh.show_sidebar && full.left() < 1.0 && full.top() < 1.0 { crate::theme::MAC_BUTTONS_W / ui.ctx().zoom_factor() } else { 0.0 };
     // Where the window has no title bar from the system, the tabs that reach its top right
     // corner end with its buttons.
+    // With the sidebar hidden, the tabs in the window's top left corner start with the button
+    // that brings it back, where the one that hid it was.
+    let reopen = if !sh.show_sidebar && full.left() <= 12.0 && full.top() <= 12.0 { REOPEN_W } else { 0.0 };
     let own_bar = crate::theme::own_title_bar();
     let buttons = if own_bar && super::chrome::at_top_right(ui, full) { super::chrome::buttons_width() } else { 0.0 };
     // Beside the buttons the tabs narrow as far as they must to stay clear of them, and leave a
     // bare stretch to move the window by.
-    let room = room - gap - buttons - if buttons > 0.0 { DRAG_ROOM } else { 0.0 };
+    let room = room - gap - reopen - buttons - if buttons > 0.0 { DRAG_ROOM } else { 0.0 };
     let narrowest = if buttons > 0.0 { NARROWEST_TAB } else { 70.0 };
     let tab_w = (room / count as f32).min(200.0).max(narrowest);
-    let start = full.left() + if p.flat { 0.0 } else { 6.0 } + gap;
+    let start = full.left() + if p.flat { 0.0 } else { 6.0 } + gap + reopen;
     let (lefts, widths, tabs_end) = tab_places(ui, panel, start, tab_w);
     // The bare part of the strip moves the window wherever it stands in for the title bar.
     let moves_window = mac || own_bar;
@@ -78,6 +83,19 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     if strip.double_clicked() && !moves_window {
         sh.active_panel = panel.id;
         sh.pending.push(Action::NewTab);
+    }
+    if reopen > 0.0 {
+        let spot = Rect::from_center_size(pos2(start - reopen / 2.0, full.center().y), vec2(24.0, 22.0));
+        let tip = tip_for(sh, "Show the sidebar", Action::ToggleSidebar);
+        let button = ui.interact(spot, gid("reopen-sidebar"), Sense::click()).on_hover_text(tip);
+        let lit = ui.ctx().animate_bool(button.id.with("lit"), button.hovered());
+        if lit > 0.0 {
+            ui.painter().rect_filled(spot, p.radius, p.hover.gamma_multiply(lit));
+        }
+        draw_icon(ui.painter(), Rect::from_center_size(spot.center(), vec2(15.0, 15.0)), Icon::Preview, if button.hovered() { p.text } else { p.dim });
+        if button.clicked() {
+            sh.pending.push(Action::ToggleSidebar);
+        }
     }
     if let Some(payload) = strip.dnd_release_payload::<TabDrag>() {
         sh.requests.push(Request::MoveTab(payload.panel, payload.index, panel.id));
@@ -200,9 +218,9 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
 
 /// Where each tab starts and how wide it is, and where the row of them ends. `grown` is how far
 /// each has grown in (0 to 1); `gaps` are tabs just closed, as the place they were at and how
-/// much of their width is still closing up.
+/// many points of the room they took are still closing up.
 fn lay_out_tabs(start: f32, tab_w: f32, grown: &[f32], gaps: &[(usize, f32)]) -> (Vec<f32>, Vec<f32>, f32) {
-    let gap_before = |place: usize| gaps.iter().filter(|(at, _)| *at == place).map(|(_, left)| left.clamp(0.0, 1.0) * tab_w).sum::<f32>();
+    let gap_before = |place: usize| gaps.iter().filter(|(at, _)| *at == place).map(|(_, left)| left.max(0.0)).sum::<f32>();
     let mut x = start;
     let (mut lefts, mut widths) = (Vec::with_capacity(grown.len()), Vec::with_capacity(grown.len()));
     for (index, part) in grown.iter().enumerate() {
@@ -213,15 +231,17 @@ fn lay_out_tabs(start: f32, tab_w: f32, grown: &[f32], gaps: &[(usize, f32)]) ->
         x += width;
     }
     // Tabs closed from the end, and any whose place is past the end by now.
-    x += gaps.iter().filter(|(at, _)| *at >= grown.len()).map(|(_, left)| left.clamp(0.0, 1.0) * tab_w).sum::<f32>();
+    x += gaps.iter().filter(|(at, _)| *at >= grown.len()).map(|(_, left)| left.max(0.0)).sum::<f32>();
     (lefts, widths, x)
 }
 
-/// A tab that was here a moment ago: where it was, and which it was.
+/// A tab that was here a moment ago: where it was, which it was, and how wide. Closing most
+/// of a crowded row leaves the rest much wider, and the room that closes up is the old tab's.
 #[derive(Clone)]
 struct ClosedTab {
     place: usize,
     uid: u64,
+    width: f32,
 }
 
 /// Lays the tabs out, growing new ones in and closing up the room that closed ones leave, so
@@ -240,12 +260,13 @@ fn tab_places(ui: &Ui, panel: &Panel, start: f32, tab_w: f32) -> (Vec<f32>, Vec<
         })
         .collect();
     let mut closed: Vec<ClosedTab> = ctx.data(|data| data.get_temp(memory.with("closed"))).unwrap_or_default();
+    let was_wide: f32 = ctx.data(|data| data.get_temp(memory.with("width"))).unwrap_or(tab_w);
     if crate::motion::moves() {
         for (place, uid) in before.iter().flatten().enumerate() {
             if !now.contains(uid) && !closed.iter().any(|tab| tab.uid == *uid) {
                 // Its place among the tabs still here.
                 let place = before.iter().flatten().take(place).filter(|other| now.contains(other)).count();
-                closed.push(ClosedTab { place, uid: *uid });
+                closed.push(ClosedTab { place, uid: *uid, width: was_wide });
             }
         }
     } else {
@@ -254,12 +275,13 @@ fn tab_places(ui: &Ui, panel: &Panel, start: f32, tab_w: f32) -> (Vec<f32>, Vec<
     let mut gaps = Vec::new();
     closed.retain(|tab| {
         let left = crate::motion::grow(&ctx, gid(("tab-closing", panel.id, tab.uid)), 1.0, 0.0);
-        gaps.push((tab.place, left));
+        gaps.push((tab.place, left.clamp(0.0, 1.0) * tab.width));
         left > 0.001
     });
     ctx.data_mut(|data| {
         data.insert_temp(memory, now);
         data.insert_temp(memory.with("closed"), closed);
+        data.insert_temp(memory.with("width"), tab_w);
     });
     lay_out_tabs(start, tab_w, &grown, &gaps)
 }
@@ -1256,11 +1278,15 @@ mod tests {
         let (lefts, widths, end) = lay_out_tabs(10.0, 100.0, &[1.0, 0.5, 1.0], &[]);
         assert_eq!((lefts[2], widths[1], end), (160.0, 50.0, 260.0));
         // One just closed between the two left, a quarter of it still to close up.
-        let (lefts, _, end) = lay_out_tabs(0.0, 100.0, &[1.0, 1.0], &[(1, 0.25)]);
+        let (lefts, _, end) = lay_out_tabs(0.0, 100.0, &[1.0, 1.0], &[(1, 25.0)]);
         assert_eq!((lefts[1], end), (125.0, 225.0));
         // The last tab closed: the row's end, where the new-tab button sits, eases back.
-        let (_, _, end) = lay_out_tabs(0.0, 100.0, &[1.0], &[(1, 0.5)]);
+        let (_, _, end) = lay_out_tabs(0.0, 100.0, &[1.0], &[(1, 50.0)]);
         assert_eq!(end, 150.0);
+        // Nine narrow tabs closed at once beside one that's now wide: the room closing up is
+        // theirs, 30 points each, not nine times the survivor's new width.
+        let gaps: Vec<(usize, f32)> = (0..9).map(|_| (1, 30.0)).collect();
+        assert_eq!(lay_out_tabs(0.0, 200.0, &[1.0], &gaps).2, 470.0);
         // Nothing open at all is no trouble.
         assert_eq!(lay_out_tabs(5.0, 100.0, &[], &[]).2, 5.0);
     }
