@@ -53,24 +53,27 @@ One thing differed: the screen. On 23 December it drew at two pixels to a point;
 4K monitor at one to one, where `zoom:1` changes nothing. The larger view therefore used `zoom:0.5`, which gives the
 same layout and the same 116 thumbnails. To see that the two days compare, the old build (`892d1ff`, the baseline)
 was run once more for each size on the 24th: 29 thumbnails in 0.83 s and 116 in 2.98 s, a little quicker than on
-the 23rd. Compare the "after" columns with those.
+the 23rd. Those same-day figures are the fair "before", and the table leads with them.
 
 These figures were taken at `b0f4c87`, before the fixes that followed the final review; the fixes don't change how a
 thumbnail is read or resized on a Mac, except that thumbnails that came from the kept ones are no longer counted in
 the "decoding" figure, so any decoding total after a restart would have been overstated (none is given below: the
 decoding figures are all for first visits).
 
-Load: the 1-minute load average before each run was between 4.8 and 7.0 (`uptime`). The 15-minute average was
-higher (up to about 32), from builds and other work earlier.
+Load: other work was running on the machine while these figures were taken (a review of the whole branch ran at
+the same time, and another session had been running Waypoint picture runs around the start), so all of them were
+taken under load. The 1-minute load average before each run was between 4.8 and 7.0 (`uptime`); it was read only
+before each run, not during it. The 15-minute average was higher, up to about 32.
 
 ### Folders of JPEGs, large icons
 
 | | Normal size, before | Normal size, after | Larger view, before | Larger view, after |
 |---|---|---|---|---|
 | Thumbnails | 29 | 29 | 116 | 116 |
-| First visit, three runs | 1.08, 0.95, 0.95 s | 0.30, 0.28, 0.33 s | 3.51, 3.48, 3.46 s | 1.41, 1.13, 1.03 s |
-| Old build again, same day | 0.83 s | | 2.98 s | |
-| Decoding, summed over threads | 6.0, 5.2, 5.3 s | 1.5, 1.4, 1.5 s | 20.4, 20.2, 20.2 s | 8.1, 6.1, 5.7 s |
+| First visit (before: old build on the 24th, one run each; after: three runs) | 0.83 s | 0.30, 0.28, 0.33 s | 2.98 s | 1.41, 1.13, 1.03 s |
+| Before as measured on the 23rd (a different day and screen setting), three runs | 1.08, 0.95, 0.95 s | | 3.51, 3.48, 3.46 s | |
+| Decoding, summed over threads (same runs as the first row) | 4.4 s | 1.5, 1.4, 1.5 s | 17.3 s | 8.1, 6.1, 5.7 s |
+| Decoding on the 23rd | 6.0, 5.2, 5.3 s | | 20.4, 20.2, 20.2 s | |
 | Second visit, same run | nothing read again | nothing read again | nothing read again | nothing read again |
 | After a restart | as a first visit | 0.09, 0.07, 0.07 s, all 29 kept | as a first visit | 0.10, 0.09, 0.05 s, all 116 kept |
 
@@ -88,6 +91,10 @@ longer to make than JPEG the first time.
 `Sharp picture:` 143 ms, 132 ms, 162 ms (three runs, one 6000 × 4000 JPEG). The picture is sharp: its grain and
 hard edges show, where the old build, run the same day, showed a smear and gave no figure.
 
+**Memory cost of the sharp picture** (`/usr/bin/time -l`, the whole app): peak memory footprint **450, 450 and
+463 MB**, against **162 MB** for the old build; largest resident size 491, 490 and 495 MB against 186 MB. Zooming in
+this far took nearly three times the memory. The old-build figure is a single run.
+
 ### Resizing 100 pictures to Small
 
 Old and new builds run alternately, each on a freshly copied folder; 100 copies made every time.
@@ -96,10 +103,14 @@ Old and new builds run alternately, each on a freshly copied folder; 100 copies 
 |---|---|---|---|---|
 | 1 | 31.2 s | 4.8 | 19.7 s | 5.5 |
 | 2 | 43.8 s | 5.3 | 18.5 s | 5.5 |
-| 3 | 48.2 s | 7.0 (above 6) | 18.6 s | 5.3 |
+| 3 | 48.2 s | 7.0 (see below) | 18.6 s | 5.3 |
 
-- The old build does one picture at a time and its times swung with what else the machine was doing (39.2 to 39.5 s
-  on the 23rd). The gain is somewhere between 1.5 and 2.5 times; take the lower.
+- The measuring waited before a run while the 1-minute load was above 6, up to five half-minute waits. Before the
+  old build's third run it was still above 6 after them, so it was measured anyway, at 7.0.
+- Pair by pair the new build was about 1.6 to 2.6 times as fast (1.6, 2.4 and 2.6). Against the steadier old-build
+  figure from the 23rd (39.3 s; its runs were 39.2 to 39.5 s) it is about 2.1 times.
+- The old build does one picture at a time, and its times on the 24th varied widely, from 31.2 to 48.2 s. Other work
+  on the machine is the likely cause; that wasn't shown.
 - **Memory** (`/usr/bin/time -l`, the whole app): peak memory footprint before 225, 211, 223 MB, after 623, 617,
   619 MB; largest resident size before 254, 248, 253 MB, after 653, 647, 657 MB. Four at once costs about 400 MB more.
 - **Processor time** went up: 32 to 50 s of user time before, 68 to 72 s after, for the shorter wait.
