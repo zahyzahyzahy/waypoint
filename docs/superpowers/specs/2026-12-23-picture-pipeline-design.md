@@ -137,6 +137,12 @@ here", using the loader's existing `image_failed`.
 - **Several Waypoints at once** share the store without corrupting it: writes are whole-file and
   atomic, and a lost race costs only a repeated decode.
 
+> **Amended 2026-12-24, to what was built:** switching thumbnails off in one window stops them being written in every
+> open window within seconds. The window that switches them off leaves an empty marker file, `switched-off`, in the
+> folder; the others look for it every few seconds while they keep thumbnails, and before saving the index. Whatever
+> one kept before it noticed is removed when it does. Switching them on again removes the marker; a window that had
+> stopped stays stopped until its own switch is turned off and on, or it's restarted.
+
 ### Settings › Files, under Thumbnails
 
 Waypoint has no Thumbnails page; the existing Thumbnails choice is on the Files page. Added beneath it:
@@ -174,6 +180,13 @@ are now kept between runs, and that Settings › Files shows where and can remov
   window still costs nothing.
 - A setting, "Play animated pictures", on by default, turns both off.
 
+> **Amended 2026-12-24, to what was built:**
+> - A long animation has its frames made smaller so that the whole of it fits in 64 MB, though not below 240 pixels
+>   on the longest side, and at most 600 frames are kept. It's cut short only past that.
+> - The file's loop count is honoured. An animation that has finished holds its last frame, and a click plays it
+>   again.
+> - An animation whose canvas takes more than 32 MB (about 8.4 million pixels) shows as a still.
+
 ### Batch resize
 
 - Formats resize can already read are read exactly as today, so their results do not change (bit
@@ -183,6 +196,11 @@ are now kept between runs, and that Settings › Files shows where and can remov
 - Several pictures are resized at once: one fewer than the processor's cores, at most four. Progress
   still counts pictures, Stop still stops, and the made files are recorded for undo exactly as now.
 - Scaling stays Lanczos3 on the processor.
+
+> **Amended 2026-12-24, to what was built:**
+> - At most 4 pictures are resized at once, and at most 100,000,000 pixels are in flight together. A picture larger
+>   than that is resized on its own.
+> - See-through HEIC, AVIF, TIFF and RAW pictures, which are saved as JPEG, are laid on white.
 
 ### Measuring
 

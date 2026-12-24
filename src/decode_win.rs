@@ -8,8 +8,8 @@ use image::RgbaImage;
 use windows::core::{w, Interface, Result, GUID, HSTRING};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat8bppGray, IWICBitmapFrameDecode,
+    CLSID_WICImagingFactory, GUID_ContainerFormatHeif, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR,
+    GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat8bppGray, IWICBitmapFrameDecode,
     IWICBitmapSource, IWICColorContext, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
     WICBitmapPaletteTypeCustom, WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
     WICBitmapTransformRotate180, WICBitmapTransformRotate270, WICBitmapTransformRotate90, WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt16, PROPVARIANT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 
-use crate::decode::{fit_within, upright, Picture, MAX_SIDE};
+use crate::decode::{fit_within, orientation_to_apply, upright, Picture, MAX_SIDE};
 
 /// What the EXIF colour space tag calls sRGB and Adobe RGB.
 const EXIF_SRGB: u32 = 1;
@@ -38,8 +38,9 @@ pub fn system_size(path: &Path) -> Option<(u32, u32)> {
 struct Opened {
     factory: IWICImagingFactory,
     frame: IWICBitmapFrameDecode,
-    /// As stored, before it's turned the right way up.
+    /// As the decoder gives it, before it's turned the right way up.
     stored: (u32, u32),
+    /// What's still to be done to it, which for a HEIF is nothing.
     orientation: Orientation,
 }
 
@@ -54,7 +55,9 @@ impl Opened {
         let frame = unsafe { decoder.GetFrame(0) }?;
         let (mut width, mut height) = (0, 0);
         unsafe { frame.GetSize(&mut width, &mut height) }?;
-        let orientation = orientation_of(&frame).unwrap_or(Orientation::NoTransforms);
+        // AVIF comes through the same container; Windows has no other name for it.
+        let heif = unsafe { decoder.GetContainerFormat() }.is_ok_and(|container| container == GUID_ContainerFormatHeif);
+        let orientation = orientation_of(&frame).and_then(|exif| Orientation::from_exif(u8::try_from(orientation_to_apply(heif, exif)).ok()?)).unwrap_or(Orientation::NoTransforms);
         // No picture has a side of nothing; one that says so is taken as one pixel and then fails.
         Ok(Self { factory, frame, stored: (width.max(1), height.max(1)), orientation })
     }
@@ -172,12 +175,13 @@ fn can_be_averaged(format: &GUID) -> bool {
         .contains(format)
 }
 
-/// Which way up the file says it goes. This name for it works in every format Windows knows.
-fn orientation_of(frame: &IWICBitmapFrameDecode) -> Option<Orientation> {
+/// Which way up the file says it goes, as EXIF numbers it. This name for it works in every format
+/// Windows knows.
+fn orientation_of(frame: &IWICBitmapFrameDecode) -> Option<u16> {
     let reader = unsafe { frame.GetMetadataQueryReader() }.ok()?;
     let mut value = PROPVARIANT::default();
     unsafe { reader.GetMetadataByName(w!("System.Photo.Orientation"), &mut value) }.ok()?;
     let read = unsafe { PropVariantToUInt16(&value) }.ok();
     let _ = unsafe { PropVariantClear(&mut value) };
-    Orientation::from_exif(u8::try_from(read?).ok()?)
+    read
 }

@@ -142,6 +142,23 @@ Write down anything that looks wrong, along with what you did just before it.
 - [ ] The sidebar and inspector slide in and out, the right-click menu fades in, and folders fade in as they open
 - [ ] Nothing feels slow or late. If it does, say which part. Settings can turn animations off
 
+**Pictures**
+- [ ] Open a folder of pictures, quit Waypoint, open it again: the pictures are there at once
+- [ ] The first time thumbnails are kept, a note at the bottom says so and where to look; it doesn't come back
+- [ ] Settings › Files and folders shows Keep thumbnails between runs, Kept in, Size now and Limit, and the size makes sense
+- [ ] Show in Finder there opens the folder
+- [ ] Delete a picture you've seen, then click Trim now: it says what it removed
+- [ ] Click Remove all: the size goes to nothing, and folders make their thumbnails afresh
+- [ ] Turn Keep thumbnails between runs off, then on again: it says what was removed, and folders still show pictures
+- [ ] A HEIC photo from a real camera or iPhone shows a thumbnail and a preview, the right way up
+- [ ] A RAW photo from a real camera shows a thumbnail and a preview, the right way up
+- [ ] Select a camera photo and zoom in to its actual size: it turns sharp; drag it around
+- [ ] Select a GIF: it moves in the inspector, a click pauses it and another carries on; zoomed in, it still moves
+- [ ] In a big icon view, point at a GIF: it moves, and stops when the pointer leaves
+- [ ] With a GIF moving, switch to another app and back: nothing looks stuck
+- [ ] Right-click a HEIC, choose Resize pictures, then a size: a JPEG copy appears beside it and the original stays
+- [ ] Resize many large pictures at once: try Pause and Resume, then Undo
+
 ## Send back
 
 - `Mac test report.txt`

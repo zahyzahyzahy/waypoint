@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufWriter, ErrorKind};
+use std::io::{BufWriter, ErrorKind, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Condvar, Mutex, PoisonError};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageError, ImageFormat, ImageReader};
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ResizePreset {
@@ -79,8 +79,45 @@ fn resized(picture: &DynamicImage, real: (u32, u32), spec: &ResizeSpec) -> Optio
     })
 }
 
-fn save(picture: &DynamicImage, file: fs::File, format: ImageFormat, quality: u8) -> Result<(), String> {
-    let mut writer = BufWriter::new(file);
+/// Passes on what's written, and remembers what went wrong the first time it couldn't be. The PNG
+/// encoder only gives that as text, which doesn't say whether the disk is full.
+struct Noting<W> {
+    file: W,
+    problem: Option<String>,
+}
+
+impl<W> Noting<W> {
+    fn note<T>(&mut self, done: std::io::Result<T>) -> std::io::Result<T> {
+        done.inspect_err(|error| {
+            // One that was interrupted is tried again.
+            if error.kind() != ErrorKind::Interrupted {
+                self.problem.get_or_insert_with(|| crate::fsops::describe_error(error));
+            }
+        })
+    }
+}
+
+impl<W: Write> Write for Noting<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let done = self.file.write(bytes);
+        self.note(done)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let done = self.file.flush();
+        self.note(done)
+    }
+}
+
+impl<W: Seek> Seek for Noting<W> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let done = self.file.seek(to);
+        self.note(done)
+    }
+}
+
+fn save(picture: &DynamicImage, file: impl Write + Seek, format: ImageFormat, quality: u8) -> Result<(), String> {
+    let mut writer = BufWriter::new(Noting { file, problem: None });
     let saved = if format == ImageFormat::Jpeg {
         // JPEG has no see-through parts.
         JpegEncoder::new_with_quality(&mut writer, quality.clamp(1, 100)).encode_image(&picture.to_rgb8())
@@ -89,7 +126,14 @@ fn save(picture: &DynamicImage, file: fs::File, format: ImageFormat, quality: u8
     } else {
         picture.write_to(&mut writer, format)
     };
-    saved.map_err(|error| error.to_string())
+    // Up to the last few kilobytes are still waiting to be written, and dropping the writer would
+    // hide it if they couldn't be.
+    let saved = saved.and_then(|()| writer.flush().map_err(ImageError::IoError)).map_err(|error| error.to_string());
+    // Said the way every job says it, which is what ends the job when the disk is full.
+    match writer.get_mut().problem.take() {
+        Some(problem) => Err(problem),
+        None => saved,
+    }
 }
 
 /// What the copy of this picture would be called, if nothing had that name yet.
@@ -103,7 +147,7 @@ fn copy_of(path: &Path, spec: &ResizeSpec) -> String {
 
 /// Stands in for a bug in a decoder or an encoder, which no real file can be relied on to set off.
 #[cfg(test)]
-fn planted_fault(path: &Path, stem: &str) {
+pub(crate) fn planted_fault(path: &Path, stem: &str) {
     assert!(path.file_stem().is_none_or(|name| !name.to_string_lossy().starts_with(stem)), "planted: {stem}");
 }
 
@@ -208,6 +252,9 @@ fn fill(claim: Claim, picture: &DynamicImage, format: ImageFormat, quality: u8) 
         planted_fault(unfinished.0.as_deref().unwrap(), "panic-writing");
         std::io::Seek::rewind(&mut &file).unwrap();
     }
+    // Can't be written to from here on, as when the disk has just filled up.
+    #[cfg(test)]
+    let file = if unfinished.0.as_deref().unwrap().to_string_lossy().contains("full-disk") { fs::File::open(unfinished.0.as_deref().unwrap()).unwrap() } else { file };
     save(picture, file, format, quality)?;
     Ok(unfinished.0.take().expect("a claimed file has a name"))
 }
@@ -637,6 +684,63 @@ mod tests {
         }
         // Six originals, four copies, and nothing empty or half written.
         assert_eq!(names(&dir).len(), 10, "{:?}", names(&dir));
+    }
+
+    /// A disk with no room left.
+    struct FullDisk;
+
+    impl Write for FullDisk {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 }))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for FullDisk {
+        fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// A small copy is all still waiting to be written when the encoder is done; a large one fails
+    /// on the way. Either ends the whole job, as the rest would fail too.
+    #[test]
+    fn a_full_disk_is_noticed_however_late() {
+        for side in [8, 600] {
+            let picture = DynamicImage::ImageRgb8(image::RgbImage::from_fn(side, side, |x, y| image::Rgb([(x * 7) as u8, (y * 13) as u8, (x * y) as u8])));
+            for format in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP, ImageFormat::Bmp] {
+                let error = save(&picture, FullDisk, format, 85).expect_err(&format!("{format:?} {side}"));
+                assert!(crate::fsops::ends_the_job(&error), "{format:?} {side}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_saved_is_exactly_what_the_encoder_makes() {
+        let picture = DynamicImage::ImageRgb8(image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([(x * 7) as u8, (y * 13) as u8, (x * y) as u8])));
+        for format in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP, ImageFormat::Bmp] {
+            let (mut saved, mut plain) = (std::io::Cursor::new(Vec::new()), std::io::Cursor::new(Vec::new()));
+            save(&picture, &mut saved, format, 85).unwrap();
+            match format {
+                ImageFormat::Jpeg => JpegEncoder::new_with_quality(&mut plain, 85).encode_image(&picture).unwrap(),
+                ImageFormat::WebP => picture.to_rgba8().write_to(&mut plain, format).unwrap(),
+                _ => picture.write_to(&mut plain, format).unwrap(),
+            }
+            assert!(saved.into_inner() == plain.into_inner(), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_whose_last_part_cannot_be_written_is_removed() {
+        let dir = sandbox("full");
+        let sources = [picture(&dir, "full-disk.png", 400, 300), picture(&dir, "a.png", 400, 300)];
+        let mut made = Vec::new();
+        resize_many(&sources, &spec(100, 100, ResizeFit::Fit), 1, &|| false, &mut |_, result| made.push(result.is_ok()));
+        assert_eq!(made, [false, true]);
+        assert_eq!(names(&dir), ["a (Small).png", "a.png", "full-disk.png"]);
     }
 
     /// Resizes with room for only `limit` pixels at once, and says which pictures' sizes were

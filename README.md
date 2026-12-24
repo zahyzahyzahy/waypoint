@@ -92,7 +92,7 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Hints:** rest the pointer on a file or folder for three quarters of a second to see its details. Buttons and
   other controls say what they do and which keys do the same.
 - **Folder sizes:** worked out in the background and usable for sorting.
-- **Inspector:** details and previews of pictures (zoom and pan), text (line numbers, wrap, filter) and folders, plus:
+- **Inspector:** details and previews of pictures (zoom and pan, sharp up close, and animated ones move), text (line numbers, wrap, filter) and folders, plus:
   - **Code** in Rust, C and C++, JavaScript and TypeScript, Python, Go, Java, C#, shell and PowerShell, HTML and XML,
     CSS, JSON, YAML, TOML, settings files, SQL and Markdown is coloured. The find button (Alt+Shift+F) marks every
     match; Enter and Shift+Enter, or the arrows, step through them. Only the first 512 KB of a file is read, and it
@@ -121,8 +121,28 @@ because it's signed for your own use rather than through an Apple developer acco
   - Everything is read in the background with limits on size and depth, and files are only read, never run. Damaged
     or truncated files show what could be read.
 - **Thumbnails:** pictures, SVG drawings and the first page of PDFs, using the system's own PDF reader.
-- **Resizing pictures:** right-click pictures and choose a size to make resized copies. The sizes, how pictures
-  fit and the JPEG quality are under Settings, Resizing pictures.
+- **Picture formats:** JPEG, PNG, GIF, WebP, BMP and the other common ones everywhere, and on a Mac and Windows
+  HEIC, AVIF, TIFF and camera RAW files too, read by the system itself. On Windows, HEIC, AVIF and RAW need
+  Microsoft's extensions for them from the Store; none of this has been tried on Windows yet. No RAW file has been
+  tried on a Mac either. Linux gains no new formats.
+- **Thumbnails kept between runs:** once made, a thumbnail is kept on your computer, so the folder opens with its
+  pictures at once next time. Settings › Files and folders shows the folder they're in and how much room they take,
+  with a limit (500 MB unless you change it), Trim now (removes those of pictures that have changed or been
+  deleted) and Remove all. Nothing is kept for pictures inside archives, on GitHub or on a remote server. Turning
+  the setting off removes what was kept.
+  Trim now leaves the thumbnails of pictures whose whole folder is gone or whose drive isn't connected, as it can't
+  tell the two apart; Remove all clears everything.
+- **Sharp zoom:** zoom into a picture in the inspector past what the preview holds and the whole picture is loaded,
+  up to 8,192 pixels a side.
+- **Animated pictures:** GIFs and animated WebPs move in the inspector, where a click pauses them, and under the
+  pointer in the icon views. They repeat as often as the file says; one that plays once holds its last frame, and a
+  click plays it again. Long ones are shown smaller so they play in full (very long ones are cut short), and ones
+  larger than 3840 × 2160 (about 8.4 million pixels) show as a still. Settings › Files and folders, Play animated
+  pictures, turns this off.
+- **Resizing pictures:** right-click pictures and choose a size to make resized copies. Up to four are resized at
+  once, fewer when they're very large (about 100 million pixels together). JPEG, PNG, WebP and BMP keep their
+  format; on a Mac and Windows HEIC, AVIF, TIFF and RAW pictures are copied as JPEG, with see-through parts laid on
+  white. The sizes, how pictures fit and the JPEG quality are under Settings, Resizing pictures.
 - **Find and replace in names:** with a live preview, regular expressions, letter case, numbering and dates.
   Works on what's selected, or everything listed if nothing is. Cmd/Ctrl+Shift+F2, and it can be undone.
 - **Status bar buttons:** click the folder count to hide folders and show only files, or the file count to do the
