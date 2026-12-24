@@ -55,6 +55,11 @@ same layout and the same 116 thumbnails. To see that the two days compare, the o
 was run once more for each size on the 24th: 29 thumbnails in 0.83 s and 116 in 2.98 s, a little quicker than on
 the 23rd. Compare the "after" columns with those.
 
+These figures were taken at `b0f4c87`, before the fixes that followed the final review; the fixes don't change how a
+thumbnail is read or resized on a Mac, except that thumbnails that came from the kept ones are no longer counted in
+the "decoding" figure, so any decoding total after a restart would have been overstated (none is given below: the
+decoding figures are all for first visits).
+
 Load: the 1-minute load average before each run was between 4.8 and 7.0 (`uptime`). The 15-minute average was
 higher (up to about 32), from builds and other work earlier.
 
@@ -110,7 +115,13 @@ thumbnails were kept, 15,645,129 bytes in all (about 16 KB each), with a 202 KB 
 - **Real camera photographs.** The generated pictures have no embedded camera thumbnail, so the gain on real photos
   is understated. No **RAW** file was ever tried.
 - **Windows:** the system decoder (WIC) has only been type-checked, never linked or run; nor have its HEIC and RAW
-  extensions, or where the thumbnails are kept there.
+  extensions, or where the thumbnails are kept there. To try there:
+  - **Portrait HEIC and AVIF:** that they come out the right way up, and with their real width and height. They would
+    probably have been turned twice; the fix for that is unverified.
+  - **RAW on a PC without Microsoft's Raw extension:** that it keeps its plain icon and says it can't be shown.
+  - **A very large PNG:** how much memory making it smaller through Windows' own scaler takes.
+  - **Known gap:** thumbnails for RAW and HEIC are made by reading the whole picture (the camera's small embedded
+    picture isn't used yet), so they are slower there.
 - **Linux:** not compiled on this branch; CI will.
 - A **network drive**, and **Trim now with a drive unplugged**.
 - **Show in Finder** was never clicked.

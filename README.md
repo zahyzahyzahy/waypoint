@@ -128,8 +128,10 @@ because it's signed for your own use rather than through an Apple developer acco
 - **Thumbnails kept between runs:** once made, a thumbnail is kept on your computer, so the folder opens with its
   pictures at once next time. Settings › Files and folders shows the folder they're in and how much room they take,
   with a limit (500 MB unless you change it), Trim now (removes those of pictures that have changed or been
-  deleted; it leaves a drive that isn't connected alone) and Remove all. Nothing is kept for pictures inside
-  archives, on GitHub or on a remote server. Turning the setting off removes what was kept.
+  deleted) and Remove all. Nothing is kept for pictures inside archives, on GitHub or on a remote server. Turning
+  the setting off removes what was kept.
+  Trim now leaves the thumbnails of pictures whose whole folder is gone or whose drive isn't connected, as it can't
+  tell the two apart; Remove all clears everything.
 - **Sharp zoom:** zoom into a picture in the inspector past what the preview holds and the whole picture is loaded,
   up to 8,192 pixels a side.
 - **Animated pictures:** GIFs and animated WebPs move in the inspector, where a click pauses them, and under the
