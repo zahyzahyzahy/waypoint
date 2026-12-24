@@ -84,9 +84,11 @@ pub fn fresh(installed: &Path, id: &str) -> PathBuf {
     beside(installed, NEW, id)
 }
 
-/// The id in the name of an old version moved aside, if `path` is one of this program's.
-pub fn id_of_aside(installed: &Path, path: &Path) -> Option<String> {
-    id_after(installed, OLD, path)
+/// The id in the name of an old version moved aside. Only the name is looked at: the same folder
+/// can be written in more than one way, and nothing is removed on the strength of this.
+pub fn id_of_aside(path: &Path) -> Option<String> {
+    let (_, id) = path.file_name()?.to_str()?.rsplit_once(OLD)?;
+    is_id(id).then(|| id.to_owned())
 }
 
 /// Removes what earlier updates left beside the program. What belongs to a Waypoint still running
@@ -179,13 +181,13 @@ mod tests {
     }
 
     #[test]
-    fn an_old_version_is_known_by_its_name_and_place() {
-        let installed = Path::new("/opt/w/waypoint.exe");
-        assert_eq!(id_of_aside(installed, &aside(installed, "12-34")), Some("12-34".to_owned()));
-        for other in ["/opt/w/waypoint.exe", "/opt/w/waypoint.exe.old", "/opt/w/waypoint.exe.old-", "/opt/w/waypoint.exe.old-mine", "/opt/w/waypoint.exe.old-12", "/opt/w/other.exe.old-12-34", "/tmp/waypoint.exe.old-12-34"] {
-            assert_eq!(id_of_aside(installed, Path::new(other)), None, "{other}");
+    fn an_old_version_is_known_by_its_name() {
+        let installed = Path::new("/opt/w.old-1-1/waypoint.exe");
+        assert_eq!(id_of_aside(&aside(installed, "12-34")), Some("12-34".to_owned()));
+        for other in ["/opt/w.old-1-1/waypoint.exe", "/opt/w/waypoint.exe.old", "/opt/w/waypoint.exe.old-", "/opt/w/waypoint.exe.old-mine", "/opt/w/waypoint.exe.old-12"] {
+            assert_eq!(id_of_aside(Path::new(other)), None, "{other}");
         }
-        assert_eq!(id_of_aside(installed, &fresh(installed, "12-34")), None);
+        assert_eq!(id_of_aside(&fresh(installed, "12-34")), None);
     }
 
     #[test]

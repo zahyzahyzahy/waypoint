@@ -1579,6 +1579,14 @@ impl eframe::App for App {
         if self.sh.palette.frost { [0.0; 4] } else { self.sh.palette.side.to_normalized_gamma_f32() }
     }
 
+    /// Runs even while the window is minimised, when `ui` doesn't.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The new version is running and waits for this one, which still finishes any copying.
+        if crate::update::reopened() && !self.sh.is_transferring() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
@@ -1588,10 +1596,6 @@ impl eframe::App for App {
                 crate::update::check(&ctx);
             } else {
                 crate::update::stop();
-            }
-            // The new version is running and waits for this one, which still finishes any copying.
-            if crate::update::reopened() && !self.sh.is_transferring() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         self.poll_everything(&ctx);

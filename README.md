@@ -8,9 +8,21 @@ Ready-made apps for Windows, macOS and Linux are on the
 [releases page](https://github.com/zahyzahyzahy/waypoint/releases/latest). The site in `site/` goes to
 GitHub Pages and links to the same downloads.
 
-When Waypoint starts it asks GitHub whether a newer release is out and, if so, says so in the status bar;
-clicking the note opens the download page. Nothing about you or your files is sent, and Settings has a
-switch for it (Check for updates).
+When Waypoint starts it asks GitHub whether a newer release is out and, if so, says so in the status bar.
+Click the note to download the new version, and click it again (Restart to update) to swap it in and reopen
+Waypoint. Nothing is downloaded and nothing restarts without a click, and it won't restart while something
+is being copied, moved or transferred. If any step fails, the version you had is put back and keeps working.
+Other Waypoint windows keep the old version until you reopen them.
+
+The download comes only from this repository's releases and has to match the SHA-256 checksum GitHub lists for
+it. That shows it's the file that was published, not who built it: the apps aren't signed by a known developer.
+
+Where Waypoint can't replace itself (a folder you can't write to, a Mac app opened from the disk image, or a
+build run from `target`), clicking the note opens the download page instead. Nothing about you or your files is
+sent, and Settings has a switch for all of this (Check for updates).
+
+Versions up to 0.3.0 only open the download page, so the first version that updates itself has to be
+downloaded by hand.
 
 ## Publish a release
 

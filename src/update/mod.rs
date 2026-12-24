@@ -291,8 +291,7 @@ pub fn leave() {
 /// running and waits for the old one to close. False if the old one has given up on this one and
 /// carries on itself, so this one should end.
 pub fn take_over(old: &Path) -> bool {
-    let place = program().and_then(|program| place::replaceable(program, cfg!(target_os = "macos"), &|_| true));
-    let Some(id) = place.and_then(|installed| place::id_of_aside(&installed, old)) else { return true };
+    let Some(id) = place::id_of_aside(old) else { return true };
     if !handover::say_started(&downloads().join(&id)) {
         return false;
     }

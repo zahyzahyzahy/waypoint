@@ -295,7 +295,7 @@ fn appearance_page(app: &mut App, ui: &mut Ui, cx: &Cx, state: &mut SettingsStat
     heading(ui, "Details", cx.accent);
     fx.restyle |= cx.toggle(ui, "Round corners", "Rounds buttons, pop-ups and selections.", &mut s.round_corners);
     fx.restyle |= cx.toggle(ui, "Tooltips", "Explains buttons when you point at them.", &mut s.tooltips);
-    cx.toggle(ui, "Check for updates", "Asks GitHub when Waypoint starts whether a newer version is out, and tells you in the status bar. Nothing about you or your files is sent.", &mut s.check_updates);
+    cx.toggle(ui, "Check for updates", "Asks GitHub when Waypoint starts whether a newer version is out, and offers it in the status bar. Nothing is downloaded until you click, and nothing about you or your files is sent.", &mut s.check_updates);
     cx.toggle(ui, "Alternating row colours", "Shades every other row.", &mut s.alternating_rows);
     row(ui, cx.query, "Inactive panel opacity", "How clearly panels you aren't using show.", cx.dim, |ui| ui.add(Slider::new(&mut s.inactive_opacity, 0.0..=100.0).step_by(1.0).suffix("%")).changed());
 }

@@ -70,6 +70,7 @@ fn unpack(file: &Path, folder: &Path, fresh: &Path) -> Result<(), String> {
     unpack_archive(file, folder, fresh)
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn copy_program(file: &Path, fresh: &Path) -> Result<(), String> {
     fs::copy(file, fresh).map_err(|error| format!("The new version couldn't be put beside this one. {}", crate::fsops::describe_error(&error)))?;
     Ok(())
