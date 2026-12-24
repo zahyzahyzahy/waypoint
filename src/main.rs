@@ -125,6 +125,9 @@ fn main() -> eframe::Result {
     // See-through, so the Glass style can show the system's blur behind it. Other styles paint
     // every pixel solid, so they look as before.
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false).with_transparent(!taking_picture);
+    // On Windows there's no title bar: the tabs run to the top, with the window's buttons at their end.
+    #[cfg(windows)]
+    let viewport = viewport.with_decorations(false);
     let choice = render::first_choice(std::env::var(render::VARIABLE).ok().as_deref());
     match run(choice, false, viewport.clone(), options.clone(), taking_picture) {
         Err(error) if render::should_fall_back(choice, render::app_created()) => {

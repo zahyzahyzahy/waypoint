@@ -1,6 +1,7 @@
 //! Everything drawn on screen, one file per part of the window.
 
 mod bars;
+mod chrome;
 pub mod connect;
 pub mod settings_page;
 mod context_menu;
@@ -88,6 +89,9 @@ pub fn subfolders_of(dir: &Path) -> Vec<String> {
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
     let p = app.sh.palette;
+    if crate::theme::own_title_bar() {
+        chrome::resize_bands(ui);
+    }
 
     EguiPanel::bottom("status")
         .exact_size(if p.flat { FLAT_STATUS_H } else { STATUS_H })
@@ -209,7 +213,7 @@ fn round_off_panel(ui: &Ui, rect: Rect, p: &Palette) {
 
 /// Lets the bare parts of the top of the window move it, since a Mac's title bar is hidden behind them.
 pub(crate) fn window_drag_area(ui: &Ui, response: &Response) {
-    if !crate::theme::mac_window() {
+    if !crate::theme::mac_window() && !crate::theme::own_title_bar() {
         return;
     }
     if response.drag_started_by(eframe::egui::PointerButton::Primary) {

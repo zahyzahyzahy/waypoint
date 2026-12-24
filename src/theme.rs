@@ -250,6 +250,16 @@ pub fn mac_window() -> bool {
     cfg!(debug_assertions) && std::env::var_os("WAYPOINT_MAC_LOOK").is_some()
 }
 
+/// True where Waypoint draws the window's minimise, maximise and close buttons itself, in the
+/// strip of tabs, because the window has no title bar from the system.
+pub fn own_title_bar() -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    // Lets the layout be looked at while developing on another system.
+    cfg!(debug_assertions) && std::env::var_os("WAYPOINT_WIN_LOOK").is_some()
+}
+
 /// How wide the Mac's three window buttons are, and how tall the bar they sit in, in screen points.
 pub const MAC_BUTTONS_W: f32 = 78.0;
 pub const MAC_TITLE_H: f32 = 28.0;

@@ -27,12 +27,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let active_collection = app.pane().collection.clone();
     let sh = &mut app.sh;
 
-    if crate::theme::mac_window() {
-        // The Mac's window buttons sit here. The space around them moves the window.
-        let height = crate::theme::MAC_TITLE_H / ui.ctx().zoom_factor();
-        let (_, response) = ui.allocate_exact_size(vec2(ui.available_width(), height - 6.0), Sense::click_and_drag());
-        super::window_drag_area(ui, &response);
-    }
+    corner(ui, sh);
     let id = gid("sidebar-filter");
     if sh.focus_sidebar_filter {
         sh.focus_sidebar_filter = false;
@@ -342,6 +337,37 @@ fn command_row(ui: &mut Ui, sh: &Shared, salt: &str, label: &str, icon: Icon, li
     let galley = text_galley(ui, label, 13.0, p.text, rect.width() - pad - 38.0);
     paint_centered_y(ui, rect, rect.left() + pad + 30.0, galley);
     response
+}
+
+/// The sidebar's top corner, where it stands in for part of the title bar: level with the tabs,
+/// it moves the window. A Mac's three window buttons sit over its left end. Carbon gives it the
+/// main menu (not on a Mac, which has its menu bar) and the button that hides the sidebar.
+fn corner(ui: &mut Ui, sh: &mut Shared) {
+    let p = sh.palette;
+    let (mac, own_bar) = (crate::theme::mac_window(), crate::theme::own_title_bar());
+    if !mac && !own_bar && !p.flat {
+        return;
+    }
+    // The other looks pad the sidebar's top, so the strip is that much shorter there.
+    let height = if p.flat { super::bars::tab_bar_h(&p) } else if mac { crate::theme::MAC_TITLE_H / ui.ctx().zoom_factor() - 6.0 } else { super::bars::tab_bar_h(&p) - 8.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+    super::window_drag_area(ui, &response);
+    if !p.flat && !own_bar {
+        return;
+    }
+    if p.flat {
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
+    }
+    let mut strip = ui.new_child(eframe::egui::UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 0.0))).layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center)));
+    let tip = super::tip_for(sh, "Hide the sidebar", Action::ToggleSidebar);
+    if super::small_icon_button(&mut strip, &p, Icon::Preview, &tip, false).clicked() {
+        sh.pending.push(Action::ToggleSidebar);
+    }
+    if !mac {
+        let mut left = ui.new_child(eframe::egui::UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 0.0))).layout(eframe::egui::Layout::left_to_right(eframe::egui::Align::Center)));
+        let menu = super::small_icon_button(&mut left, &p, Icon::Menu, "Menu", false);
+        eframe::egui::Popup::menu(&menu).show(|ui| super::bars::main_menu(ui, sh));
+    }
 }
 
 /// Where the thin bar saying how full a drive or share is sits: along the bottom of its row, or

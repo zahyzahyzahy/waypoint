@@ -55,12 +55,18 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     let mac = crate::theme::mac_window();
     // With no sidebar to hold them, the Mac's window buttons sit at the start of the tabs.
     let gap = if mac && !sh.show_sidebar && full.left() < 1.0 && full.top() < 1.0 { crate::theme::MAC_BUTTONS_W / ui.ctx().zoom_factor() } else { 0.0 };
-    let room = room - gap;
+    // Where the window has no title bar from the system, the tabs that reach its top right
+    // corner end with its buttons.
+    let own_bar = crate::theme::own_title_bar();
+    let buttons = if own_bar && super::chrome::at_top_right(ui, full) { super::chrome::buttons_width() } else { 0.0 };
+    let room = room - gap - buttons;
     let tab_w = (room / count as f32).clamp(70.0, 200.0);
     let start = full.left() + if p.flat { 0.0 } else { 6.0 } + gap;
-    let strip = ui.interact(full, gid(("tab-strip", panel.id)), if mac { Sense::click_and_drag() } else { Sense::click() });
+    // The bare part of the strip moves the window wherever it stands in for the title bar.
+    let moves_window = mac || own_bar;
+    let strip = ui.interact(full, gid(("tab-strip", panel.id)), if moves_window { Sense::click_and_drag() } else { Sense::click() });
     super::window_drag_area(ui, &strip);
-    if strip.double_clicked() && !mac {
+    if strip.double_clicked() && !moves_window {
         sh.active_panel = panel.id;
         sh.pending.push(Action::NewTab);
     }
@@ -173,6 +179,9 @@ pub fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, full: Rect) {
     if plus_response.clicked() {
         sh.active_panel = panel.id;
         sh.pending.push(Action::NewTab);
+    }
+    if buttons > 0.0 {
+        super::chrome::window_buttons(ui, &p, full);
     }
 }
 
@@ -463,7 +472,7 @@ fn view_menu(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared) {
     check_item(ui, sh, "Keep filter when changing folder", Action::TogglePinFilter, pinned);
 }
 
-fn main_menu(ui: &mut Ui, sh: &mut Shared) {
+pub(super) fn main_menu(ui: &mut Ui, sh: &mut Shared) {
     ui.set_min_width(240.0);
     menu_item(ui, sh, "All commands", Action::Commands);
     menu_item(ui, sh, "Quick commands", Action::QuickCommands);
