@@ -1165,6 +1165,8 @@ mod tests {
         let dir = crate::decode::tests::sandbox("loader-full");
         let (a, b) = (plain_png(&dir, "a.png", 3000, 2000), plain_png(&dir, "b.png", 1600, 100));
         let ctx = egui::Context::default();
+        // A window that can show pictures this big; without one, 2048 is taken as the most.
+        ctx.run_ui(egui::RawInput { max_texture_side: Some(8192), ..Default::default() }, |_| {}).textures_delta.clear();
         let mut loader = Loader::new(ctx.clone());
         let none = held(&ctx);
 

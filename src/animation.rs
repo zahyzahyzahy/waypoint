@@ -545,13 +545,15 @@ pub(crate) mod tests {
         // The first frames of a new window are drawn again whatever they hold.
         for pass in 0..4 {
             let input = egui::RawInput { focused, time: Some(start + f64::from(pass) * 0.01), ..Default::default() };
-            let output = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 playback.elapsed(0.0);
                 if paused && !playback.paused() {
                     playback.toggle(0.0);
                 }
                 assert_eq!(showing(ui.ctx(), &mut playback, &delays, plays, visible), usize::from(start > 1.0));
             });
+            // Nothing is drawn here, so the pictures to draw with are let go.
+            output.textures_delta.clear();
             repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }
         repaint

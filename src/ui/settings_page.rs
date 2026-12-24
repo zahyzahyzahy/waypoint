@@ -1126,7 +1126,8 @@ mod tests {
     fn frame(ctx: &egui::Context, events: Vec<Event>, typed: &mut Option<u32>, value: &mut u32) -> Rect {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
         let mut drawn = Rect::NOTHING;
-        let _ = ctx.run_ui(input, |ui| drawn = limit_control(ui, typed, value).rect);
+        // Nothing is drawn here, so the pictures to draw with are let go.
+        ctx.run_ui(input, |ui| drawn = limit_control(ui, typed, value).rect).textures_delta.clear();
         drawn
     }
 
