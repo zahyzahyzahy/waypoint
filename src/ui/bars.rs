@@ -1190,7 +1190,14 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
         let busy = app.sh.is_transferring();
         if let Some(note) = crate::update::note(busy).filter(|_| app.sh.settings.check_updates) {
             let label = RichText::new(note.text).size(12.0).color(if note.is_error { p.danger } else { p.accent });
-            if ui.add(egui::Button::new(label).frame(false)).on_hover_text(note.hint).clicked() {
+            // A long reason for a failure is cut short, leaving room for the buttons at the end; the
+            // rest is there on pointing at it.
+            let room = (ui.available_width() - 330.0).max(80.0);
+            let button = ui.scope(|ui| {
+                ui.set_max_width(room);
+                ui.add(egui::Button::new(label).frame(false).truncate())
+            });
+            if button.inner.on_hover_text(note.hint).clicked() {
                 crate::update::click(busy, ui.ctx());
             }
         }

@@ -63,7 +63,7 @@ impl Stage {
             Stage::Restarting { version } => (format!("Starting {version}…"), "This window closes once the new version is running".to_owned()),
             Stage::Reopened { version } if busy => (format!("Updated to {version}"), "This window closes when the copying is done".to_owned()),
             Stage::Reopened { version } => (format!("Updated to {version}"), "This window is closing".to_owned()),
-            Stage::Failed { version, why } => (format!("Couldn't update to {version}. {why}"), "This version still works as before. Click to try again".to_owned()),
+            Stage::Failed { version, why } => (format!("Couldn't update to {version}. {why}"), format!("{why} This version still works as before. Click to try again")),
         };
         Some(Note { text, hint, is_error: matches!(self, Stage::Failed { .. }) })
     }
@@ -123,6 +123,8 @@ mod tests {
         let stage = Stage::Failed { version: version(), why: "The connection dropped.".into() };
         let note = stage.note(false).unwrap();
         assert!(note.is_error && note.text.contains("The connection dropped."), "{note:?}");
+        // The note may be cut short, so the reason is in the hint too.
+        assert!(note.hint.starts_with("The connection dropped."), "{note:?}");
         assert_eq!(stage.click(false), Click::Retry);
     }
 }
