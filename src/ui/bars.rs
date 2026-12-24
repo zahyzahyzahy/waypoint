@@ -1187,10 +1187,11 @@ pub fn status_bar(app: &mut crate::app::App, ui: &mut Ui) {
             }
         }
 
-        if let Some(version) = crate::update::available().filter(|_| app.sh.settings.check_updates) {
-            let label = RichText::new(format!("Waypoint {version} is out")).size(12.0).color(p.accent);
-            if ui.add(egui::Button::new(label).frame(false)).on_hover_text("A newer version is ready. Click to open its download page").clicked() {
-                crate::update::open_downloads();
+        let busy = app.sh.is_transferring();
+        if let Some(note) = crate::update::note(busy).filter(|_| app.sh.settings.check_updates) {
+            let label = RichText::new(note.text).size(12.0).color(if note.is_error { p.danger } else { p.accent });
+            if ui.add(egui::Button::new(label).frame(false)).on_hover_text(note.hint).clicked() {
+                crate::update::click(busy, ui.ctx());
             }
         }
 

@@ -462,6 +462,8 @@ pub struct Shared {
     pub transfers_shown_for: u64,
     /// Set by background work on a server; panels showing servers are listed again.
     pub remote_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Held by each fetch from a server and each change made on one, which the worker doesn't run.
+    pub errands: std::sync::Arc<()>,
     /// Set when a drive is connected or removed; the drives are read again.
     pub mounts_changed: Arc<AtomicBool>,
     /// Whether the Glass style's blur is wanted, and how many frames have tried to put it in.
@@ -580,6 +582,11 @@ impl Shared {
                 wake.request_repaint();
             });
         }
+    }
+
+    /// Whether anything is being copied, moved or transferred, or waits its turn to be.
+    pub fn is_transferring(&self) -> bool {
+        Arc::strong_count(&self.errands) > 1 || self.worker.is_busy()
     }
 
     pub fn say(&mut self, text: impl Into<String>, is_error: bool) {
@@ -802,6 +809,7 @@ impl App {
             remotes_told: Vec::new(),
             transfers_shown_for: 0,
             remote_changed: Default::default(),
+            errands: Arc::default(),
             blur_wanted: false,
             blur_tries: 0,
             no_blur: options.screenshot.is_some(),
@@ -1574,8 +1582,17 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
-        if self.sh.settings.check_updates && self.screenshot.is_none() {
-            crate::update::check(&ctx);
+        if self.screenshot.is_none() {
+            crate::update::window_is_up();
+            if self.sh.settings.check_updates {
+                crate::update::check(&ctx);
+            } else {
+                crate::update::stop();
+            }
+            // The new version is running and waits for this one, which still finishes any copying.
+            if crate::update::reopened() && !self.sh.is_transferring() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         self.poll_everything(&ctx);
         self.sh.follow_blur(&ctx);
@@ -1626,6 +1643,7 @@ impl eframe::App for App {
     /// Every way of closing ends here, a picture run's too. `save` is also called now and then
     /// while Waypoint runs, when writing the list of thumbnails would hold up the window.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::update::leave();
         self.sh.thumbnail_jobs.finish();
         if let Some(store) = &self.sh.thumbnails {
             store.flush();

@@ -74,9 +74,12 @@ fn main() -> eframe::Result {
     if let Some(variable) = std::env::var_os(remote::ASKPASS_VARIABLE) {
         std::process::exit(remote::answer_askpass(&variable.to_string_lossy()));
     }
+    // Noted before anything can move it.
+    let _ = update::program();
     // Other running Waypoints learn this one is here, so they leave its work in progress alone.
     instances::announce();
     let mut options = app::Options { screenshot: None, start_dir: None };
+    let mut updated_from = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
@@ -97,12 +100,18 @@ fn main() -> eframe::Result {
                 std::process::exit(1);
             }
             return Ok(());
+        } else if arg == update::FROM_ARGUMENT {
+            updated_from = args.next().map(PathBuf::from);
         } else {
             let path = PathBuf::from(arg);
             if path.is_dir() || crate::archive::is_archive_file(&path) || crate::remote::is_remote(&path) {
                 options.start_dir = Some(path);
             }
         }
+    }
+
+    if updated_from.is_some_and(|old| !update::take_over(&old)) {
+        return Ok(());
     }
 
     let taking_picture = options.screenshot.is_some();

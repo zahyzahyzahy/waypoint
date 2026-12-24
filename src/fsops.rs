@@ -1942,6 +1942,12 @@ impl Worker {
         self.journal.is_some()
     }
 
+    /// Whether a job is running, held or waiting.
+    pub fn is_busy(&self) -> bool {
+        let running = self.progress.lock().unwrap_or_else(PoisonError::into_inner).running;
+        running || self.transfers.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|transfer| transfer.state.is_active())
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused.load(AtomicOrdering::Relaxed)
     }

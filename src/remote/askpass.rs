@@ -52,7 +52,7 @@ impl Server {
     pub fn apply(&self, command: &mut Command) {
         // Waypoint itself; the self-checks name the built app, as they run from another program.
         let named = if cfg!(test) { std::env::var_os("WAYPOINT_ASKPASS_PROGRAM").map(std::path::PathBuf::from) } else { None };
-        let me = named.or_else(|| std::env::current_exe().ok()).unwrap_or_default();
+        let me = named.or_else(|| crate::update::program().map(std::path::Path::to_path_buf)).unwrap_or_default();
         command.env("SSH_ASKPASS", me).env("SSH_ASKPASS_REQUIRE", "force").env(VARIABLE, format!("{}:{}", self.port, self.code));
         // Older versions only use the helper when they think there's a display.
         if std::env::var_os("DISPLAY").is_none() {

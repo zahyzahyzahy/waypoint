@@ -775,7 +775,9 @@ impl App {
         self.sh.say(format!("Fetching {}…", crate::remote::title(&path)), false);
         let tx = self.sh.notes.0.clone();
         let wake = ctx.clone();
+        let errand = self.sh.errands.clone();
         std::thread::spawn(move || {
+            let _errand = errand;
             let opened = crate::remote::transfer::private_folder("opened")
                 .and_then(|folder| crate::remote::transfer::copy(&path, &folder, None, false, &mut |_, _| true))
                 .and_then(|file| open::that_detached(&file).map_err(|error| error.to_string()));
@@ -792,7 +794,9 @@ impl App {
         let tx = self.sh.notes.0.clone();
         let changed = self.sh.remote_changed.clone();
         let wake = ctx.clone();
+        let errand = self.sh.errands.clone();
         std::thread::spawn(move || {
+            let _errand = errand;
             let _ = tx.send(match work() {
                 Ok(said) => (said, false),
                 Err(why) => (why, true),
@@ -806,7 +810,9 @@ impl App {
         self.sh.say(format!("Fetching {} from GitHub…", github::title(&path)), false);
         let tx = self.sh.notes.0.clone();
         let wake = ctx.clone();
+        let errand = self.sh.errands.clone();
         std::thread::spawn(move || {
+            let _errand = errand;
             let opened = github::download(&path).and_then(|file| open::that_detached(&file).map_err(|error| error.to_string()));
             if let Err(message) = opened {
                 let _ = tx.send((message, true));
@@ -1122,7 +1128,7 @@ impl App {
     }
 
     fn open_new_window(&mut self, dir: &Path) {
-        let Ok(program) = std::env::current_exe() else { return };
+        let Some(program) = crate::update::program() else { return };
         let mut command = Process::new(program);
         if !fsextra::is_virtual(dir) {
             command.arg(dir);
